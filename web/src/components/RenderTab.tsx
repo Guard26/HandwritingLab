@@ -79,17 +79,16 @@ export const RenderTab: React.FC<Props> = ({
   const [repairing, setRepairing] = useState(false);
   const [cfgBoost, setCfgBoost] = useState<number>(8.0);
 
-  // 第 ③ 步集成导出悬浮弹窗（支持自动把原始实验记录/数据照附在 PDF 末尾！）
+  // 第 ③ 步集成导出悬浮弹窗（原始实验数据记录固定自动附在 PDF 末尾，零冗余开关！）
   const [showExport, setShowExport] = useState(false);
   const [exportFilename, setExportFilename] = useState('实验报告_手写版');
   const [exportFormat, setExportFormat] = useState<'pdf' | 'png_dir'>('pdf');
   const [exportDir, setExportDir] = useState('');
-  const [appendRawEnabled, setAppendRawEnabled] = useState(true);
   const [extraAppendPath, setExtraAppendPath] = useState('');
   const [exporting, setExporting] = useState(false);
 
   const appendCandidates = useMemo(
-    () => materials.filter((m) => m.append_to_pdf && ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.pdf'].includes(m.ext)),
+    () => materials.filter((m) => m.kind === 'raw_data' && ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.pdf'].includes(m.ext)),
     [materials],
   );
 
@@ -345,7 +344,7 @@ export const RenderTab: React.FC<Props> = ({
   const handleExport = async () => {
     setExporting(true);
     try {
-      const appendList = exportFormat === 'pdf' && appendRawEnabled ? appendCandidates.map((m) => m.path) : [];
+      const appendList = exportFormat === 'pdf' ? appendCandidates.map((m) => m.path) : [];
       const res = await bridge.callTool('hwlab_app_export', {
         src_pdf: pdfPath || undefined,
         preview_dir: previewDir || undefined,
@@ -795,16 +794,10 @@ export const RenderTab: React.FC<Props> = ({
                     gap: 8,
                   }}
                 >
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, fontWeight: 600, cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      checked={appendRawEnabled}
-                      onChange={(e) => setAppendRawEnabled(e.target.checked)}
-                      style={{ accentColor: 'var(--accent)' }}
-                    />
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, fontWeight: 600 }}>
                     <Paperclip size={13} color="var(--accent)" />
-                    将原始实验数据/签字记录页自动附在 PDF 末尾 ({appendCandidates.length} 份)
-                  </label>
+                    PDF 末尾固定附原始实验数据记录 ({appendCandidates.length} 份)
+                  </div>
                   {appendCandidates.length > 0 ? (
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
                       {appendCandidates.map((m) => (
@@ -815,20 +808,20 @@ export const RenderTab: React.FC<Props> = ({
                     </div>
                   ) : (
                     <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                      尚未添加原始记录附件。可在「配置」页拖入，或在下方直接粘贴原始数据照片/PDF 路径追加：
+                      尚未检测到原始数据记录页。可在「配置」页拖入，或在下方直接补充原始记录照片/PDF 路径：
                     </div>
                   )}
                   <div style={{ display: 'flex', gap: 6 }}>
                     <input
                       className="input"
                       style={{ fontSize: 11.5, padding: '5px 8px' }}
-                      placeholder="临时追加原始记录 JPG/PNG/PDF 路径..."
+                      placeholder="补充原始实验数据记录 JPG/PNG/PDF 路径..."
                       value={extraAppendPath}
                       onChange={(e) => setExtraAppendPath(e.target.value)}
                       onKeyDown={(e) => e.key === 'Enter' && handleAddExtraAppend()}
                     />
                     <button className="btn sm" onClick={handleAddExtraAppend}>
-                      <Plus size={12} /> 追加
+                      <Plus size={12} /> 添加
                     </button>
                   </div>
                 </div>

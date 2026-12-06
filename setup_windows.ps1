@@ -65,8 +65,8 @@ if ((Test-Path $njuPaper) -and (Test-Path $profPath)) {
     }
 }
 
-# 4. 按当前真实安装路径自动生成立即可用的 MCP 配置（免手改路径！）
-Write-Host "[4/5] 正在生成当前目录专属 MCP 接入配置 -> local/mcp_ready/ ..."
+# 4. 按当前真实安装路径自动生成立即可用的 MCP 配置与 DeepSeek Harness 原生侧栏插件包！
+Write-Host "[4/5] 正在生成当前目录专属 MCP 配置与 DeepSeek Harness 插件 -> local/ ..."
 $mcpOut = Join-Path $Root "local\mcp_ready"
 New-Item -ItemType Directory -Force -Path $mcpOut | Out-Null
 $escapedRoot = $Root.Replace("\", "\\")
@@ -75,11 +75,24 @@ foreach ($tpl in Get-ChildItem (Join-Path $Root "configs\mcp\*")) {
     Set-Content -Path (Join-Path $mcpOut $tpl.Name) -Value $txt -Encoding UTF8
 }
 
+$dshSrc = Join-Path $Root "plugins\deepseek-harness"
+$dshReady = Join-Path $Root "local\dsh_plugin_ready"
+if (Test-Path $dshSrc) {
+    if (Test-Path $dshReady) { Remove-Item -Recurse -Force $dshReady }
+    Copy-Item $dshSrc $dshReady -Recurse -Force
+    $patchFile = Join-Path $dshReady "cordis.patch.yml"
+    if (Test-Path $patchFile) {
+        $pTxt = (Get-Content $patchFile -Raw -Encoding UTF8).Replace("<HWLAB_ROOT>", $Root)
+        Set-Content -Path $patchFile -Value $pTxt -Encoding UTF8
+    }
+    Write-Host "      已生成免改路径 DeepSeek Harness 原生侧栏插件：$dshReady" -ForegroundColor Green
+}
+
 # 5. 运行环境体检
 Write-Host "[5/5] 正在运行 hwlab doctor 体检..." -ForegroundColor Green
 & $Hwlab doctor
 
 Write-Host "`n部署完成！（零 TeX Live，零 Node.js 依赖）" -ForegroundColor Cyan
-Write-Host "  • 启动跨平台画布/平板在线采字板：.\.venv\Scripts\hwlab.exe studio --host 0.0.0.0 --port 8767" -ForegroundColor Yellow
-Write-Host "  • 已为你生成免改路径 MCP 配置目录：$mcpOut" -ForegroundColor Yellow
-Write-Host "  • 完整新手上手指南请阅读：TESTER_GUIDE.md" -ForegroundColor Yellow
+Write-Host "  • [DeepSeek Harness 专属] 注册原生侧栏图形插件：dsh plugin add .\local\dsh_plugin_ready" -ForegroundColor Yellow
+Write-Host "  • [平板/浏览器直连采字]   启动画布：.\.venv\Scripts\hwlab.exe studio --host 0.0.0.0 --port 8767" -ForegroundColor Yellow
+Write-Host "  • [详细教程]             请阅读：DEEPSEEK_HARNESS_GUIDE.md 或 TESTER_GUIDE.md" -ForegroundColor Yellow

@@ -1,0 +1,24 @@
+# HandwritingLab DeepSeek Harness (DSH) 官方 Cordis 组合补丁
+# 运行 setup_windows.ps1 后，会在 local/dsh_plugin_ready/ 自动将 <HWLAB_ROOT> 替换为你的真实安装路径！
+
+- id: mcp-handwriting-lab
+  name: '@deepseek-ai/dsh-mcp-client'
+  config:
+    serverName: handwriting-lab
+    transport: stdio
+    command: '<HWLAB_ROOT>\.venv\Scripts\python.exe'
+    args:
+      - '-m'
+      - 'hwlab.cli'
+      - 'mcp'
+    env:
+      HWLAB_ROOT: '<HWLAB_ROOT>'
+      PYTHONUTF8: '1'
+
+- id: handwriting-lab-studio-host
+  name: './lib/server.js'
+  config:
+    hwlabRoot: '<HWLAB_ROOT>'
+    studioHost: '127.0.0.1'
+    studioPort: 8767
+    allowLan: false

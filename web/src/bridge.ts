@@ -36,8 +36,14 @@ export class HwlabBridge {
 
   async init(): Promise<BridgeCapabilities> {
     const inIframe = typeof window !== 'undefined' && window.parent !== window;
+    const isHttpHosted =
+      typeof window !== 'undefined' &&
+      (window.location.search.includes('mode=http') ||
+        window.location.protocol === 'http:' ||
+        window.location.protocol === 'https:');
 
-    if (inIframe) {
+    // 当作为 DeepSeek Harness 侧栏 iframe (http://127.0.0.1:8767) 或独立浏览器打开时，0ms 瞬连本地 HTTP + SSE
+    if (inIframe && !isHttpHosted) {
       try {
         const app = new App({ name: 'HandwritingLab Studio', version: '0.3.0-beta.1' }, {});
         app.ontoolresult = (result: any) => {
@@ -170,7 +176,7 @@ export class HwlabBridge {
     return body.result;
   }
 
-  async uploadMaterial(file: File, kind: 'handout' | 'raw_data'): Promise<any> {
+  async uploadMaterial(file: File, kind: 'auto' | 'handout' | 'raw_data' = 'auto'): Promise<any> {
     const fd = new FormData();
     fd.append('file', file);
     fd.append('kind', kind);

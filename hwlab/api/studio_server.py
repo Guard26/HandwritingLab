@@ -92,11 +92,10 @@ def create_studio_app(profile_path: Optional[str] = None) -> FastAPI:
     @app.post("/api/upload/material")
     async def upload_material(
         file: UploadFile = File(...),
-        kind: str = Form("raw_data"),
+        kind: str = Form("auto"),
     ) -> JSONResponse:
         profile = ProfileConfig.load(profile_path)
-        sub = "handouts" if kind == "handout" else "raw_data"
-        dst_dir = profile.paths.output_dir.parent / "studio_materials" / sub
+        dst_dir = profile.paths.output_dir.parent / "studio_materials" / "inbox"
         dst_dir.mkdir(parents=True, exist_ok=True)
         fname = Path(file.filename or "upload.bin").name
         dst = dst_dir / fname

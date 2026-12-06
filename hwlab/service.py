@@ -630,13 +630,13 @@ def run_studio_state(
 
 def run_manage_materials(
     action: str = "list",
-    kind: str = "raw_data",
+    kind: str = "auto",
     paths: Optional[Sequence[str]] = None,
     item_id: Optional[str] = None,
     append_to_pdf: Optional[bool] = None,
     profile_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """管理本次实验上传或登记的材料（课堂 PPT/自编讲义、实验原始数据照/原始记录）。"""
+    """管理本次实验混丢的全部材料（课堂讲义/PPT + 原始数据照/签字记录，AI 自动视觉分辨，原始记录强制附 PDF 末尾）。"""
     profile = ProfileConfig.load(profile_path)
     sf = _session_file(profile)
     cur = _load_studio_session(profile)
@@ -655,12 +655,15 @@ def run_manage_materials(
             if sp in existing_paths:
                 continue
             ext = p.suffix.lower()
-            is_img_or_pdf = ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".pdf")
-            default_append = (kind == "raw_data" and is_img_or_pdf) if append_to_pdf is None else bool(append_to_pdf)
+            is_img = ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+            is_slide = ext in (".ppt", ".pptx", ".doc", ".docx", ".md")
+            eff_kind = kind if kind in ("handout", "raw_data") else ("handout" if is_slide else "raw_data")
+            # 原始实验数据照片与非讲义 PDF 默认必附在最终 PDF 末尾
+            default_append = (eff_kind == "raw_data" and (is_img or ext == ".pdf")) if append_to_pdf is None else bool(append_to_pdf)
             items.append(
                 {
                     "id": f"mat_{int(time.time() * 1000)}_{len(items)}",
-                    "kind": kind,  # "handout" (课堂PPT/讲义) | "raw_data" (原始数据/记录)
+                    "kind": eff_kind,
                     "name": p.name,
                     "path": sp,
                     "ext": ext,

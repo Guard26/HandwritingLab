@@ -5,13 +5,11 @@ import {
   CheckCircle2,
   ChevronDown,
   Eye,
-  FileSpreadsheet,
   FileText,
   FolderPlus,
+  Inbox,
   Loader2,
-  Paperclip,
   Plus,
-  Presentation,
   Scissors,
   Search,
   Send,
@@ -47,7 +45,6 @@ export const PrepareTab: React.FC<Props> = ({
   onGoTab,
   notify,
 }) => {
-  // 搜索引擎式下拉目录状态（平时收起不占空间）
   const [query, setQuery] = useState('');
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [hits, setHits] = useState<ChapterHit[]>([]);
@@ -56,10 +53,10 @@ export const PrepareTab: React.FC<Props> = ({
   const [previewImg, setPreviewImg] = useState<{ title: string; page_num: number; data_url: string } | null>(null);
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
 
-  // 材料上传与路径登记状态（课堂 PPT/自编讲义 + 原始实验数据）
-  const [dragKind, setDragKind] = useState<'handout' | 'raw_data' | null>(null);
-  const [uploadingKind, setUploadingKind] = useState<'handout' | 'raw_data' | null>(null);
-  const [pathInputKind, setPathInputKind] = useState<'handout' | 'raw_data' | null>(null);
+  // 单一统一实验材料投递区（讲义/PPT + 原始数据混丢即可，AI 自动视觉分辨！）
+  const [dragging, setDragging] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [showPathInput, setShowPathInput] = useState(false);
   const [manualPaths, setManualPaths] = useState('');
   const [uploadingBook, setUploadingBook] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -67,10 +64,7 @@ export const PrepareTab: React.FC<Props> = ({
   const [creatingWs, setCreatingWs] = useState(false);
 
   const materials: ExperimentMaterial[] = state.materials || [];
-  const handouts = materials.filter((m) => m.kind === 'handout');
-  const rawDatas = materials.filter((m) => m.kind === 'raw_data');
 
-  // 点击搜索框外部收起下拉
   useEffect(() => {
     const onDocClick = (ev: MouseEvent) => {
       if (searchBoxRef.current && !searchBoxRef.current.contains(ev.target as Node)) {
@@ -81,7 +75,6 @@ export const PrepareTab: React.FC<Props> = ({
     return () => document.removeEventListener('mousedown', onDocClick);
   }, []);
 
-  // 全量目录检索（limit=150，绝不截断全部 60 章）
   useEffect(() => {
     if (!dropdownOpen) return;
     const t = setTimeout(async () => {
@@ -133,47 +126,42 @@ export const PrepareTab: React.FC<Props> = ({
     }
   };
 
-  const handleFilesDropOrPick = async (files: FileList | null, kind: 'handout' | 'raw_data') => {
+  const handleFilesDropOrPick = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     if (!bridge.caps.canUploadFiles) {
-      setPathInputKind(kind);
+      setShowPathInput(true);
       notify('插件内嵌模式请粘贴本地文件路径，或直接拖进左侧 AI 对话框', 'info');
       return;
     }
-    setUploadingKind(kind);
+    setUploading(true);
     try {
       for (const f of Array.from(files)) {
-        await bridge.uploadMaterial(f, kind);
+        await bridge.uploadMaterial(f, 'auto');
       }
       await onRefreshState();
-      notify(`已添加 ${files.length} 个${kind === 'handout' ? '讲义/PPT' : '原始数据'}文件`, 'ok');
+      notify(`已投递 ${files.length} 份实验材料（AI 将自动识别讲义与原始数据）`, 'ok');
     } catch (e: any) {
       notify(e.message || '上传失败', 'err');
     } finally {
-      setUploadingKind(null);
+      setUploading(false);
     }
   };
 
-  const handleAddManualPaths = async (kind: 'handout' | 'raw_data') => {
+  const handleAddManualPaths = async () => {
     const lines = manualPaths
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean);
     if (lines.length === 0) return;
     try {
-      await bridge.callTool('hwlab_app_materials', { action: 'add_paths', kind, paths: lines });
+      await bridge.callTool('hwlab_app_materials', { action: 'add_paths', kind: 'auto', paths: lines });
       setManualPaths('');
-      setPathInputKind(null);
+      setShowPathInput(false);
       await onRefreshState();
       notify(`已登记 ${lines.length} 份材料路径`, 'ok');
     } catch (e: any) {
       notify(e.message || '登记路径失败', 'err');
     }
-  };
-
-  const handleToggleAppend = async (itemId: string) => {
-    await bridge.callTool('hwlab_app_materials', { action: 'toggle_append', item_id: itemId });
-    await onRefreshState();
   };
 
   const handleRemoveMaterial = async (itemId: string) => {
@@ -197,7 +185,7 @@ export const PrepareTab: React.FC<Props> = ({
     }
   };
 
-  // 核心理念「第 ① 次点击」：上传完材料后点一下，打包全部材料交给 AI 开始做实验，并进入工作区！
+  // 第 ① 次点击：混丢的全部材料交给 AI 自动视觉分拣（讲义/PPT vs 原始数据照），按规范跑图写稿
   const handleStep1StartExperiment = async () => {
     setStarting(true);
     try {
@@ -206,30 +194,26 @@ export const PrepareTab: React.FC<Props> = ({
         `请开始本次大学物理实验《${expTitle}》（页眉：院系=${header.dept || ''}，学号=${header.sid || ''}，姓名=${header.name || ''}，实验号=${header.exp_no || ''}，日期=${header.date || ''}）：`,
       ];
       if (extractedChapter?.image_paths?.length) {
-        lines.push(`\n【1. 实验书原书高清扫描页（p.${extractedChapter.start_page}-${extractedChapter.end_page}）】`);
+        lines.push(`\n【实验书原书高清扫描页（p.${extractedChapter.start_page}-${extractedChapter.end_page}）】`);
         extractedChapter.image_paths.forEach((p: string) => lines.push(`- ${p}`));
       }
-      if (handouts.length > 0) {
-        lines.push('\n【2. 自编讲义 / 课堂 PPT】');
-        handouts.forEach((m) => lines.push(`- ${m.path}`));
-      }
-      if (rawDatas.length > 0) {
-        lines.push('\n【3. 实验原始数据照 / 原始记录】');
-        rawDatas.forEach((m) => lines.push(`- ${m.path}${m.append_to_pdf ? '（最终将附在 PDF 末尾）' : ''}`));
+      if (materials.length > 0) {
+        lines.push('\n【本次投递的全部实验材料（可能混有课堂自编讲义/PPT 与手写原始实验数据照，请先自行视觉识别分类再处理）】');
+        materials.forEach((m) => lines.push(`- ${m.path}`));
       }
       if (activeMd) {
         lines.push(`\n【已有报告草稿路径】\n- ${activeMd}`);
       }
       lines.push(
-        '\n请严格按我们的大学物理实验标准执行（零 TeX Live、先数据物理一致性体检、用 Python 出 300 DPI 中文图与三线表并逐张目视复查、精简 1-3 部分 + 严谨 4-7 部分 Markdown 报告），完成后停在人类审核闸门等我审稿！',
+        '\n请严格按我们的大学物理实验标准执行（零 TeX Live、自行分拣讲义与原始数据、先做数据物理一致性体检、用 Python 出 300 DPI 中文图与三线表并逐张目视复查、精简 1-3 部分 + 严谨 4-7 部分 Markdown 报告），完成后停在人类审核闸门等我审稿；最终导出 PDF 末尾将自动附原始实验数据记录页！',
       );
       const mode = await bridge.sendToAgent(lines.join('\n'));
       notify(
         mode === 'sent'
-          ? '第 ① 步完成：已将全部实验材料发给左侧 AI 对话，AI 开始处理！'
+          ? '第 ① 步完成：已将全部材料交给左侧 AI 自动分拣与处理！'
           : mode === 'context'
-            ? '第 ① 步完成：已将全部材料附加为 AI 上下文，可直接发送启动'
-            : '第 ① 步完成：已复制完整材料与规范启动包，直接粘贴给 Codex / Antigravity / 网页 AI 即可！',
+            ? '第 ① 步完成：已将全部材料附加为 AI 上下文'
+            : '第 ① 步完成：已复制启动指令包，直接粘贴给 DeepSeek Harness / Codex 即可！',
         'ok',
       );
       onGoTab('workspace');
@@ -256,18 +240,16 @@ export const PrepareTab: React.FC<Props> = ({
   return (
     <div className="page-scroll">
       <div className="grid-2">
-        {/* 左主区：顶部搜索引擎式实验书检索 + 下方大区投递课堂PPT与原始数据 */}
+        {/* 左主区：搜索引擎式实验书检索 + 单一统一材料混丢区（AI 自动视觉识别分拣，不怕贴反！） */}
         <div className="card" style={{ display: 'flex', flexDirection: 'column', overflow: 'visible' }}>
           <div className="card-header">
             <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <BookOpen size={16} color="var(--accent)" />
-              实验方案与原始材料投递
+              实验方案与材料投递
             </span>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               {state.textbooks.length > 0 && (
-                <span className="pill tabular">
-                  已录 {state.textbooks[0].chapter_count} 章
-                </span>
+                <span className="pill tabular">已录 {state.textbooks[0].chapter_count} 章</span>
               )}
               {bridge.caps.canUploadFiles && (
                 <label className="btn sm" style={{ cursor: 'pointer' }}>
@@ -280,7 +262,7 @@ export const PrepareTab: React.FC<Props> = ({
           </div>
 
           <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 14, flex: 1 }}>
-            {/* 1. 搜索引擎式实验书下拉框（平时干净收起，点击或输入即展开全量 60 章） */}
+            {/* 1. 搜索引擎式实验书下拉框 */}
             <div ref={searchBoxRef} style={{ position: 'relative' }}>
               <div style={{ display: 'flex', gap: 6 }}>
                 <div style={{ position: 'relative', flex: 1 }}>
@@ -288,7 +270,7 @@ export const PrepareTab: React.FC<Props> = ({
                   <input
                     className="input"
                     style={{ paddingLeft: 34, paddingRight: 32 }}
-                    placeholder="搜索实验书章节（如：霍尔、杨氏模量、RLC、迈克耳孙、示波器...）"
+                    placeholder="搜索内置实验书章节（如：霍尔、杨氏模量、RLC、迈克耳孙...）"
                     value={query}
                     onFocus={() => setDropdownOpen(true)}
                     onChange={(e) => {
@@ -309,11 +291,7 @@ export const PrepareTab: React.FC<Props> = ({
                     </button>
                   )}
                 </div>
-                <button
-                  className="btn sm"
-                  onClick={() => setDropdownOpen((v) => !v)}
-                  title="展开或收起全部实验书目录"
-                >
+                <button className="btn sm" onClick={() => setDropdownOpen((v) => !v)}>
                   全部目录 <ChevronDown size={13} />
                 </button>
               </div>
@@ -327,7 +305,7 @@ export const PrepareTab: React.FC<Props> = ({
                   )}
                   {!searching && hits.length === 0 && (
                     <div style={{ padding: 14, color: 'var(--text-muted)', textAlign: 'center', fontSize: 12.5 }}>
-                      未在实验书中找到该实验 — 可能是自编讲义，请在下方直接贴入课堂 PPT！
+                      实验书中无此实验 — 直接把课堂自编 PPT / 讲义丢进下方统一材料区即可！
                     </div>
                   )}
                   {!searching &&
@@ -378,7 +356,6 @@ export const PrepareTab: React.FC<Props> = ({
               )}
             </div>
 
-            {/* 已选实验书章节紧凑胶囊 */}
             {extractedChapter && (
               <div
                 style={{
@@ -399,187 +376,113 @@ export const PrepareTab: React.FC<Props> = ({
                     {extractedChapter.end_page}，已切 {extractedChapter.page_count} 页原图）
                   </span>
                 </div>
-                <button
-                  className="btn sm ghost"
-                  onClick={() => setExtractedChapter(null)}
-                  title="移除已挂载章节"
-                >
+                <button className="btn sm ghost" onClick={() => setExtractedChapter(null)}>
                   <X size={13} />
                 </button>
               </div>
             )}
 
-            {/* 2. 下方大空白区：投喂课堂 PPT/自编讲义 + 实验原始数据（支持拖拽上传与路径粘贴） */}
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, flex: 1 }}>
-              {/* 课堂 PPT / 自编讲义投递区 */}
-              <div
-                className={`dropzone ${dragKind === 'handout' ? 'active' : ''}`}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setDragKind('handout');
-                }}
-                onDragLeave={() => setDragKind(null)}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  setDragKind(null);
-                  handleFilesDropOrPick(e.dataTransfer.files, 'handout');
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 13 }}>
-                    <Presentation size={15} color="var(--accent)" />
-                    课堂 PPT / 自编讲义
-                  </span>
-                  <div style={{ display: 'flex', gap: 4 }}>
-                    {bridge.caps.canUploadFiles && (
-                      <label className="btn sm" style={{ cursor: 'pointer' }}>
-                        {uploadingKind === 'handout' ? <Loader2 size={12} className="spin" /> : <Upload size={12} />}
-                        选择
-                        <input
-                          type="file"
-                          multiple
-                          accept=".pdf,.ppt,.pptx,.doc,.docx,.md,.png,.jpg,.jpeg"
-                          hidden
-                          onChange={(e) => handleFilesDropOrPick(e.target.files, 'handout')}
-                        />
-                      </label>
-                    )}
-                    <button
-                      className="btn sm ghost"
-                      onClick={() => setPathInputKind(pathInputKind === 'handout' ? null : 'handout')}
-                      title="粘贴本地文件路径"
-                    >
-                      <Plus size={13} />
-                    </button>
-                  </div>
+            {/* 2. 单一统一大投递区：讲义 PPT 与原始实验数据混丢即可，AI 自动视觉分辨！ */}
+            <div
+              className={`dropzone ${dragging ? 'active' : ''}`}
+              style={{ flex: 1, minHeight: 220 }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragging(true);
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragging(false);
+                handleFilesDropOrPick(e.dataTransfer.files);
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <span style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600, fontSize: 13 }}>
+                  <Inbox size={15} color="var(--accent)" />
+                  拖入本次全部实验材料（讲义 / PPT / 原始数据照混丢即可）
+                </span>
+                <div style={{ display: 'flex', gap: 4 }}>
+                  {bridge.caps.canUploadFiles && (
+                    <label className="btn sm" style={{ cursor: 'pointer' }}>
+                      {uploading ? <Loader2 size={12} className="spin" /> : <Upload size={12} />}
+                      选择文件
+                      <input
+                        type="file"
+                        multiple
+                        accept=".png,.jpg,.jpeg,.webp,.pdf,.ppt,.pptx,.doc,.docx,.csv,.xlsx,.txt,.md"
+                        hidden
+                        onChange={(e) => handleFilesDropOrPick(e.target.files)}
+                      />
+                    </label>
+                  )}
+                  <button
+                    className="btn sm ghost"
+                    onClick={() => setShowPathInput((v) => !v)}
+                    title="粘贴本地文件路径（可多行批量添加）"
+                  >
+                    <Plus size={13} /> 贴路径
+                  </button>
                 </div>
-
-                {handouts.length === 0 ? (
-                  <div style={{ flex: 1, display: 'grid', placeItems: 'center', textAlign: 'center', padding: '18px 8px', color: 'var(--text-muted)', fontSize: 12 }}>
-                    若本次实验为自编讲义或有补充要求<br />拖入 PPT / PDF 到此，不给则自动用上方实验书
-                  </div>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 160, overflowY: 'auto' }}>
-                    {handouts.map((m) => (
-                      <div key={m.id} className="mat-chip">
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={m.path}>
-                          {m.name}
-                        </span>
-                        <button className="btn sm ghost" style={{ padding: 2 }} onClick={() => handleRemoveMaterial(m.id)}>
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {pathInputKind === 'handout' && (
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <input
-                      className="input"
-                      style={{ fontSize: 12 }}
-                      placeholder="粘贴讲义/PPT绝对路径后回车..."
-                      value={manualPaths}
-                      onChange={(e) => setManualPaths(e.target.value)}
-                      onKeyDown={(e) => e.key === 'Enter' && handleAddManualPaths('handout')}
-                    />
-                    <button className="btn sm primary" onClick={() => handleAddManualPaths('handout')}>
-                      添加
-                    </button>
-                  </div>
-                )}
               </div>
 
-              {/* 实验原始数据照 / 原始记录投递区 */}
-              <div
-                className={`dropzone ${dragKind === 'raw_data' ? 'active' : ''}`}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setDragKind('raw_data');
-                }}
-                onDragLeave={() => setDragKind(null)}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  setDragKind(null);
-                  handleFilesDropOrPick(e.dataTransfer.files, 'raw_data');
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 13 }}>
-                    <FileSpreadsheet size={15} color="var(--success)" />
-                    原始实验数据 / 记录页
-                  </span>
-                  <div style={{ display: 'flex', gap: 4 }}>
-                    {bridge.caps.canUploadFiles && (
-                      <label className="btn sm" style={{ cursor: 'pointer' }}>
-                        {uploadingKind === 'raw_data' ? <Loader2 size={12} className="spin" /> : <Upload size={12} />}
-                        选择
-                        <input
-                          type="file"
-                          multiple
-                          accept=".png,.jpg,.jpeg,.webp,.pdf,.csv,.xlsx,.txt"
-                          hidden
-                          onChange={(e) => handleFilesDropOrPick(e.target.files, 'raw_data')}
-                        />
-                      </label>
-                    )}
-                    <button
-                      className="btn sm ghost"
-                      onClick={() => setPathInputKind(pathInputKind === 'raw_data' ? null : 'raw_data')}
-                      title="粘贴本地文件路径"
-                    >
-                      <Plus size={13} />
-                    </button>
+              {materials.length === 0 ? (
+                <div
+                  style={{
+                    flex: 1,
+                    display: 'grid',
+                    placeItems: 'center',
+                    textAlign: 'center',
+                    padding: '22px 12px',
+                    color: 'var(--text-muted)',
+                    fontSize: 12.5,
+                    lineHeight: 1.75,
+                  }}
+                >
+                  <div>
+                    把<strong>课堂自编 PPT / 讲义</strong>与<strong>手机拍的原始数据照 / 签字记录</strong>一起拖进来即可<br />
+                    无需手动区分类型 — AI 会自动视觉识别分拣；且原始实验数据记录将在导出时自动无损附在最终 PDF 末尾！
                   </div>
                 </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 195, overflowY: 'auto' }}>
+                  {materials.map((m) => (
+                    <div key={m.id} className="mat-chip">
+                      <span
+                        style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}
+                        title={m.path}
+                      >
+                        {m.name}
+                      </span>
+                      <span className="pill tabular" style={{ padding: '1px 7px', fontSize: 11 }}>
+                        {m.size_kb} KB
+                      </span>
+                      <button className="btn sm ghost" style={{ padding: 2 }} onClick={() => handleRemoveMaterial(m.id)}>
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
 
-                {rawDatas.length === 0 ? (
-                  <div style={{ flex: 1, display: 'grid', placeItems: 'center', textAlign: 'center', padding: '18px 8px', color: 'var(--text-muted)', fontSize: 12 }}>
-                    拖入手机拍的原始数据记录照 / 表格 / PDF<br />图片与 PDF 默认会在导出时自动附在报告末尾！
-                  </div>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 160, overflowY: 'auto' }}>
-                    {rawDatas.map((m) => (
-                      <div key={m.id} className="mat-chip">
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }} title={m.path}>
-                          {m.name}
-                        </span>
-                        <button
-                          className={`btn sm ${m.append_to_pdf ? 'primary' : 'ghost'}`}
-                          style={{ padding: '2px 6px', fontSize: 11 }}
-                          onClick={() => handleToggleAppend(m.id)}
-                          title="导出最终 PDF 时是否将此原始记录附在末尾"
-                        >
-                          <Paperclip size={11} />
-                          {m.append_to_pdf ? '附末尾' : '不附'}
-                        </button>
-                        <button className="btn sm ghost" style={{ padding: 2 }} onClick={() => handleRemoveMaterial(m.id)}>
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {pathInputKind === 'raw_data' && (
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <input
-                      className="input"
-                      style={{ fontSize: 12 }}
-                      placeholder="粘贴原始数据照片/PDF绝对路径..."
-                      value={manualPaths}
-                      onChange={(e) => setManualPaths(e.target.value)}
-                      onKeyDown={(e) => e.key === 'Enter' && handleAddManualPaths('raw_data')}
-                    />
-                    <button className="btn sm primary" onClick={() => handleAddManualPaths('raw_data')}>
-                      添加
-                    </button>
-                  </div>
-                )}
-              </div>
+              {showPathInput && (
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    className="input"
+                    style={{ fontSize: 12 }}
+                    placeholder="粘贴任意讲义/PPT或原始数据照片绝对路径后回车..."
+                    value={manualPaths}
+                    onChange={(e) => setManualPaths(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && handleAddManualPaths()}
+                  />
+                  <button className="btn sm primary" onClick={handleAddManualPaths}>
+                    添加
+                  </button>
+                </div>
+              )}
             </div>
 
-            {/* 三步极简理念：第 ① 次点击按钮 */}
+            {/* 第 ① 次点击按钮 */}
             <button
               className="btn primary"
               style={{ width: '100%', padding: '11px 16px', fontSize: 13.5, borderRadius: 12 }}
@@ -589,8 +492,8 @@ export const PrepareTab: React.FC<Props> = ({
               <span className="step-badge">1</span>
               {starting ? <Loader2 size={15} className="spin" /> : <Send size={15} />}
               {bridge.caps.canSendMessage
-                ? '开始实验 · 将全部材料交给左侧 AI 处理 →'
-                : '开始实验 · 打包材料指令给 AI 并进入工作区 →'}
+                ? '开始实验 · 交给左侧 AI 自动分拣与处理 →'
+                : '开始实验 · 复制材料启动包给 AI 并进入工作区 →'}
             </button>
           </div>
         </div>
@@ -721,7 +624,6 @@ export const PrepareTab: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* 实验书单页预览弹窗 */}
       {previewImg && (
         <div className="modal-backdrop" onClick={() => setPreviewImg(null)}>
           <div className="modal-box" style={{ width: 'min(640px, calc(100vw - 32px))' }} onClick={(e) => e.stopPropagation()}>

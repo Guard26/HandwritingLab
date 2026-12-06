@@ -7,9 +7,9 @@
 - **优先复用项目虚拟环境**：统一使用项目根目录 `.venv/Scripts/python.exe` 与 `.venv/Scripts/hwlab.exe`（已集成 PyTorch CUDA、PyMuPDF、FastAPI、numpy/scipy/matplotlib/pandas/pypdf/python-pptx）。缺包时使用 `uv pip install` 自动安装。
 - **手写数据前置硬性检查**：渲染最终手写 PDF 前，必须先运行 `hwlab_doctor` / `hwlab doctor` 检查：若 `natural_unique_chars == 0` 或 `personal_ckpt_ready == false`，**必须硬性提醒用户先通过 `hwlab studio` 的「✍️ 在线采字」或采字表录入亲笔字并微调个人模型**，严禁静默输出全楷体假手写报告！
 
-## 2. 实验教材与自编讲义读取
+## 2. 实验教材与混丢材料自动分拣
 - 若用户报出实验名但未给 PPT，优先调 `hwlab_textbook_search` 与 `hwlab_textbook_extract`（0.4s 切出图片版实验书原页 PNG）直接多模态视觉读取公式、电路图与思考题（零 OCR 乱码）；
-- 若用户提供了课堂自编讲义/PPT，以课堂讲义要求为最高优先级。
+- 用户可能把**课堂自编讲义/PPT 与手机拍的原始实验数据/签字记录混在一起投递**——AI 必须先主动视觉识别分类（分清哪些是讲义要求、哪些是原始测量数据与待附末尾的签字记录页），绝不要求用户手动分框；有课堂讲义时以课堂讲义要求为最高优先级。
 
 ## 3. 两步走数据体检与 300 DPI 中文作图铁律
 - **先体检后出图**：读取原始数据后先用 Python 检查单调性、离群点、$R^2$、符号与量级及模糊手写数字；有异常先用大白话一次性对齐，无异常则直接出图成稿。
