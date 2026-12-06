@@ -24,7 +24,7 @@ model:
   augment_repeated_natural: true
 
 render:
-  paper: "configs/papers/blank_a4.yaml"
+  paper: "configs/papers/nju_physics.yaml"
   stroke_weight: 1.0          # 忠实原笔触校准因子（默认 1.0，微调范围 0.90~1.15）
   dpi: 220.0
   jpeg_quality: 86

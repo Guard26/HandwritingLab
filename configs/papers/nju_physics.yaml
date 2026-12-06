@@ -1,7 +1,7 @@
 # 南京大学物理实验报告纸模板配置（数据驱动，零像素硬编码）
 name: nju_physics
 description: "南京大学物理实验报告纸（2052x3000 扫描底图）"
-background_image: "local/papers/nju_report_paper.jpg"
+background_image: "configs/papers/assets/nju_report_paper.jpg"
 page_size: [2052, 3000]
 dpi: 245.0
 
