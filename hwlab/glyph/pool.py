@@ -281,36 +281,55 @@ class GlyphPool:
         )
         t0 = time.time()
 
-        # 为每个 (ch, v_idx) 通过 IDS 结构感知风格检索挑选最匹配亲笔参考字 + 唯一生理微形变种子
+        # 分批增量生成 + 实时进度打印 + 每批即时落盘（支持中途打断断点续传，绝不白跑！）
         batch_chars = [ch for ch, _ in tasks]
         batch_styles = [self.pick_style_ref(ch, v_idx, style_refs) for ch, v_idx in tasks]
         batch_vseeds = [None if v_idx == 1 else (ord(ch) * 997 + v_idx * 7919) for ch, v_idx in tasks]
 
-        gen_imgs = backend.generate_batch(
-            chars=batch_chars,
-            style_image_paths=batch_styles,
-            seed=2026 + len(self.ai_cache) * 13,
-            variant_seeds=batch_vseeds,
-        )
+        # 按后端安全显存批次切块，每算完一块立刻保存 PNG 与 cache_index.json
+        chunk_sz = max(1, int(getattr(backend, "_effective_batch_size", lambda: self.model_cfg.batch_size)()))
+        # 若后端尚未初始化，先触发加载以拿到真实显卡适配后的 chunk_sz
+        if hasattr(backend, "_ensure_loaded"):
+            backend._ensure_loaded()
+            chunk_sz = max(1, int(getattr(backend, "_effective_batch_size", lambda: self.model_cfg.batch_size)()))
 
-        for (ch, v_idx), pil_im in zip(tasks, gen_imgs):
-            g = np.array(pil_im.convert("L"))
-            cropped = calibrate_ai_ink(g, target_dark=self.target_ink_dark)
-            fname = f"AI_U{ord(ch):04X}_v{v_idx}.png"
-            fpath = self.paths.glyph_cache_dir / fname
-            Image.fromarray(cropped).save(fpath)
-            self.ai_cache.setdefault(ch, []).append({
-                "file": fname,
-                "w": int(cropped.shape[1]),
-                "h": int(cropped.shape[0]),
-            })
+        total_n = len(tasks)
+        base_seed = 2026 + len(self.ai_cache) * 13
+        for start in range(0, total_n, chunk_sz):
+            end = min(total_n, start + chunk_sz)
+            gen_imgs = backend.generate_batch(
+                chars=batch_chars[start:end],
+                style_image_paths=batch_styles[start:end],
+                seed=base_seed + start,
+                variant_seeds=batch_vseeds[start:end],
+            )
+            for (ch, v_idx), pil_im in zip(tasks[start:end], gen_imgs):
+                g = np.array(pil_im.convert("L"))
+                cropped = calibrate_ai_ink(g, target_dark=self.target_ink_dark)
+                fname = f"AI_U{ord(ch):04X}_v{v_idx}.png"
+                fpath = self.paths.glyph_cache_dir / fname
+                Image.fromarray(cropped).save(fpath)
+                self.ai_cache.setdefault(ch, []).append({
+                    "file": fname,
+                    "w": int(cropped.shape[1]),
+                    "h": int(cropped.shape[0]),
+                })
 
-        for items in self.ai_cache.values():
-            for it in items:
-                it["file"] = Path(it["file"]).name
+            for items in self.ai_cache.values():
+                for it in items:
+                    it["file"] = Path(it["file"]).name
+            with open(self.cache_meta_path, "w", encoding="utf-8") as f:
+                json.dump(self.ai_cache, f, ensure_ascii=False, indent=2)
 
-        with open(self.cache_meta_path, "w", encoding="utf-8") as f:
-            json.dump(self.ai_cache, f, ensure_ascii=False, indent=2)
+            elapsed = time.time() - t0
+            speed = elapsed / max(1, end)
+            eta = speed * (total_n - end)
+            print(
+                f"[GlyphPool] 补字进度 {end}/{total_n} ({end * 100.0 / total_n:.1f}%) · "
+                f"已耗时 {elapsed:.1f}s ({speed:.2f}s/张) · 预计剩余 {eta:.0f}s",
+                flush=True,
+            )
+
         self.invalidate_caches()
 
         dt = time.time() - t0

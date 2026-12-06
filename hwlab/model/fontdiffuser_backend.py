@@ -232,7 +232,36 @@ class FontDiffuserBackend(FontGeneratorBackend):
         ])
         bf16_ok = bool(self.cfg.use_bf16 and device.startswith("cuda") and torch.cuda.is_bf16_supported())
         bf16_tag = "bf16" if bf16_ok else "fp32"
-        print(f"[FontDiffuserBackend] Loaded {ckpt_dir.name} on {device} ({bf16_tag}, steps={self.cfg.num_inference_steps}, batch={self.cfg.batch_size})")
+        eff_bs = self._effective_batch_size()
+        print(
+            f"[FontDiffuserBackend] Loaded {ckpt_dir.name} on {device} ({bf16_tag}, steps={self.cfg.num_inference_steps}, "
+            f"batch={eff_bs}/{self.cfg.batch_size})",
+            flush=True,
+        )
+        if device == "cpu":
+            print(
+                "[FontDiffuserBackend] 警告：当前正在使用 CPU 推理（速度极慢）！如本机有 NVIDIA 显卡，请检查 CUDA 版 PyTorch 是否安装正确。",
+                flush=True,
+            )
+
+    def _effective_batch_size(self) -> int:
+        """按显存容量自动限制安全 batch_size，防止 8 GB 笔记本显卡触发 Windows 共享内存龟速换页！"""
+        cfg_bs = max(1, int(self.cfg.batch_size))
+        if self._device == "cpu":
+            return min(cfg_bs, 4)
+        try:
+            import torch
+            if torch.cuda.is_available():
+                vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+                if vram_gb <= 6.5:
+                    return min(cfg_bs, 8)
+                if vram_gb <= 9.0:
+                    return min(cfg_bs, 16)
+                if vram_gb <= 12.5:
+                    return min(cfg_bs, 32)
+        except Exception:
+            pass
+        return cfg_bs
 
     def _load_style_tensor(self, path: Path):
         key = str(path)
@@ -263,7 +292,7 @@ class FontDiffuserBackend(FontGeneratorBackend):
         if guidance_scale is not None:
             self._pipe.guidance_scale = float(guidance_scale)
         res = self.cfg.resolution
-        batch_sz = max(1, int(self.cfg.batch_size))
+        batch_sz = self._effective_batch_size()
         use_bf16 = bool(self.cfg.use_bf16 and self._device.startswith("cuda") and torch.cuda.is_bf16_supported())
         results: List[Image.Image] = []
 
@@ -311,6 +340,9 @@ class FontDiffuserBackend(FontGeneratorBackend):
                         correcting_x0_fn=None,
                     )
                 results.extend(gen_imgs)
+                del content_batch, style_batch
+                if self._device.startswith("cuda"):
+                    torch.cuda.empty_cache()
         finally:
             self._pipe.guidance_scale = orig_cfg
 
