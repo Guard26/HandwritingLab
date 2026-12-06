@@ -1,0 +1,36 @@
+# Python & Virtual Environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+
+# Frontend build deps
+web/node_modules/
+web/.vite/
+
+# 个人隐私、亲笔数据、模型权重、教材 PDF 与本地输出（严禁提交到公开仓库！）
+local/
+personal_ckpt/
+filled_sheets/
+dataset/
+glyph_cache/
+demo_output/
+test_outputs/
+templates/
+
+# 第三方模型源码与官方大模型权重（按 README 指引下载）
+FontDiffuser/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.pdf
+*.log

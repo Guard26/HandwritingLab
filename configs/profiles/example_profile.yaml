@@ -1,0 +1,41 @@
+# HandwritingLab 示例个人配置文件（复制为 local/profile.yaml 并按需修改）
+# local/ 目录默认在 .gitignore 中，确保个人姓名、学号与亲笔数据不会被误提交。
+
+paths:
+  fontdiffuser_dir: "FontDiffuser"
+  base_ckpt_dir: "FontDiffuser/ckpt"
+  personal_ckpt_dir: "local/ckpt/personal_v1"
+  templates_dir: "local/templates"
+  filled_sheets_dir: "local/filled_sheets"
+  dataset_dir: "local/dataset"
+  glyph_cache_dir: "local/glyph_cache"
+  output_dir: "local/output"
+
+model:
+  resolution: 96
+  guidance_scale: 6.0
+  num_inference_steps: 16
+  batch_size: 48
+  use_bf16: true
+  hanzi_mode: "ai_only"       # 全部中文汉字由 AI 按需动态生成多变体（彻底消灭同字雷同）；数符/角标走亲笔直出
+  style_retrieval: "ids"      # 推理期零成本 Unicode IDS 结构感知同偏旁风格检索（推荐）
+  min_variants: 1             # 全文仅出现 1 次的字仅算 1 张（省 GPU 算力）
+  max_variants: 5             # 同一汉字最多生成 5 个独立变体 + 洗牌发牌轮换
+  augment_repeated_natural: true
+
+render:
+  paper: "configs/papers/blank_a4.yaml"
+  stroke_weight: 1.0          # 忠实原笔触校准因子（默认 1.0，微调范围 0.90~1.15）
+  dpi: 220.0
+  jpeg_quality: 86
+  seed: 2026
+  qa_enabled: true            # 开启后渲染同时生成高清质检板，便于接入的 Agent 自动查错修字
+
+default_header:
+  dept: "物理学院"
+  sid: "000000000"
+  name: "示例同学"
+  teacher: ""
+  exp_no: "一"
+  title: "大学物理实验"
+  date: "2026.01.01"

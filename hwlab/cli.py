@@ -1,0 +1,468 @@
+"""
+HandwritingLab 命令行工具 (hwlab CLI — 薄交互壳，全部业务编排委托 hwlab.service)
+
+子命令体系：
+  hwlab doctor            — 环境、GPU、字体、权重与字库体检
+  hwlab init              — 初始化本地隐私隔离区 local/ 与个人配置
+  hwlab sheet generate    — 生成 150 / 300 / 300-delta 采字表及 --from-md / --chars 补充页
+  hwlab sheet extract     — 自动纠偏切片并同步产出 chars_96 / chars_natural
+  hwlab sheet coverage    — 基于 Unicode IDS 量化评估当前亲笔字库部件与结构覆盖率
+  hwlab train             — 启动 RTX bf16 防过拟合个人笔迹微调
+  hwlab render <md>       — Markdown + 图表一键输出多页手写 PDF（含 --qa 质检开关）
+  hwlab qa sheet|repair   — 生成双列审字质检板 / 高 CFG 外科手术定向纠错
+  hwlab workspace create  — 一键建立标准实验/文档工作区目录
+  hwlab ingest <img_path> — 本地特征预判与按类别自动规范命名归档
+  hwlab mcp               — 启动标准 JSON-RPC 2.0 over stdio MCP Server
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+from typing import Dict, List, Optional
+
+from hwlab import __version__
+from hwlab.config import find_project_root
+from hwlab.data.ingest import VALID_CATEGORIES
+from hwlab.service import (
+    run_build_qa_sheet,
+    run_create_workspace,
+    run_doctor,
+    run_extract_sheets,
+    run_extract_textbook_chapter,
+    run_generate_sheet,
+    run_import_textbook,
+    run_ingest_image,
+    run_list_textbooks,
+    run_render_markdown,
+    run_repair_glyphs,
+    run_search_textbook,
+    run_sheet_coverage,
+    run_train,
+)
+
+
+def _parse_kv_pairs(pairs: Optional[List[str]]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for item in pairs or []:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _emit_json(data: object) -> None:
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    report = run_doctor(args.profile)
+    if args.json:
+        _emit_json(report)
+        return 0
+    gpu = report["gpu"]
+    m = report["models"]
+    g = report["glyphs"]
+    print(f"=== HandwritingLab v{report['version']} 环境体检 ===")
+    print(f"项目根目录 : {report['project_root']}")
+    print(f"当前配置   : {report['profile_path']}")
+    if gpu.get("available"):
+        print(f"GPU        : [OK] {gpu['name']} ({gpu['vram_gb']} GB, bf16={gpu.get('bf16_supported')})")
+    else:
+        print("GPU        : [WARN] 未检测到 CUDA GPU（将仅使用 CPU / 既有缓存）")
+    print(f"底模仓库   : {'[OK]' if m['fontdiffuser_repo'] else '[MISS]'}")
+    print(f"个人权重   : {'[OK]' if m['personal_ckpt_ready'] else '[MISS]'} {m['personal_ckpt_dir']} ({m['personal_ckpt_mb']} MB)")
+    print(f"亲笔字库   : {'[OK]' if g['natural_index_ready'] else '[MISS]'} {g['natural_unique_chars']} 字符 / {g['natural_compounds']} 复合角标")
+    print(f"AI 缓存库  : {g['ai_cached_chars']} 个已缓存汉字")
+    print(f"系统字体   : song={report['fonts']['song']} | kai={report['fonts']['kai']}")
+    print(f"默认纸张   : {report['paper']}")
+    return 0
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    root = find_project_root()
+    local_dir = root / "local"
+    for sub in ("templates", "filled_sheets", "dataset", "ckpt", "glyph_cache", "papers", "output"):
+        (local_dir / sub).mkdir(parents=True, exist_ok=True)
+    dst_profile = local_dir / "profile.yaml"
+    src_example = root / "configs" / "profiles" / "example_profile.yaml"
+    if dst_profile.exists() and not args.force:
+        print(f"[Init] 个人配置文件已存在（保留原内容）: {dst_profile}")
+    else:
+        shutil.copy2(src_example, dst_profile)
+        print(f"[Init] 已创建本地个人配置文件: {dst_profile}")
+    return 0
+
+
+def cmd_sheet_generate(args: argparse.Namespace) -> int:
+    res = run_generate_sheet(
+        preset=args.preset,
+        from_md=args.from_md,
+        compound_only=args.compound_only,
+        top_k=args.top_k,
+        variants=args.variants,
+        extra_chars=args.chars,
+        out_dir=args.out_dir,
+        profile_path=args.profile,
+    )
+    if args.json:
+        _emit_json(res)
+    elif res["compounds_extracted"]:
+        top_s = ", ".join(f"{c['key']}({c['count']})" for c in res["compounds_extracted"][:15])
+        print(f"[Sheet] 提取到 {len(res['compounds_extracted'])} 个高频带角标变量: {top_s}")
+    return 0
+
+
+def cmd_sheet_extract(args: argparse.Namespace) -> int:
+    res = run_extract_sheets(args.manifest, args.filled_dir, args.dataset_dir, args.profile)
+    if args.json:
+        _emit_json(res)
+    return 0
+
+
+def cmd_sheet_coverage(args: argparse.Namespace) -> int:
+    cov = run_sheet_coverage(args.profile)
+    if args.json:
+        _emit_json(cov)
+        return 0
+    print("=== 亲笔汉字库 Unicode IDS 部件与结构覆盖体检 ===")
+    print(f"当前亲笔汉字数 : {cov['charset_size']} 字（基准：GB2312 一级 {cov['corpus_size']} 常用字）")
+    print(f"12种结构覆盖   : {cov['idc_structures_covered']}/{cov['idc_structures_total']} (缺失: {cov['idc_missing'] or '无'})")
+    print(f"加权部件覆盖率 : {cov['weighted_component_coverage']*100:.2f}%")
+    print(f"核心部件覆盖   : {cov['core_components_covered']}/{cov['core_components_total']} ({cov['core_component_ratio']*100:.1f}%)")
+    top_miss = ", ".join(f"{x['component']}({x['freq_in_3500']})" for x in cov["missing_top_components"][:12])
+    print(f"最缺高频偏旁   : {top_miss}")
+    if cov["weighted_component_coverage"] < 0.88:
+        print("💡 建议运行: `hwlab sheet generate --preset 300-delta` 生成 3 页增量补盲表，免重抄即可跃升至 91%+ 覆盖率！")
+    return 0
+
+
+def cmd_train(args: argparse.Namespace) -> int:
+    res = run_train(args.steps, args.batch_size, args.eval_every, args.save_all_steps, args.profile)
+    if args.json:
+        _emit_json(res)
+    return 0
+
+
+def cmd_render(args: argparse.Namespace) -> int:
+    qa_flag: Optional[bool] = True if args.qa else (False if args.no_qa else None)
+    res = run_render_markdown(
+        input_md=args.input,
+        output_pdf=args.output,
+        profile_path=args.profile,
+        paper=args.paper,
+        images_dir=args.images_dir,
+        no_images=args.no_images,
+        keep_draft_notes=args.keep_draft_notes,
+        start_page=args.start_page,
+        header_overrides=_parse_kv_pairs(args.header),
+        stroke_weight=args.stroke_weight,
+        hanzi_mode=args.hanzi_mode,
+        style_retrieval=args.style_retrieval,
+        max_variants=args.max_variants,
+        em_body=args.em,
+        line_step=args.line_step,
+        dpi=args.dpi,
+        jpeg_quality=args.jpeg_quality,
+        preview_dir=args.preview_dir,
+        no_preview=args.no_preview,
+        seed=args.seed,
+        no_gpu=args.no_gpu,
+        qa_enabled=qa_flag,
+        qa_dir=args.qa_dir,
+    )
+    if args.json:
+        _emit_json(res)
+    else:
+        qa_info = res.get("qa_info")
+        qa_msg = f" | 质检板 {len(qa_info['qa_sheets'])} 张 (初筛 {qa_info['flagged_count']})" if qa_info else ""
+        print(
+            f"[Render] 完成！共 {res['pages']} 页 ({res['size_mb']} MB)，嵌入图表 {res['images_embedded']} 张{qa_msg} | "
+            f"CPU 排版 {res['cpu_layout_seconds']:.2f}s | GPU 补字 {res['gpu_stats']['gpu_seconds']}s | 总耗时 {res['total_seconds']:.2f}s"
+        )
+    return 0
+
+
+def cmd_qa_sheet(args: argparse.Namespace) -> int:
+    info = run_build_qa_sheet(args.from_md, args.chars, args.out_dir, args.threshold, args.profile)
+    if args.json:
+        _emit_json(info)
+    else:
+        print(f"[QA] 生成 {len(info['qa_sheets'])} 张质检对照板（{info['total_variants']} 变体，初筛红框 {info['flagged_count']} 个）")
+        for sp in info["qa_sheets"]:
+            print(f"  -> {sp}")
+    return 0
+
+
+def cmd_qa_repair(args: argparse.Namespace) -> int:
+    items = [x.strip() for x in args.items.split(",") if x.strip()]
+    res = run_repair_glyphs(items, args.cfg, args.candidates, args.warp, args.compare_out, args.profile)
+    if args.json:
+        _emit_json(res)
+    else:
+        print(f"[QA Repair] 已重修 {len(res['repaired'])} 个字形 ({res['gpu_seconds']}s)，对比图: {res['compare_image']}")
+        if res["stubborn_chars"]:
+            print(f"[提示] 顽固字建议补写采字格: {''.join(res['stubborn_chars'])}")
+    return 0
+
+
+def cmd_workspace_create(args: argparse.Namespace) -> int:
+    meta = run_create_workspace(args.name, args.base_dir, args.profile)
+    if args.json:
+        _emit_json(meta)
+    else:
+        print(f"[Workspace] 已创建标准工作区: {meta['workspace_dir']}")
+    return 0
+
+
+def cmd_ingest(args: argparse.Namespace) -> int:
+    res = run_ingest_image(
+        src_path=args.src,
+        category=args.category,
+        workspace_dir=args.workspace_dir,
+        sheet_id=args.sheet_id,
+        target_name=args.target_name,
+        move=args.move,
+        dry_run=args.dry_run,
+        profile_path=args.profile,
+    )
+    if args.json or res["mode"] == "dry_run_hint":
+        _emit_json(res)
+    else:
+        print(f"[Ingest] [{res['category']}] {res['source']} -> {res['destination']}\n  下一步: {res['next_action']}")
+    return 0
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from hwlab.api.mcp_server import run_stdio_server
+
+    return run_stdio_server()
+
+
+def cmd_studio(args: argparse.Namespace) -> int:
+    from hwlab.api.studio_server import run_studio_server
+
+    return run_studio_server(
+        host=args.host,
+        port=args.port,
+        profile_path=args.profile,
+        open_browser=not args.no_open,
+    )
+
+
+def cmd_textbook_import(args: argparse.Namespace) -> int:
+    res = run_import_textbook(
+        pdf_path=args.pdf,
+        title=args.title,
+        copy_file=not args.no_copy,
+        profile_path=args.profile,
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(f"已导入实验书《{res['title']}》({res['total_pages']} 页, {res['chapter_count']} 章, ID={res['id']})")
+    return 0
+
+
+def cmd_textbook_search(args: argparse.Namespace) -> int:
+    res = run_search_textbook(query=args.query, book_id=args.book, limit=args.limit, profile_path=args.profile)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        for h in res["hits"]:
+            print(f"[{h['start_page']:>3d}-{h['end_page']:<3d}] {h['title']} ({h['book_title']})")
+    return 0
+
+
+def cmd_textbook_extract(args: argparse.Namespace) -> int:
+    res = run_extract_textbook_chapter(
+        query=args.query,
+        book_id=args.book,
+        start_page=args.start,
+        end_page=args.end,
+        out_dir=args.out_dir,
+        dpi=args.dpi,
+        profile_path=args.profile,
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(f"已切出 {res['page_count']} 页 ({res['start_page']}-{res['end_page']}) -> {res['out_dir']} ({res['elapsed_seconds']}s)")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="hwlab", description="HandwritingLab 个人手写笔迹数字化与科学排版工具")
+    parser.add_argument("-V", "--version", action="version", version=f"hwlab {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_doc = sub.add_parser("doctor", help="体检 GPU、底模、个人权重、字库与字体环境")
+    p_doc.add_argument("--profile", type=str, default=None)
+    p_doc.add_argument("--json", action="store_true")
+    p_doc.set_defaults(func=cmd_doctor)
+
+    p_init = sub.add_parser("init", help="初始化本地 local/ 目录与个人配置模板")
+    p_init.add_argument("--force", action="store_true")
+    p_init.set_defaults(func=cmd_init)
+
+    p_sheet = sub.add_parser("sheet", help="采字模板生成、切片与 IDS 覆盖体检")
+    sheet_sub = p_sheet.add_subparsers(dest="sheet_cmd", required=True)
+
+    p_sg = sheet_sub.add_parser("generate", help="生成采字表（150 / 300 / 300-delta / --from-md / --chars）")
+    p_sg.add_argument("--profile", type=str, default=None)
+    p_sg.add_argument("--preset", choices=["150", "300", "300-delta"], default="150")
+    p_sg.add_argument("--from-md", type=str, default=None)
+    p_sg.add_argument("--chars", type=str, default=None)
+    p_sg.add_argument("--compound-only", action="store_true")
+    p_sg.add_argument("--top-k", type=int, default=25)
+    p_sg.add_argument("--variants", type=int, default=2)
+    p_sg.add_argument("--out-dir", type=str, default=None)
+    p_sg.add_argument("--json", action="store_true")
+    p_sg.set_defaults(func=cmd_sheet_generate)
+
+    p_se = sheet_sub.add_parser("extract", help="从已写采集表自动透视纠偏并切片导出全套字库")
+    p_se.add_argument("--profile", type=str, default=None)
+    p_se.add_argument("--manifest", type=str, default=None)
+    p_se.add_argument("--filled-dir", type=str, default=None)
+    p_se.add_argument("--dataset-dir", type=str, default=None)
+    p_se.add_argument("--json", action="store_true")
+    p_se.set_defaults(func=cmd_sheet_extract)
+
+    p_sc = sheet_sub.add_parser("coverage", help="基于 Unicode IDS 量化评估亲笔字库部件与结构覆盖率")
+    p_sc.add_argument("--profile", type=str, default=None)
+    p_sc.add_argument("--json", action="store_true")
+    p_sc.set_defaults(func=cmd_sheet_coverage)
+
+    p_tr = sub.add_parser("train", help="使用个人手写样本微调 FontDiffuser（bf16 + safetensors）")
+    p_tr.add_argument("--profile", type=str, default=None)
+    p_tr.add_argument("--steps", type=int, default=600)
+    p_tr.add_argument("--batch-size", type=int, default=8)
+    p_tr.add_argument("--eval-every", type=int, default=150)
+    p_tr.add_argument("--save-all-steps", action="store_true")
+    p_tr.add_argument("--json", action="store_true")
+    p_tr.set_defaults(func=cmd_train)
+
+    p_rd = sub.add_parser("render", help="将 Markdown 报告与高清图表一键排版为个人手写多页 PDF")
+    p_rd.add_argument("input", type=str)
+    p_rd.add_argument("-o", "--output", type=str, default=None)
+    p_rd.add_argument("--profile", type=str, default=None)
+    p_rd.add_argument("--paper", type=str, default=None)
+    p_rd.add_argument("--images-dir", type=str, default=None)
+    p_rd.add_argument("--no-images", action="store_true")
+    p_rd.add_argument("--keep-draft-notes", action="store_true")
+    p_rd.add_argument("--start-page", type=int, default=1)
+    p_rd.add_argument("--header", action="append", default=None)
+    p_rd.add_argument("--stroke-weight", type=float, default=None)
+    p_rd.add_argument("--hanzi-mode", choices=["ai_only", "hybrid"], default=None)
+    p_rd.add_argument("--style-retrieval", choices=["ids", "aspect"], default=None)
+    p_rd.add_argument("--max-variants", type=int, default=None)
+    p_rd.add_argument("--em", type=float, default=None)
+    p_rd.add_argument("--line-step", type=float, default=None)
+    p_rd.add_argument("--dpi", type=float, default=None)
+    p_rd.add_argument("--jpeg-quality", type=int, default=None)
+    p_rd.add_argument("--preview-dir", type=str, default=None)
+    p_rd.add_argument("--no-preview", action="store_true")
+    p_rd.add_argument("--seed", type=int, default=None)
+    p_rd.add_argument("--no-gpu", action="store_true")
+    p_rd.add_argument("--qa", action="store_true")
+    p_rd.add_argument("--no-qa", action="store_true")
+    p_rd.add_argument("--qa-dir", type=str, default=None)
+    p_rd.add_argument("--json", action="store_true")
+    p_rd.set_defaults(func=cmd_render)
+
+    p_qa = sub.add_parser("qa", help="AI 视觉审字质检板与高 CFG 外科手术定向纠错")
+    qa_sub = p_qa.add_subparsers(dest="qa_cmd", required=True)
+
+    p_qs = qa_sub.add_parser("sheet", help="生成「标准宋体 vs AI手写」质检对照板 PNG")
+    p_qs.add_argument("--profile", type=str, default=None)
+    p_qs.add_argument("--from-md", type=str, default=None)
+    p_qs.add_argument("--chars", type=str, default=None)
+    p_qs.add_argument("--out-dir", type=str, default=None)
+    p_qs.add_argument("--threshold", type=float, default=0.42)
+    p_qs.add_argument("--json", action="store_true")
+    p_qs.set_defaults(func=cmd_qa_sheet)
+
+    p_qr = qa_sub.add_parser("repair", help="对质检挑出的坏字执行高 CFG 定向纠错重生成")
+    p_qr.add_argument("--profile", type=str, default=None)
+    p_qr.add_argument("--items", type=str, required=True)
+    p_qr.add_argument("--cfg", type=float, default=8.0)
+    p_qr.add_argument("--candidates", type=int, default=4)
+    p_qr.add_argument("--warp", type=float, default=0.20)
+    p_qr.add_argument("--compare-out", type=str, default=None)
+    p_qr.add_argument("--json", action="store_true")
+    p_qr.set_defaults(func=cmd_qa_repair)
+
+    p_ws = sub.add_parser("workspace", help="自动创建规范实验/文档工作区目录")
+    ws_sub = p_ws.add_subparsers(dest="ws_cmd", required=True)
+    p_wsc = ws_sub.add_parser("create", help="创建标准工作区（raw_photos / figures / reports / output）")
+    p_wsc.add_argument("name", type=str)
+    p_wsc.add_argument("--base-dir", type=str, default=None)
+    p_wsc.add_argument("--profile", type=str, default=None)
+    p_wsc.add_argument("--json", action="store_true")
+    p_wsc.set_defaults(func=cmd_workspace_create)
+
+    p_ing = sub.add_parser("ingest", help="图片特征预判与按类别自动规范命名归档")
+    p_ing.add_argument("src", type=str)
+    p_ing.add_argument("--category", choices=list(VALID_CATEGORIES), default=None)
+    p_ing.add_argument("--workspace-dir", type=str, default=None)
+    p_ing.add_argument("--sheet-id", type=str, default=None)
+    p_ing.add_argument("--target-name", type=str, default=None)
+    p_ing.add_argument("--move", action="store_true")
+    p_ing.add_argument("--dry-run", action="store_true")
+    p_ing.add_argument("--profile", type=str, default=None)
+    p_ing.add_argument("--json", action="store_true")
+    p_ing.set_defaults(func=cmd_ingest)
+
+    p_mcp = sub.add_parser("mcp", help="启动标准 JSON-RPC 2.0 over stdio MCP Server（含 SEP-1865 MCP App）")
+    p_mcp.set_defaults(func=cmd_mcp)
+
+    p_st = sub.add_parser("studio", help="启动跨平台浏览器手写画布（供 Codex/DeepSeek/网页AI 用户使用）")
+    p_st.add_argument("--host", type=str, default="127.0.0.1")
+    p_st.add_argument("--port", type=int, default=8765)
+    p_st.add_argument("--profile", type=str, default=None)
+    p_st.add_argument("--no-open", action="store_true")
+    p_st.set_defaults(func=cmd_studio)
+
+    p_tb = sub.add_parser("textbook", help="图片版物理实验书导入、章节检索与按章极速切图")
+    tb_sub = p_tb.add_subparsers(dest="tb_cmd", required=True)
+
+    p_tbi = tb_sub.add_parser("import", help="导入 PDF 实验书并自动解析书签目录")
+    p_tbi.add_argument("pdf", type=str)
+    p_tbi.add_argument("--title", type=str, default=None)
+    p_tbi.add_argument("--no-copy", action="store_true")
+    p_tbi.add_argument("--profile", type=str, default=None)
+    p_tbi.add_argument("--json", action="store_true")
+    p_tbi.set_defaults(func=cmd_textbook_import)
+
+    p_tbs = tb_sub.add_parser("search", help="按关键词检索实验书章节")
+    p_tbs.add_argument("query", type=str, nargs="?", default="")
+    p_tbs.add_argument("--book", type=str, default=None)
+    p_tbs.add_argument("--limit", type=int, default=20)
+    p_tbs.add_argument("--profile", type=str, default=None)
+    p_tbs.add_argument("--json", action="store_true")
+    p_tbs.set_defaults(func=cmd_textbook_search)
+
+    p_tbe = tb_sub.add_parser("extract", help="按章节名或页码范围将扫描实验书切为高清 PNG")
+    p_tbe.add_argument("query", type=str, nargs="?", default=None)
+    p_tbe.add_argument("--book", type=str, default=None)
+    p_tbe.add_argument("--start", type=int, default=None)
+    p_tbe.add_argument("--end", type=int, default=None)
+    p_tbe.add_argument("--out-dir", type=str, default=None)
+    p_tbe.add_argument("--dpi", type=int, default=160)
+    p_tbe.add_argument("--profile", type=str, default=None)
+    p_tbe.add_argument("--json", action="store_true")
+    p_tbe.set_defaults(func=cmd_textbook_extract)
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

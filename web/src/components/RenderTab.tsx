@@ -1,0 +1,852 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  FileCode2,
+  Loader2,
+  Paperclip,
+  PenTool,
+  Plus,
+  RefreshCw,
+  Save,
+  Send,
+  Sparkles,
+  Wrench,
+  X,
+  Zap,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { bridge } from '../bridge';
+import type { ExperimentMaterial, GlyphBox, GlyphCompareItem, RenderPageData, StudioState } from '../types';
+
+interface Props {
+  state: StudioState;
+  activeMd: string;
+  header: Record<string, string>;
+  materials: ExperimentMaterial[];
+  refreshToken: number;
+  autoGpuTrigger: number;
+  onRefreshState: () => Promise<void>;
+  notify: (msg: string, kind?: 'ok' | 'err' | 'info') => void;
+}
+
+interface Rect {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+export const RenderTab: React.FC<Props> = ({
+  state,
+  activeMd,
+  header,
+  materials,
+  refreshToken,
+  autoGpuTrigger,
+  onRefreshState,
+  notify,
+}) => {
+  const [paper, setPaper] = useState(state.session.last_paper || state.render_defaults.paper || 'nju_physics');
+  const [strokeWeight, setStrokeWeight] = useState<number>(
+    state.session.last_stroke_weight ?? state.render_defaults.stroke_weight ?? 1.0,
+  );
+  const [previewDir, setPreviewDir] = useState<string>(state.session.last_preview_dir || '');
+  const [pdfPath, setPdfPath] = useState<string>(state.session.last_pdf || '');
+  const [pageNum, setPageNum] = useState<number>(1);
+  const [pageData, setPageData] = useState<RenderPageData | null>(null);
+  const [loadingPage, setLoadingPage] = useState(false);
+  const [rendering, setRendering] = useState(false);
+  const [renderLabel, setRenderLabel] = useState('');
+  const [zoom, setZoom] = useState<number>(100);
+  const [showSuspects, setShowSuspects] = useState<boolean>(true);
+  const [showMdSplit, setShowMdSplit] = useState<boolean>(false);
+  const [mdText, setMdText] = useState<string>('');
+  const [mdDirty, setMdDirty] = useState<boolean>(false);
+
+  // 鼠标框选修字状态
+  const frameRef = useRef<HTMLDivElement | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
+  const [lasso, setLasso] = useState<Rect | null>(null);
+  const [selectedBoxes, setSelectedBoxes] = useState<GlyphBox[]>([]);
+  const [compareItems, setCompareItems] = useState<GlyphCompareItem[]>([]);
+  const [checkedKeys, setCheckedKeys] = useState<Record<string, boolean>>({});
+  const [loadingCompare, setLoadingCompare] = useState(false);
+  const [repairing, setRepairing] = useState(false);
+  const [cfgBoost, setCfgBoost] = useState<number>(8.0);
+
+  // 第 ③ 步集成导出悬浮弹窗（支持自动把原始实验记录/数据照附在 PDF 末尾！）
+  const [showExport, setShowExport] = useState(false);
+  const [exportFilename, setExportFilename] = useState('实验报告_手写版');
+  const [exportFormat, setExportFormat] = useState<'pdf' | 'png_dir'>('pdf');
+  const [exportDir, setExportDir] = useState('');
+  const [appendRawEnabled, setAppendRawEnabled] = useState(true);
+  const [extraAppendPath, setExtraAppendPath] = useState('');
+  const [exporting, setExporting] = useState(false);
+
+  const appendCandidates = useMemo(
+    () => materials.filter((m) => m.append_to_pdf && ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.pdf'].includes(m.ext)),
+    [materials],
+  );
+
+  useEffect(() => {
+    if (state.session.last_preview_dir && !previewDir) {
+      setPreviewDir(state.session.last_preview_dir);
+    }
+    if (state.session.last_pdf && !pdfPath) {
+      setPdfPath(state.session.last_pdf);
+      const base = state.session.last_pdf.split(/[\\/]/).pop()?.replace(/\.pdf$/i, '');
+      if (base) setExportFilename(base);
+    }
+  }, [state.session.last_preview_dir, state.session.last_pdf]);
+
+  const loadPage = async (dir: string, num: number) => {
+    if (!dir) return;
+    setLoadingPage(true);
+    try {
+      const res = await bridge.callTool<RenderPageData>('hwlab_app_page', {
+        preview_dir: dir,
+        page_num: num,
+        max_width: 1120,
+      });
+      setPageData(res);
+      setPageNum(res.page_num);
+    } catch (e: any) {
+      notify(e.message || '加载手写预览页失败', 'err');
+    } finally {
+      setLoadingPage(false);
+    }
+  };
+
+  useEffect(() => {
+    const dir = previewDir || state.session.last_preview_dir || '';
+    if (dir) {
+      loadPage(dir, pageNum);
+    }
+  }, [previewDir, pageNum, refreshToken]);
+
+  useEffect(() => {
+    if (!showMdSplit || !activeMd) return;
+    bridge
+      .callTool('hwlab_app_read_md', { md_path: activeMd })
+      .then((res) => {
+        setMdText(res.content || '');
+        setMdDirty(false);
+      })
+      .catch(() => {});
+  }, [showMdSplit, activeMd]);
+
+  const triggerRender = async (noGpu: boolean, extraSeed?: number) => {
+    if (!activeMd) {
+      notify('请先在「配置」页选择一份 Markdown 报告', 'err');
+      return;
+    }
+    setRendering(true);
+    setRenderLabel(noGpu ? '极速重排中（免GPU）...' : 'RTX GPU 补全全部新字并渲染中...');
+    try {
+      if (showMdSplit && mdDirty) {
+        await bridge.callTool('hwlab_app_save_md', { md_path: activeMd, content: mdText });
+        setMdDirty(false);
+      }
+      const res = await bridge.callTool('hwlab_render_markdown', {
+        input_md: activeMd,
+        paper,
+        header,
+        stroke_weight: strokeWeight,
+        no_gpu: noGpu,
+        seed: extraSeed,
+      });
+      const newPdf = res.pdf_path || '';
+      const newPrev =
+        res.preview_paths && res.preview_paths.length > 0
+          ? res.preview_paths[0].replace(/[\\/][^\\/]+$/, '')
+          : previewDir;
+      setPdfPath(newPdf);
+      setPreviewDir(newPrev);
+      if (newPdf) {
+        const base = newPdf.split(/[\\/]/).pop()?.replace(/\.pdf$/i, '');
+        if (base) setExportFilename(base);
+      }
+      await loadPage(newPrev, Math.min(pageNum, res.pages || 1));
+      await onRefreshState();
+      notify(
+        `渲染完成：共 ${res.pages} 页（耗时 ${res.total_seconds}s，GPU 新补字 ${res.gpu_stats?.generated_images || 0} 张）`,
+        'ok',
+      );
+    } catch (e: any) {
+      notify(e.message || '渲染失败', 'err');
+    } finally {
+      setRendering(false);
+      setRenderLabel('');
+    }
+  };
+
+  // 响应从「工作区」点 ②「确认定稿 · GPU 渲染手写」自动触发一次完整 GPU 补字渲染
+  const lastHandledTrigger = useRef(0);
+  useEffect(() => {
+    if (autoGpuTrigger > 0 && autoGpuTrigger !== lastHandledTrigger.current) {
+      lastHandledTrigger.current = autoGpuTrigger;
+      triggerRender(false);
+    }
+  }, [autoGpuTrigger]);
+
+  const openCompareForBoxes = async (boxes: GlyphBox[]) => {
+    if (boxes.length === 0) return;
+    setSelectedBoxes(boxes);
+    const uniqueTokens: string[] = [];
+    const seen = new Set<string>();
+    for (const b of boxes) {
+      const tok = b.v > 0 ? `${b.ch}:${b.v}` : b.ch;
+      if (!seen.has(tok)) {
+        seen.add(tok);
+        uniqueTokens.push(tok);
+      }
+    }
+    const initChecked: Record<string, boolean> = {};
+    uniqueTokens.forEach((k) => {
+      initChecked[k] = true;
+    });
+    setCheckedKeys(initChecked);
+    setLoadingCompare(true);
+    try {
+      const res = await bridge.callTool<{ items: GlyphCompareItem[] }>('hwlab_app_glyph_compare', {
+        items: uniqueTokens,
+      });
+      setCompareItems(res.items || []);
+    } catch (e: any) {
+      notify(e.message || '读取字形对比失败', 'err');
+    } finally {
+      setLoadingCompare(false);
+    }
+  };
+
+  const getRelativePct = (ev: React.MouseEvent): { x: number; y: number } | null => {
+    const el = frameRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    const x = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    const y = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+    return { x, y };
+  };
+
+  const onMouseDown = (ev: React.MouseEvent) => {
+    if (ev.button !== 0 || !pageData) return;
+    const pt = getRelativePct(ev);
+    if (!pt) return;
+    setDragging(true);
+    setDragStart(pt);
+    setLasso({ x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y });
+  };
+
+  const onMouseMove = (ev: React.MouseEvent) => {
+    if (!dragging || !dragStart) return;
+    const pt = getRelativePct(ev);
+    if (!pt) return;
+    setLasso({
+      x0: Math.min(dragStart.x, pt.x),
+      y0: Math.min(dragStart.y, pt.y),
+      x1: Math.max(dragStart.x, pt.x),
+      y1: Math.max(dragStart.y, pt.y),
+    });
+  };
+
+  const onMouseUp = () => {
+    if (!dragging || !lasso || !pageData) {
+      setDragging(false);
+      return;
+    }
+    setDragging(false);
+    const [ow, oh] = pageData.orig_size;
+    const rx0 = lasso.x0 * ow;
+    const ry0 = lasso.y0 * oh;
+    const rx1 = lasso.x1 * ow;
+    const ry1 = lasso.y1 * oh;
+    const isClick = Math.abs(rx1 - rx0) < 12 && Math.abs(ry1 - ry0) < 12;
+
+    const hits = pageData.boxes.filter((b) => {
+      const bx0 = b.x;
+      const by0 = b.y;
+      const bx1 = b.x + b.w;
+      const by1 = b.y + b.h;
+      if (isClick) {
+        return rx0 >= bx0 - 8 && rx0 <= bx1 + 8 && ry0 >= by0 - 8 && ry0 <= by1 + 8;
+      }
+      return !(bx1 < rx0 || bx0 > rx1 || by1 < ry0 || by0 > ry1);
+    });
+    setLasso(null);
+    if (hits.length > 0) {
+      openCompareForBoxes(hits);
+    } else if (!isClick) {
+      notify('选框内未命中汉字，请拖动框住手写文字区域', 'info');
+    }
+  };
+
+  const activeTokens = useMemo(() => {
+    return compareItems
+      .map((it) => `${it.char}:${it.variant}`)
+      .filter((k) => checkedKeys[k] !== false);
+  }, [compareItems, checkedKeys]);
+
+  const handleRepairSelected = async () => {
+    if (activeTokens.length === 0) return;
+    setRepairing(true);
+    try {
+      const res = await bridge.callTool('hwlab_repair_glyphs', {
+        items: activeTokens,
+        cfg_boost: cfgBoost,
+        num_candidates: 4,
+        warp_strength: 0.18,
+      });
+      notify(`已完成 ${res.repaired?.length || activeTokens.length} 个字高 CFG 手术重修，正在刷新纸面...`, 'ok');
+      setSelectedBoxes([]);
+      setCompareItems([]);
+      await triggerRender(true);
+    } catch (e: any) {
+      notify(e.message || '定向修字失败', 'err');
+    } finally {
+      setRepairing(false);
+    }
+  };
+
+  const handleMakePatchSheet = async () => {
+    const uniqChars = Array.from(new Set(activeTokens.map((t) => t.split(':')[0]))).join('');
+    if (!uniqChars) return;
+    try {
+      const res = await bridge.callTool('hwlab_generate_sheet', { extra_chars: uniqChars });
+      notify(`已为「${uniqChars}」生成顽固字补写格：${res.out_dir}`, 'ok');
+    } catch (e: any) {
+      notify(e.message || '生成补写格失败', 'err');
+    }
+  };
+
+  const handleSendBoxesToAI = async () => {
+    const chars = Array.from(new Set(activeTokens.map((t) => t.split(':')[0]))).join('');
+    const prompt = `我在手写报告第 ${pageNum} 页框选了以下字符需要核查/调整：[${activeTokens.join(', ')}]（汉字：${chars}），报告文件：${activeMd}`;
+    const mode = await bridge.sendToAgent(prompt);
+    notify(mode === 'copied' ? '已复制框选批注指令至剪贴板' : '已将框选批注发回 AI 对话', 'ok');
+  };
+
+  const handleAddExtraAppend = async () => {
+    if (!extraAppendPath.trim()) return;
+    await bridge.callTool('hwlab_app_materials', {
+      action: 'add_paths',
+      kind: 'raw_data',
+      paths: [extraAppendPath.trim()],
+      append_to_pdf: true,
+    });
+    setExtraAppendPath('');
+    await onRefreshState();
+  };
+
+  const handleExport = async () => {
+    setExporting(true);
+    try {
+      const appendList = exportFormat === 'pdf' && appendRawEnabled ? appendCandidates.map((m) => m.path) : [];
+      const res = await bridge.callTool('hwlab_app_export', {
+        src_pdf: pdfPath || undefined,
+        preview_dir: previewDir || undefined,
+        export_format: exportFormat,
+        filename: exportFilename.trim() || undefined,
+        target_dir: exportDir.trim() || undefined,
+        append_files: appendList,
+      });
+      const tailMsg = res.appended_pages ? `（含末尾 ${res.appended_pages} 页原始记录，共 ${res.total_pages} 页）` : '';
+      notify(`第 ③ 步导出完成：${res.exported_path} ${tailMsg}`, 'ok');
+      setShowExport(false);
+    } catch (e: any) {
+      notify(e.message || '导出失败', 'err');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const suspectBoxes = useMemo(() => {
+    if (!pageData || !showSuspects) return [];
+    return pageData.boxes.filter((b) => {
+      const key = `${b.ch}:${b.v}`;
+      return Boolean(pageData.fidelity_map[key]?.flagged);
+    });
+  }, [pageData, showSuspects]);
+
+  const fallbackCount = useMemo(() => {
+    if (!pageData) return 0;
+    return pageData.boxes.filter((b) => b.src === 'fallback').length;
+  }, [pageData]);
+
+  const frameWidthPx = Math.round(680 * (zoom / 100));
+
+  return (
+    <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+      {/* 顶部紧凑操作条 */}
+      <div
+        style={{
+          minHeight: 48,
+          padding: '6px 14px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          flexWrap: 'wrap',
+          borderBottom: '1px solid var(--border)',
+          background: 'var(--bg-surface)',
+          flexShrink: 0,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            className={`btn sm ${showMdSplit ? 'primary' : ''}`}
+            onClick={() => setShowMdSplit((v) => !v)}
+            title="展开/收起左侧 Markdown 实时对照编辑"
+          >
+            <FileCode2 size={13} /> {showMdSplit ? '收起原文' : '分屏改稿'}
+          </button>
+
+          <select
+            className="select"
+            style={{ width: 132, padding: '5px 8px', fontSize: 12 }}
+            value={paper}
+            onChange={(e) => setPaper(e.target.value)}
+          >
+            {state.papers.map((p) => (
+              <option key={p.name} value={p.name}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--text-sub)' }}>
+            笔重
+            <input
+              type="range"
+              min={0.75}
+              max={1.35}
+              step={0.05}
+              value={strokeWeight}
+              onChange={(e) => setStrokeWeight(parseFloat(e.target.value))}
+              style={{ width: 72, accentColor: 'var(--accent)' }}
+            />
+            <span className="tabular" style={{ minWidth: 28 }}>{strokeWeight.toFixed(2)}</span>
+          </label>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <button className="btn sm" disabled={rendering} onClick={() => triggerRender(true)} title="仅用已有缓存 1 秒极速重排">
+            {rendering ? <Loader2 size={13} className="spin" /> : <Zap size={13} />}
+            极速重排
+          </button>
+          <button className="btn sm primary" disabled={rendering} onClick={() => triggerRender(false)}>
+            {rendering ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
+            {rendering ? renderLabel : 'GPU 补字并渲染'}
+          </button>
+          <button
+            className={`btn sm ${showSuspects ? 'danger' : ''}`}
+            onClick={() => setShowSuspects((v) => !v)}
+            title="高亮骨架保真度低于 0.42 的可疑 AI 字"
+          >
+            <AlertTriangle size={13} />
+            可疑字 ({pageData?.flagged_count ?? 0})
+          </button>
+          {/* 三步极简理念：第 ③ 次点击按钮 */}
+          <button className="btn sm primary" onClick={() => setShowExport(true)} disabled={!pageData}>
+            <span className="step-badge" style={{ width: 17, height: 17, fontSize: 10.5 }}>3</span>
+            <Download size={13} /> 导出 PDF
+          </button>
+        </div>
+      </div>
+
+      {/* 若检测到本页存在未跑 GPU 补字的楷体兜底字，明确友好提示并一键 GPU 补齐 */}
+      {fallbackCount > 0 && !rendering && (
+        <div
+          style={{
+            padding: '7px 14px',
+            background: 'var(--warn-soft)',
+            borderBottom: '1px solid rgba(245,158,11,0.28)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            fontSize: 12.5,
+          }}
+        >
+          <span>
+            💡 检测到本页有 <strong>{fallbackCount}</strong> 处新字（此前用了免 GPU 快速预览，暂以楷体占位）——不是你的字库不全，点右侧按钮用 RTX 5070 补齐即可全部转为你的手写！
+          </span>
+          <button className="btn sm primary" onClick={() => triggerRender(false)}>
+            <Sparkles size={12} /> 立即 GPU 补齐全部新字
+          </button>
+        </div>
+      )}
+
+      {/* 主舞台：可选 MD 对比 + 仿真手写纸框选画布 */}
+      <div className="render-stage">
+        {showMdSplit && (
+          <div className="render-md-pane">
+            <div style={{ padding: '8px 12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border)' }}>
+              <span style={{ fontSize: 12, fontWeight: 600 }}>实时改稿（改完点极速重排）</span>
+              <button
+                className="btn sm"
+                disabled={!mdDirty}
+                onClick={async () => {
+                  await bridge.callTool('hwlab_app_save_md', { md_path: activeMd, content: mdText });
+                  setMdDirty(false);
+                  notify('已保存并可重排', 'ok');
+                }}
+              >
+                <Save size={12} /> 保存
+              </button>
+            </div>
+            <textarea
+              className="textarea"
+              style={{ flex: 1, border: 'none', borderRadius: 0 }}
+              value={mdText}
+              onChange={(e) => {
+                setMdText(e.target.value);
+                setMdDirty(true);
+              }}
+            />
+          </div>
+        )}
+
+        <div className="paper-viewport">
+          <div
+            className="card"
+            style={{
+              padding: '6px 12px',
+              marginBottom: 14,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+              borderRadius: 999,
+            }}
+          >
+            <button
+              className="btn sm ghost"
+              disabled={!pageData || pageNum <= 1 || loadingPage}
+              onClick={() => setPageNum((p) => Math.max(1, p - 1))}
+            >
+              <ChevronLeft size={15} />
+            </button>
+            <span className="tabular" style={{ fontSize: 12.5, fontWeight: 600 }}>
+              {pageData ? `第 ${pageData.page_num} / ${pageData.total_pages} 页` : '暂无预览'}
+            </span>
+            <button
+              className="btn sm ghost"
+              disabled={!pageData || pageNum >= pageData.total_pages || loadingPage}
+              onClick={() => setPageNum((p) => Math.min(pageData?.total_pages ?? 1, p + 1))}
+            >
+              <ChevronRight size={15} />
+            </button>
+            <span style={{ width: 1, height: 14, background: 'var(--border-strong)' }} />
+            <button className="btn sm ghost" onClick={() => setZoom((z) => Math.max(60, z - 15))}>
+              <ZoomOut size={14} />
+            </button>
+            <span className="tabular" style={{ fontSize: 12, minWidth: 38, textAlign: 'center' }}>{zoom}%</span>
+            <button className="btn sm ghost" onClick={() => setZoom((z) => Math.min(165, z + 15))}>
+              <ZoomIn size={14} />
+            </button>
+            <span style={{ fontSize: 11.5, color: 'var(--text-muted)', paddingLeft: 4 }}>
+              💡 在纸面上直接拖拽框选歪字，原地高 CFG 修补
+            </span>
+          </div>
+
+          {loadingPage && !pageData && (
+            <div style={{ padding: 48, color: 'var(--text-muted)', display: 'flex', gap: 8, alignItems: 'center' }}>
+              <Loader2 size={18} className="spin" /> 正在加载仿真手写纸与单字坐标...
+            </div>
+          )}
+
+          {!loadingPage && !pageData && (
+            <div className="card" style={{ padding: 32, textAlign: 'center', maxWidth: 420 }}>
+              <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 8 }}>还没有渲染预览</div>
+              <div style={{ color: 'var(--text-sub)', fontSize: 13, marginBottom: 16 }}>
+                点击上方「GPU 补字并渲染」，即可将全部文字转为你的手写并在此框选修字。
+              </div>
+              <button className="btn primary" disabled={!activeMd || rendering} onClick={() => triggerRender(false)}>
+                <Sparkles size={14} /> 立即 GPU 补字并渲染
+              </button>
+            </div>
+          )}
+
+          {pageData && (
+            <div
+              ref={frameRef}
+              className="paper-frame"
+              style={{ width: frameWidthPx, maxWidth: '100%' }}
+              onMouseDown={onMouseDown}
+              onMouseMove={onMouseMove}
+              onMouseUp={onMouseUp}
+            >
+              <img src={pageData.data_url} alt={`手写第 ${pageData.page_num} 页`} draggable={false} />
+
+              <div className="box-overlay">
+                {suspectBoxes.map((b, i) => (
+                  <div
+                    key={`sus_${i}`}
+                    className="glyph-suspect"
+                    style={{
+                      left: `${(b.x / pageData.orig_size[0]) * 100}%`,
+                      top: `${(b.y / pageData.orig_size[1]) * 100}%`,
+                      width: `${(b.w / pageData.orig_size[0]) * 100}%`,
+                      height: `${(b.h / pageData.orig_size[1]) * 100}%`,
+                    }}
+                    title={`可疑字「${b.ch}#v${b.v}」保真分 ${pageData.fidelity_map[`${b.ch}:${b.v}`]?.score ?? '-'}，点击修补`}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      openCompareForBoxes([b]);
+                    }}
+                  />
+                ))}
+
+                {selectedBoxes.map((b, i) => (
+                  <div
+                    key={`sel_${i}`}
+                    className="glyph-selected"
+                    style={{
+                      left: `${(b.x / pageData.orig_size[0]) * 100}%`,
+                      top: `${(b.y / pageData.orig_size[1]) * 100}%`,
+                      width: `${(b.w / pageData.orig_size[0]) * 100}%`,
+                      height: `${(b.h / pageData.orig_size[1]) * 100}%`,
+                    }}
+                  />
+                ))}
+
+                {lasso && (
+                  <div
+                    className="lasso-rect"
+                    style={{
+                      left: `${lasso.x0 * 100}%`,
+                      top: `${lasso.y0 * 100}%`,
+                      width: `${(lasso.x1 - lasso.x0) * 100}%`,
+                      height: `${(lasso.y1 - lasso.y0) * 100}%`,
+                    }}
+                  />
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Antigravity 式纸面框选修字悬浮批注卡 */}
+      {selectedBoxes.length > 0 && (
+        <div className="popover-card">
+          <div className="card-header" style={{ padding: '10px 14px' }}>
+            <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+              <Wrench size={15} color="var(--accent)" />
+              框选修字批注（命中 {compareItems.length} 个变体）
+            </span>
+            <button
+              className="btn sm ghost"
+              onClick={() => {
+                setSelectedBoxes([]);
+                setCompareItems([]);
+              }}
+            >
+              <X size={14} />
+            </button>
+          </div>
+
+          {loadingCompare ? (
+            <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-muted)' }}>
+              <Loader2 size={16} className="spin" /> 正在比对标准宋体骨架...
+            </div>
+          ) : (
+            <div className="glyph-compare-grid">
+              {compareItems.map((it) => {
+                const key = `${it.char}:${it.variant}`;
+                const checked = checkedKeys[key] !== false;
+                return (
+                  <div
+                    key={key}
+                    className={`glyph-tile ${checked ? 'checked' : ''}`}
+                    onClick={() => setCheckedKeys((p) => ({ ...p, [key]: !checked }))}
+                  >
+                    <div className="glyph-pair">
+                      <img src={it.ref_data_url} alt={`参照 ${it.char}`} />
+                      {it.gen_data_url ? (
+                        <img src={it.gen_data_url} alt={`手写 ${it.char}`} />
+                      ) : (
+                        <div style={{ display: 'grid', placeItems: 'center', fontSize: 10, color: '#999' }}>未生成</div>
+                      )}
+                    </div>
+                    <div style={{ marginTop: 4, display: 'flex', justifyContent: 'space-between', fontSize: 11.5 }}>
+                      <strong>
+                        {it.char} <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>v{it.variant}</span>
+                      </strong>
+                      <span
+                        className="tabular"
+                        style={{
+                          color: it.fidelity && it.fidelity.score < 0.42 ? 'var(--danger)' : 'var(--text-sub)',
+                        }}
+                      >
+                        {it.fidelity ? it.fidelity.score.toFixed(2) : '-'}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div
+            style={{
+              padding: '10px 12px',
+              borderTop: '1px solid var(--border)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12 }}>
+              <span style={{ color: 'var(--text-sub)' }}>高保真 CFG 强度（推荐 8.0~8.4）</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <input
+                  type="range"
+                  min={7.2}
+                  max={9.0}
+                  step={0.2}
+                  value={cfgBoost}
+                  onChange={(e) => setCfgBoost(parseFloat(e.target.value))}
+                  style={{ width: 90, accentColor: 'var(--accent)' }}
+                />
+                <span className="tabular" style={{ fontWeight: 600 }}>{cfgBoost.toFixed(1)}</span>
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                className="btn sm primary"
+                style={{ flex: 1 }}
+                disabled={repairing || activeTokens.length === 0}
+                onClick={handleRepairSelected}
+              >
+                {repairing ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
+                {repairing ? 'GPU 重修中...' : `高 CFG 重修 (${activeTokens.length})`}
+              </button>
+              <button className="btn sm" onClick={handleMakePatchSheet} disabled={activeTokens.length === 0}>
+                <PenTool size={13} /> 生成补写单
+              </button>
+              <button className="btn sm" onClick={handleSendBoxesToAI} disabled={activeTokens.length === 0}>
+                <Send size={13} /> 发给 AI
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 第 ③ 步集成导出悬浮弹窗（含自动将原始数据记录附在 PDF 末尾！） */}
+      {showExport && (
+        <div className="modal-backdrop" onClick={() => setShowExport(false)}>
+          <div className="modal-box" style={{ width: 'min(480px, calc(100vw - 32px))' }} onClick={(e) => e.stopPropagation()}>
+            <div className="card-header">
+              <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Download size={16} color="var(--accent)" />
+                导出最终手写实验报告
+              </span>
+              <button className="btn sm ghost" onClick={() => setShowExport(false)}>
+                <X size={14} />
+              </button>
+            </div>
+            <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
+              <label style={{ fontSize: 12, color: 'var(--text-sub)' }}>
+                文件名
+                <input
+                  className="input"
+                  style={{ marginTop: 4 }}
+                  value={exportFilename}
+                  onChange={(e) => setExportFilename(e.target.value)}
+                />
+              </label>
+              <label style={{ fontSize: 12, color: 'var(--text-sub)' }}>
+                导出格式
+                <select
+                  className="select"
+                  style={{ marginTop: 4 }}
+                  value={exportFormat}
+                  onChange={(e) => setExportFormat(e.target.value as 'pdf' | 'png_dir')}
+                >
+                  <option value="pdf">多页高清 PDF（支持末尾自动附原始实验数据页）</option>
+                  <option value="png_dir">逐页 PNG 图片文件夹</option>
+                </select>
+              </label>
+              <label style={{ fontSize: 12, color: 'var(--text-sub)' }}>
+                保存位置（留空默认保存到 local/output）
+                <input
+                  className="input"
+                  style={{ marginTop: 4 }}
+                  placeholder="例如：D:\Desktop"
+                  value={exportDir}
+                  onChange={(e) => setExportDir(e.target.value)}
+                />
+              </label>
+
+              {exportFormat === 'pdf' && (
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 11,
+                    background: 'var(--bg-subtle)',
+                    border: '1px solid var(--border)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, fontWeight: 600, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={appendRawEnabled}
+                      onChange={(e) => setAppendRawEnabled(e.target.checked)}
+                      style={{ accentColor: 'var(--accent)' }}
+                    />
+                    <Paperclip size={13} color="var(--accent)" />
+                    将原始实验数据/签字记录页自动附在 PDF 末尾 ({appendCandidates.length} 份)
+                  </label>
+                  {appendCandidates.length > 0 ? (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                      {appendCandidates.map((m) => (
+                        <span key={m.id} className="pill ok" style={{ fontSize: 11 }}>
+                          {m.name}
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                      尚未添加原始记录附件。可在「配置」页拖入，或在下方直接粘贴原始数据照片/PDF 路径追加：
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <input
+                      className="input"
+                      style={{ fontSize: 11.5, padding: '5px 8px' }}
+                      placeholder="临时追加原始记录 JPG/PNG/PDF 路径..."
+                      value={extraAppendPath}
+                      onChange={(e) => setExtraAppendPath(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && handleAddExtraAppend()}
+                    />
+                    <button className="btn sm" onClick={handleAddExtraAppend}>
+                      <Plus size={12} /> 追加
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                <button className="btn" style={{ flex: 1 }} onClick={() => setShowExport(false)}>
+                  取消
+                </button>
+                <button className="btn primary" style={{ flex: 1 }} disabled={exporting} onClick={handleExport}>
+                  {exporting ? <Loader2 size={14} className="spin" /> : <Download size={14} />}
+                  确认导出
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

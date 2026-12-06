@@ -1,0 +1,9 @@
+# OpenAI Codex CLI (~/.codex/config.toml) 接入示例
+# 运行 setup_windows.ps1 后，可在 local/mcp_ready/codex_config.toml 直接复制已替换真实路径的版本
+[mcp_servers.handwriting-lab]
+command = "<HWLAB_ROOT>\\.venv\\Scripts\\python.exe"
+args = ["-m", "hwlab.cli", "mcp"]
+
+[mcp_servers.handwriting-lab.env]
+HWLAB_ROOT = "<HWLAB_ROOT>"
+PYTHONUTF8 = "1"

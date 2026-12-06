@@ -1,0 +1,495 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  BookCheck,
+  Cpu,
+  FileCheck2,
+  FileEdit,
+  Loader2,
+  Monitor,
+  Moon,
+  PenLine,
+  PenTool,
+  RefreshCw,
+  ScrollText,
+  Settings,
+  SlidersHorizontal,
+  Sparkles,
+  Sun,
+} from 'lucide-react';
+import { bridge } from './bridge';
+import { HandwritingPadTab } from './components/HandwritingPadTab';
+import { PrepareTab } from './components/PrepareTab';
+import { RenderTab } from './components/RenderTab';
+import { RulesPapersModal } from './components/RulesPapersModal';
+import { WorkspaceTab } from './components/WorkspaceTab';
+import type { StudioState, TabId, ThemeMode } from './types';
+
+interface ToastItem {
+  id: number;
+  msg: string;
+  kind: 'ok' | 'err' | 'info';
+}
+
+export const App: React.FC = () => {
+  const [tab, setTab] = useState<TabId>('prepare');
+  const [railExpanded, setRailExpanded] = useState<boolean>(false);
+  const [themeMode, setThemeMode] = useState<ThemeMode>('system');
+  const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>('light');
+  const [ready, setReady] = useState(false);
+  const [state, setState] = useState<StudioState | null>(null);
+  const [activeMd, setActiveMd] = useState<string>('');
+  const [header, setHeader] = useState<Record<string, string>>({});
+  const [extractedChapter, setExtractedChapter] = useState<any>(null);
+  const [refreshToken, setRefreshToken] = useState<number>(0);
+  const [syncTick, setSyncTick] = useState<number>(0);
+  const [autoGpuTrigger, setAutoGpuTrigger] = useState<number>(0);
+  const [modalMode, setModalMode] = useState<'rules' | 'papers' | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [coverage, setCoverage] = useState<any>(null);
+  const [loadingCoverage, setLoadingCoverage] = useState(false);
+
+  // 记录上次同步时间戳，实现零闪烁左右自动同步
+  const lastSyncSig = useRef<string>('');
+
+  const notify = useCallback((msg: string, kind: 'ok' | 'err' | 'info' = 'info') => {
+    const id = Date.now() + Math.random();
+    setToasts((prev) => [...prev.slice(-3), { id, msg, kind }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3600);
+  }, []);
+
+  // 跟随系统 / 宿主亮暗主题
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const compute = () => {
+      let eff: 'light' | 'dark' = 'light';
+      if (themeMode === 'light' || themeMode === 'dark') {
+        eff = themeMode;
+      } else if (bridge.caps.hostTheme) {
+        eff = bridge.caps.hostTheme;
+      } else {
+        eff = mq.matches ? 'dark' : 'light';
+      }
+      setResolvedTheme(eff);
+      document.documentElement.setAttribute('data-theme', eff);
+    };
+    compute();
+    mq.addEventListener('change', compute);
+    const unsub = bridge.onHostTheme(() => compute());
+    return () => {
+      mq.removeEventListener('change', compute);
+      unsub();
+    };
+  }, [themeMode]);
+
+  const loadState = useCallback(async () => {
+    try {
+      const s = await bridge.callTool<StudioState>('hwlab_app_state', {});
+      setState(s);
+      setActiveMd((prev) => prev || s.session.active_md || '');
+      setHeader((prev) => (Object.keys(prev).length > 0 ? prev : { ...(s.session.last_header || s.default_header || {}) }));
+    } catch (e: any) {
+      notify(e.message || '初始化状态失败', 'err');
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    let mounted = true;
+    bridge.init().then(async (caps) => {
+      if (!mounted) return;
+      if (caps.hostTheme) {
+        document.documentElement.setAttribute('data-theme', caps.hostTheme);
+        setResolvedTheme(caps.hostTheme);
+      }
+      await loadState();
+      setReady(true);
+    });
+
+    const unsub = bridge.onPush((payload: any) => {
+      if (payload?.pdf_path || payload?._event === 'session_updated') {
+        loadState().then(() => {
+          setRefreshToken((n) => n + 1);
+          setSyncTick((n) => n + 1);
+          if (payload?.pdf_path) {
+            setTab('render');
+            notify('检测到左侧 AI 完成手写渲染，已自动刷新仿真纸', 'ok');
+          }
+        });
+      }
+    });
+    return () => {
+      mounted = false;
+      unsub();
+    };
+  }, [loadState, notify]);
+
+  // 2.5 秒超轻量左右自动同步心跳（同时兼容 Antigravity 插件侧栏与独立浏览器）
+  useEffect(() => {
+    if (!ready) return;
+    let alive = true;
+    const timer = setInterval(async () => {
+      if (!alive || document.hidden) return;
+      try {
+        const res = await bridge.callTool('hwlab_app_sync_check', { md_path: activeMd || undefined });
+        const sig = `${res.session_mtime}|${res.md_mtime}|${res.figures_count}|${res.last_preview_dir || ''}`;
+        if (lastSyncSig.current && sig !== lastSyncSig.current) {
+          lastSyncSig.current = sig;
+          if (res.last_md && !activeMd) {
+            setActiveMd(res.last_md);
+          }
+          await loadState();
+          setSyncTick((n) => n + 1);
+          setRefreshToken((n) => n + 1);
+        } else if (!lastSyncSig.current) {
+          lastSyncSig.current = sig;
+        }
+      } catch {
+        // 静默忽略单次心跳波动
+      }
+    }, 2500);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [ready, activeMd, loadState]);
+
+  const loadCoverage = async () => {
+    setLoadingCoverage(true);
+    try {
+      const res = await bridge.callTool('hwlab_sheet_coverage', {});
+      setCoverage(res);
+    } catch (e: any) {
+      notify(e.message || '字库覆盖体检失败', 'err');
+    } finally {
+      setLoadingCoverage(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === 'settings' && !coverage) {
+      loadCoverage();
+    }
+  }, [tab]);
+
+  const cycleTheme = () => {
+    const order: ThemeMode[] = ['system', 'light', 'dark'];
+    const next = order[(order.indexOf(themeMode) + 1) % order.length];
+    setThemeMode(next);
+    notify(next === 'system' ? '外观：跟随系统/宿主' : next === 'dark' ? '外观：深色工作室' : '外观：浅色纸墨', 'info');
+  };
+
+  if (!ready || !state) {
+    return (
+      <div style={{ height: '100vh', display: 'grid', placeItems: 'center' }}>
+        <div className="card" style={{ padding: '22px 28px', display: 'flex', alignItems: 'center', gap: 10 }}>
+          <Loader2 size={18} className="spin" color="var(--accent)" />
+          <span>正在连接 HandwritingLab 内核...</span>
+        </div>
+      </div>
+    );
+  }
+
+  const doc = state.doctor;
+  const missingHandwriting = !doc.glyphs.natural_index_ready || doc.glyphs.natural_unique_chars === 0;
+  const missingPersonalModel = !doc.models.personal_ckpt_ready;
+
+  return (
+    <div className="shell">
+      {/* 左侧轻盈导航栏 */}
+      <aside className={`rail ${railExpanded ? 'expanded' : ''}`}>
+        <div className="brand" onClick={() => setRailExpanded((v) => !v)} title="点击展开/收起导航标题">
+          <div className="brand-badge">
+            <PenLine size={18} />
+          </div>
+          {railExpanded && <span className="brand-title">HandwritingLab</span>}
+        </div>
+
+        <button className={`nav-btn ${tab === 'prepare' ? 'active' : ''}`} onClick={() => setTab('prepare')} title="1. 配置与材料">
+          <SlidersHorizontal size={18} />
+          {railExpanded && <span>配置</span>}
+        </button>
+
+        <button className={`nav-btn ${tab === 'workspace' ? 'active' : ''}`} onClick={() => setTab('workspace')} title="2. 工作区审稿">
+          <FileEdit size={18} />
+          {railExpanded && <span>工作区</span>}
+        </button>
+
+        <button className={`nav-btn ${tab === 'render' ? 'active' : ''}`} onClick={() => setTab('render')} title="3. 渲染与框选修字">
+          <Sparkles size={18} />
+          {railExpanded && <span>渲染导出</span>}
+        </button>
+
+        <button className={`nav-btn ${tab === 'capture' ? 'active' : ''}`} onClick={() => setTab('capture')} title="在线压感手写采字板">
+          <PenTool size={18} />
+          {railExpanded && <span>在线采字</span>}
+        </button>
+
+        <div className="rail-spacer" />
+
+        <button className="nav-btn" onClick={cycleTheme} title="切换明暗外观（跟随系统 / 浅色 / 深色）">
+          {themeMode === 'system' ? <Monitor size={17} /> : resolvedTheme === 'dark' ? <Moon size={17} /> : <Sun size={17} />}
+          {railExpanded && <span>{themeMode === 'system' ? '跟随系统' : resolvedTheme === 'dark' ? '深色' : '浅色'}</span>}
+        </button>
+
+        <button className={`nav-btn ${tab === 'settings' ? 'active' : ''}`} onClick={() => setTab('settings')} title="设置与字库体检">
+          <Settings size={18} />
+          {railExpanded && <span>设置</span>}
+        </button>
+      </aside>
+
+      {/* 右侧主区域 */}
+      <div className="main">
+        {/* 顶部就绪状态胶囊 + 规则入口 + 纸张入口 */}
+        <header className="topbar">
+          <span className="pill ok" title="左右工作区 2.5s 实时自动同步">
+            <span className="dot pulse" />
+            {bridge.caps.mode === 'mcp_app' ? '插件已同步' : '本地画布已同步'}
+          </span>
+
+          <button
+            className={`pill ${!missingHandwriting && !missingPersonalModel ? 'ok' : 'warn'}`}
+            style={{ cursor: 'pointer' }}
+            onClick={() => setTab('capture')}
+            title="点击打开在线压感手写采字板"
+          >
+            <span className="dot" />
+            笔迹 {doc.glyphs.natural_unique_chars}字 · {doc.models.personal_ckpt_ready ? `${doc.models.personal_ckpt_mb}MB` : '未微调'}
+          </button>
+
+          <span className={`pill ${state.textbooks.length > 0 ? 'ok' : 'warn'}`}>
+            <BookCheck size={13} />
+            实验书 {state.textbooks.length > 0 ? `${state.textbooks[0].chapter_count}章` : '未导入'}
+          </span>
+
+          <button
+            className="pill accent"
+            style={{ cursor: 'pointer' }}
+            onClick={() => setModalMode('papers')}
+            title="切换、预览或导入新学校报告纸模板"
+          >
+            <FileCheck2 size={13} />
+            纸张：{state.render_defaults.paper}
+          </button>
+
+          <button
+            className="pill"
+            style={{ cursor: 'pointer' }}
+            onClick={() => setModalMode('rules')}
+            title="查看或自定义实验报告规范与 AI 环境规则"
+          >
+            <ScrollText size={13} />
+            规则
+          </button>
+
+          <span className={`pill ${doc.gpu.available ? 'accent' : ''}`}>
+            <Cpu size={13} />
+            {doc.gpu.available ? `${doc.gpu.name?.replace('NVIDIA GeForce ', '')}` : 'CPU'}
+          </span>
+
+          <div style={{ flex: 1 }} />
+          <button
+            className="btn sm ghost"
+            onClick={() => {
+              loadState();
+              setSyncTick((n) => n + 1);
+              setRefreshToken((n) => n + 1);
+              notify('已手动刷新最新工作区状态', 'info');
+            }}
+            title="手动立即刷新"
+          >
+            <RefreshCw size={13} />
+          </button>
+        </header>
+
+        {/* 硬性手写数据缺失强提示横幅（只要没录字或没微调，全页面顶部强制可见并直达在线手写板！） */}
+        {(missingHandwriting || missingPersonalModel) && tab !== 'capture' && (
+          <div
+            style={{
+              padding: '9px 14px',
+              background: 'var(--danger-soft)',
+              borderBottom: '1px solid rgba(239,68,68,0.32)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              fontSize: 12.5,
+              color: 'var(--danger)',
+              fontWeight: 500,
+            }}
+          >
+            <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+              <AlertTriangle size={15} />
+              {missingHandwriting
+                ? '硬性提示：你尚未录入任何手写字库数据！请先在内置画布直接书写采字后再渲染个人手写报告。'
+                : '硬性提示：已录入亲笔字但尚未微调个人笔迹模型（personal_ckpt 缺失），无法用 AI 生成你的专属手写汉字。'}
+            </span>
+            <button className="btn sm primary" onClick={() => setTab('capture')}>
+              <PenTool size={13} /> 立即去手写录入 / 微调
+            </button>
+          </div>
+        )}
+
+        {tab === 'prepare' && (
+          <PrepareTab
+            state={state}
+            activeMd={activeMd}
+            setActiveMd={setActiveMd}
+            header={header}
+            setHeader={setHeader}
+            extractedChapter={extractedChapter}
+            setExtractedChapter={setExtractedChapter}
+            onRefreshState={loadState}
+            onGoTab={(t) => setTab(t)}
+            notify={notify}
+          />
+        )}
+
+        {tab === 'workspace' && (
+          <WorkspaceTab
+            activeMd={activeMd}
+            materials={state.materials || []}
+            syncTick={syncTick}
+            onStep2ConfirmAndRender={() => {
+              setTab('render');
+              setAutoGpuTrigger((n) => n + 1);
+            }}
+            notify={notify}
+          />
+        )}
+
+        {tab === 'render' && (
+          <RenderTab
+            state={state}
+            activeMd={activeMd}
+            header={header}
+            materials={state.materials || []}
+            refreshToken={refreshToken}
+            autoGpuTrigger={autoGpuTrigger}
+            onRefreshState={loadState}
+            notify={notify}
+          />
+        )}
+
+        {tab === 'capture' && (
+          <HandwritingPadTab state={state} onRefreshState={loadState} notify={notify} />
+        )}
+
+        {tab === 'settings' && (
+          <div className="page-scroll">
+            <div className="grid-2">
+              <div className="card">
+                <div className="card-header">
+                  <span>个人字库与 Unicode IDS 部件覆盖体检</span>
+                  <button className="btn sm" onClick={loadCoverage} disabled={loadingCoverage}>
+                    <RefreshCw size={13} className={loadingCoverage ? 'spin' : ''} /> 刷新体检
+                  </button>
+                </div>
+                <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  {coverage ? (
+                    <>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
+                        <div className="card" style={{ padding: 12, textAlign: 'center' }}>
+                          <div style={{ fontSize: 20, fontWeight: 700, color: 'var(--accent)' }} className="tabular">
+                            {(coverage.weighted_component_coverage * 100).toFixed(1)}%
+                          </div>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-sub)' }}>加权部件覆盖率</div>
+                        </div>
+                        <div className="card" style={{ padding: 12, textAlign: 'center' }}>
+                          <div style={{ fontSize: 20, fontWeight: 700, color: 'var(--success)' }} className="tabular">
+                            {coverage.idc_structures_covered} / {coverage.idc_structures_total}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-sub)' }}>汉字拓扑结构</div>
+                        </div>
+                        <div className="card" style={{ padding: 12, textAlign: 'center' }}>
+                          <div style={{ fontSize: 20, fontWeight: 700 }} className="tabular">
+                            {doc.glyphs.natural_unique_chars}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-sub)' }}>已采集亲笔字数</div>
+                        </div>
+                      </div>
+
+                      {coverage.missing_top_components?.length > 0 && (
+                        <div style={{ fontSize: 12, color: 'var(--text-sub)' }}>
+                          <div style={{ marginBottom: 6 }}>最缺高频偏旁（在「在线采字」补写 150 字可跃升至 91%+）：</div>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                            {coverage.missing_top_components.slice(0, 10).map((m: any) => (
+                              <span key={m.component} className="pill warn">
+                                {m.component} <span className="tabular">({m.freq_in_3500})</span>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <button className="btn sm primary" onClick={() => setTab('capture')}>
+                          <PenTool size={13} /> 打开在线手写采字板
+                        </button>
+                        <button
+                          className="btn sm"
+                          disabled={!activeMd}
+                          onClick={async () => {
+                            const r = await bridge.callTool('hwlab_generate_sheet', { from_md: activeMd, compound_only: true });
+                            notify(`已按当前报告提取高频带角标变量表：${r.out_dir}`, 'ok');
+                          }}
+                        >
+                          提取当前报告高频带角标页
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <div style={{ color: 'var(--text-muted)' }}>正在加载字库体检数据...</div>
+                  )}
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="card-header">
+                  <span>规则、纸张与跨平台接入</span>
+                  <span className="pill ok">{bridge.caps.mode === 'mcp_app' ? 'MCP App 插件模式' : '独立浏览器模式'}</span>
+                </div>
+                <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 10, fontSize: 12.5, color: 'var(--text-sub)' }}>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button className="btn sm primary" style={{ flex: 1 }} onClick={() => setModalMode('rules')}>
+                      <ScrollText size={13} /> 编辑实验规范与环境规则
+                    </button>
+                    <button className="btn sm" style={{ flex: 1 }} onClick={() => setModalMode('papers')}>
+                      <FileCheck2 size={13} /> 管理/导入报告纸模板
+                    </button>
+                  </div>
+                  <div>
+                    <strong>· Antigravity 用户</strong>：左侧对话 + 右侧画布 2.5 秒自动同步，吃原有 Google Pro 订阅（¥0 额外 API 费）。
+                  </div>
+                  <div>
+                    <strong>· Codex / DeepSeek / Claude / Cursor 用户</strong>：接入标准 <code>hwlab mcp</code> 并运行 <code>hwlab studio</code>，浏览器中打开完全相同的画布与在线采字板。
+                  </div>
+                  <div>
+                    <strong>· 个人资产路径</strong>：<code>{doc.models.personal_ckpt_dir}</code>（多端共享，永不重复采字）。
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 规则入口与纸张入口弹窗 */}
+      <RulesPapersModal
+        mode={modalMode}
+        onClose={() => setModalMode(null)}
+        onUpdated={loadState}
+        notify={notify}
+      />
+
+      <div className="toast-wrap">
+        {toasts.map((t) => (
+          <div key={t.id} className={`toast ${t.kind}`}>
+            {t.msg}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};

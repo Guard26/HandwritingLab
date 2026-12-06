@@ -1,0 +1,782 @@
+"""
+HandwritingLab 标准 MCP Server (JSON-RPC 2.0 over stdio) + SEP-1865 MCP App 支持
+
+设计原则：
+1. 零额外外部依赖：纯 Python 标准库实现完整 MCP 协议，所有业务逻辑统一委托给 hwlab.service；
+2. 100% 跨平台渐进增强：
+   - Antigravity 及支持 SEP-1865 MCP Apps 的客户端：自动读取 `_meta.ui` 与 `ui://hwlab/studio.html`，
+     在侧边栏（aux_pane）和全屏页（global）原生内嵌交互式手写画布与框选修字面板；
+   - Codex CLI / DeepSeek Harness / Claude Code / Cursor 等暂未渲染 MCP App 的客户端：
+     按 JSON-RPC 规范安全忽略未知 `_meta` 字段，全部标准工具 + 实验书检索 + 渲染质检 100% 正常工作，
+     并可运行 `hwlab studio` 在浏览器中打开完全相同的交互画布！
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import traceback
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from hwlab import __version__
+from hwlab.data.ingest import VALID_CATEGORIES
+from hwlab.service import (
+    run_build_qa_sheet,
+    run_create_workspace,
+    run_doctor,
+    run_export_output,
+    run_extract_sheets,
+    run_extract_textbook_chapter,
+    run_generate_sheet,
+    run_get_capture_queue,
+    run_get_glyph_compare,
+    run_get_render_page,
+    run_get_textbook_page_preview,
+    run_import_textbook,
+    run_ingest_image,
+    run_list_textbooks,
+    run_manage_materials,
+    run_manage_papers,
+    run_manage_rules,
+    run_preview_local_image,
+    run_read_markdown,
+    run_render_markdown,
+    run_repair_glyphs,
+    run_save_handwriting_char,
+    run_save_markdown,
+    run_search_textbook,
+    run_sheet_coverage,
+    run_studio_state,
+    run_sync_check,
+    run_train,
+)
+
+PROTOCOL_VERSION = "2024-11-05"
+STUDIO_APP_URI = "ui://hwlab/studio.html"
+STUDIO_MIME_TYPE = "text/html;profile=mcp-app"
+
+STUDIO_PANE_META: Dict[str, Any] = {
+    "ui": {"resourceUri": STUDIO_APP_URI},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "HandwritingLab"},
+            {"type": "global", "title": "HandwritingLab"},
+        ]
+    },
+}
+
+STUDIO_INLINE_META: Dict[str, Any] = {
+    "ui": {"resourceUri": STUDIO_APP_URI},
+}
+
+APP_ONLY_META: Dict[str, Any] = {
+    "ui": {"visibility": ["app"]},
+}
+
+GLYPH_VISUAL_QA_PROMPT = """你现在是 HandwritingLab 的「手写字形视觉质检官」。
+请调用 read_file 仔细逐格检查质检对照板 PNG（每格左=标准宋体参照字，右=AI 生成手写字，标红框为程序初筛高风险字）。
+1. 【必须重修的 4 类缺陷】：偏旁错换/简并（如风→凡）、明显少笔/多笔、粘连成黑坨或断成无法辨认碎块、写错别字。
+2. 【放行不误杀】：自然轻微连笔、宽窄/斜势微变、笔锋轻重，只要结构正确一眼可辨一律合格。
+3. 【闭环修复】：调用 `hwlab_repair_glyphs(items=["字:变体号", ...], cfg_boost=8.0, num_candidates=4)` 定向高 CFG 重修并 `read_file` 审查对比图；若极少数冷门偏旁仍顽固，调用 `hwlab_generate_sheet(extra_chars=...)` 生成补写格；修完重跑 `hwlab_render_markdown(qa_enabled=false)` 刷新终稿。"""
+
+AUTO_INGEST_IMAGES_PROMPT = """你现在是 HandwritingLab 的「智能资产归类助手」。
+收到用户未整理的本地图片时：
+1. 调用 `hwlab_create_workspace` 建好标准工作区目录（`raw_photos / figures / reports / output`）。
+2. 对每张图先调 `hwlab_ingest_image(dry_run=true)` 获取本地特征预判，并用 `read_file` 视觉确认属于 `filled_sheet / paper_template / figure / table / raw_data` 哪一类（采字表需读右上角 `[SHEET_XX]` 编号）。
+3. 调 `hwlab_ingest_image(dry_run=false)` 安全归档并汇报归类清单与下一步建议。"""
+
+TOOLS_SCHEMA: List[Dict[str, Any]] = [
+    {
+        "name": "hwlab_open_studio",
+        "title": "打开 HandwritingLab 手写画布",
+        "description": "打开交互式 HandwritingLab 专属画布（配置健康条、图片版实验书检索切图、仿真手写纸预览、鼠标框选修字与导出）。空参即可恢复最新会话。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "md_path": {"type": "string", "description": "可选，指定要打开的 Markdown 实验报告路径"},
+                "profile": {"type": "string"},
+            },
+        },
+        "_meta": STUDIO_PANE_META,
+    },
+    {
+        "name": "hwlab_doctor",
+        "description": "检测 GPU、FontDiffuser 底模、个人 safetensors 权重、亲笔字库、AI 缓存库与纸张模板状态。",
+        "inputSchema": {"type": "object", "properties": {"profile": {"type": "string"}}},
+    },
+    {
+        "name": "hwlab_textbook_search",
+        "description": "在已导入的图片版物理实验书目录中按关键词检索实验章节（返回精准起止页码）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "实验名或关键词，如 霍尔、杨氏模量、迈克耳孙；留空列出全部目录"},
+                "book_id": {"type": "string"},
+                "limit": {"type": "integer"},
+                "profile": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "hwlab_textbook_extract",
+        "description": "0.4秒按章节或页码从图片版实验书 PDF 切出高清 PNG 扫描页，供多模态 Agent 直接看原书公式与思考题。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "实验名关键词（自动匹配最佳章节）"},
+                "book_id": {"type": "string"},
+                "start_page": {"type": "integer"},
+                "end_page": {"type": "integer"},
+                "out_dir": {"type": "string"},
+                "dpi": {"type": "integer"},
+                "profile": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "hwlab_textbook_import",
+        "description": "导入一本新的 PDF 实验书到本地实验书库并自动解析书签目录。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pdf_path": {"type": "string"},
+                "title": {"type": "string"},
+                "copy_file": {"type": "boolean"},
+                "profile": {"type": "string"},
+            },
+            "required": ["pdf_path"],
+        },
+    },
+    {
+        "name": "hwlab_create_workspace",
+        "description": "创建规范实验/文档工作区文件夹（含 raw_photos/figures/reports/output 子目录）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "base_dir": {"type": "string"}, "profile": {"type": "string"}},
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "hwlab_ingest_image",
+        "description": "本地特征预判（dry_run=true）或按 Agent 视觉类别自动规范命名归档图片。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "src_path": {"type": "string"},
+                "category": {"type": "string", "enum": list(VALID_CATEGORIES)},
+                "workspace_dir": {"type": "string"},
+                "sheet_id": {"type": "string"},
+                "target_name": {"type": "string"},
+                "move": {"type": "boolean"},
+                "dry_run": {"type": "boolean"},
+                "profile": {"type": "string"},
+            },
+            "required": ["src_path"],
+        },
+    },
+    {
+        "name": "hwlab_generate_sheet",
+        "description": "生成采字表：150 / 300 / 300-delta（老用户增量补盲3页）、--from-md 动态带角标页或 --chars 顽固字补写页。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "preset": {"type": "string", "enum": ["150", "300", "300-delta"]},
+                "from_md": {"type": "string"},
+                "compound_only": {"type": "boolean"},
+                "extra_chars": {"type": "string"},
+                "out_dir": {"type": "string"},
+                "profile": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "hwlab_extract_sheets",
+        "description": "对 local/filled_sheets 中已手写采字表自动透视纠偏、去蓝网并同步产出 chars_96 / chars_natural。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "manifest": {"type": "string"},
+                "filled_dir": {"type": "string"},
+                "dataset_dir": {"type": "string"},
+                "profile": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "hwlab_sheet_coverage",
+        "description": "基于 Unicode IDS 量化体检当前亲笔字库对 GB2312 一级 3,755 常用字的结构与部件覆盖率及最缺偏旁。",
+        "inputSchema": {"type": "object", "properties": {"profile": {"type": "string"}}},
+    },
+    {
+        "name": "hwlab_render_markdown",
+        "description": "将 Markdown 报告与高清图表一键排版为个人手写多页 A4 PDF（同步输出单字坐标以支持画布框选修字）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input_md": {"type": "string"},
+                "output_pdf": {"type": "string"},
+                "paper": {"type": "string"},
+                "images_dir": {"type": "string"},
+                "no_images": {"type": "boolean"},
+                "start_page": {"type": "integer"},
+                "header": {"type": "object"},
+                "hanzi_mode": {"type": "string", "enum": ["ai_only", "hybrid"]},
+                "style_retrieval": {"type": "string", "enum": ["ids", "aspect"]},
+                "max_variants": {"type": "integer"},
+                "stroke_weight": {"type": "number"},
+                "seed": {"type": "integer"},
+                "no_gpu": {"type": "boolean"},
+                "qa_enabled": {"type": "boolean"},
+                "profile": {"type": "string"},
+            },
+            "required": ["input_md"],
+        },
+        "_meta": STUDIO_INLINE_META,
+    },
+    {
+        "name": "hwlab_build_qa_sheet",
+        "description": "生成「左标准宋体 vs 右AI手写」高清质检对照板 PNG 供多模态 Agent 视觉复查。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from_md": {"type": "string"},
+                "chars": {"type": "string"},
+                "out_dir": {"type": "string"},
+                "suspect_threshold": {"type": "number"},
+                "profile": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "hwlab_repair_glyphs",
+        "description": "对质检挑出的缺陷汉字执行高 CFG 定向纠错重生，择优替换本地缓存并输出修复前后对比图。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "items": {"type": "array", "items": {"type": "string"}},
+                "cfg_boost": {"type": "number"},
+                "num_candidates": {"type": "integer"},
+                "warp_strength": {"type": "number"},
+                "compare_out": {"type": "string"},
+                "profile": {"type": "string"},
+            },
+            "required": ["items"],
+        },
+    },
+    # ===== App-Only 工具（仅前端画布 UI 调用，对模型隐藏，绝不占用上下文 token）=====
+    {
+        "name": "hwlab_app_state",
+        "description": "[App-Only] 拉取画布初始化聚合状态（健康灯、实验书列表、纸张列表、最近报告与会话）。",
+        "inputSchema": {"type": "object", "properties": {"md_path": {"type": "string"}, "profile": {"type": "string"}}},
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hwlab_app_page",
+        "description": "[App-Only] 按页获取仿真手写纸 JPEG base64、单字边界框与骨架保真映射。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "preview_dir": {"type": "string"},
+                "page_num": {"type": "integer"},
+                "max_width": {"type": "integer"},
+                "suspect_threshold": {"type": "number"},
+                "profile": {"type": "string"},
+            },
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hwlab_app_glyph_compare",
+        "description": "[App-Only] 获取框选单字的「左标准宋体 vs 右当前 AI 手写」对比缩略图。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "items": {"type": "array", "items": {"type": "string"}},
+                "profile": {"type": "string"},
+            },
+            "required": ["items"],
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hwlab_app_read_md",
+        "description": "[App-Only] 读取 Markdown 原文及关联图表清单。",
+        "inputSchema": {"type": "object", "properties": {"md_path": {"type": "string"}}, "required": ["md_path"]},
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hwlab_app_save_md",
+        "description": "[App-Only] 保存画布中实时修改的 Markdown 文本。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"md_path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["md_path", "content"],
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hwlab_app_export",
+        "description": "[App-Only] 按指定文件名、格式（pdf / png_dir）与目标目录导出手写报告。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "src_pdf": {"type": "string"},
+                "preview_dir": {"type": "string"},
+                "export_format": {"type": "string", "enum": ["pdf", "png_dir"]},
+                "filename": {"type": "string"},
+                "target_dir": {"type": "string"},
+                "append_files": {"type": "array", "items": {"type": "string"}},
+                "profile": {"type": "string"},
+            },
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hwlab_app_materials",
+        "description": "[App-Only] 管理本次实验材料（课堂 PPT/讲义与原始数据照，支持标记附在最终 PDF 末尾）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "add_paths", "toggle_append", "remove", "clear"]},
+                "kind": {"type": "string", "enum": ["handout", "raw_data", "all"]},
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "item_id": {"type": "string"},
+                "append_to_pdf": {"type": "boolean"},
+                "profile": {"type": "string"},
+            },
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hwlab_app_image_preview",
+        "description": "[App-Only] 预览工作区图表 PNG 或原始数据照片。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"image_path": {"type": "string"}, "max_width": {"type": "integer"}},
+            "required": ["image_path"],
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hwlab_app_sync_check",
+        "description": "[App-Only] 超轻量左右同步心跳检查（返回文件 mtime 与最新会话状态）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"md_path": {"type": "string"}, "profile": {"type": "string"}},
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hwlab_app_rules",
+        "description": "[App-Only] 读取或保存物理实验报告与环境规范规则（rules/AGENTS.md）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["read", "save"]},
+                "content": {"type": "string"},
+                "profile": {"type": "string"},
+            },
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hwlab_app_papers",
+        "description": "[App-Only] 纸张模板列表、纸张预览图、设默认纸张或导入空白扫描图创建新纸张模板。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "preview", "set_default", "create"]},
+                "paper_name": {"type": "string"},
+                "set_default": {"type": "boolean"},
+                "bg_image_path": {"type": "string"},
+                "description": {"type": "string"},
+                "layout_overrides": {"type": "object"},
+                "profile": {"type": "string"},
+            },
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hwlab_app_capture_queue",
+        "description": "[App-Only] 获取在线压感手写采字板的待写字队列（150/300/300-delta/自定义）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "preset": {"type": "string"},
+                "custom_chars": {"type": "string"},
+                "skip_existing": {"type": "boolean"},
+                "profile": {"type": "string"},
+            },
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hwlab_app_save_char",
+        "description": "[App-Only] 将在线手写画布书写的单字或带角标变量直接保存入本地字库（chars_96/128/natural）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "char": {"type": "string"},
+                "image_data_url": {"type": "string"},
+                "profile": {"type": "string"},
+            },
+            "required": ["char", "image_data_url"],
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hwlab_app_train",
+        "description": "[App-Only] 触发个人手写模型微调（默认 600 步 bf16 safetensors）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"steps": {"type": "integer"}, "profile": {"type": "string"}},
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hwlab_app_textbook_page",
+        "description": "[App-Only] 按需预览实验书单页扫描图。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "page_num": {"type": "integer"},
+                "book_id": {"type": "string"},
+                "dpi": {"type": "integer"},
+                "profile": {"type": "string"},
+            },
+            "required": ["page_num"],
+        },
+        "_meta": APP_ONLY_META,
+    },
+]
+
+PROMPTS_SCHEMA: List[Dict[str, Any]] = [
+    {"name": "glyph_visual_qa_prompt", "description": "多模态 Agent 审查 AI 手写质检对照板并定向重修坏字的标准提示词", "arguments": []},
+    {"name": "auto_ingest_images_prompt", "description": "Agent 收到批量未整理图片时自动建夹与视觉归档的标准 SOP 提示词", "arguments": []},
+]
+
+RESOURCES_SCHEMA: List[Dict[str, Any]] = [
+    {
+        "uri": STUDIO_APP_URI,
+        "name": "HandwritingLab Studio UI",
+        "description": "HandwritingLab 交互式手写画布、图片版实验书检索与纸面框选修字面板",
+        "mimeType": STUDIO_MIME_TYPE,
+        "_meta": {"ui": {"prefersBorder": False}},
+    }
+]
+
+
+def resolve_studio_html_path() -> Path:
+    env_p = os.environ.get("HWLAB_STUDIO_HTML")
+    if env_p:
+        p = Path(env_p).expanduser().resolve()
+        if p.exists():
+            return p
+    return Path(__file__).resolve().parent.parent / "ui" / "studio.html"
+
+
+def load_studio_html() -> str:
+    p = resolve_studio_html_path()
+    if p.exists():
+        return p.read_text(encoding="utf-8")
+    return (
+        "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'/>"
+        "<title>HandwritingLab Studio</title>"
+        "<style>body{font-family:system-ui,sans-serif;padding:24px;line-height:1.6;}</style>"
+        "</head><body><h2>HandwritingLab Studio 前端尚未编译</h2>"
+        "<p>请在 <code>web/</code> 目录运行 <code>npm run build</code> 生成单文件 <code>hwlab/ui/studio.html</code>。</p>"
+        "</body></html>"
+    )
+
+
+def dispatch_tool(name: str, a: Dict[str, Any]) -> Dict[str, Any]:
+    """统一工具路由（被 MCP Server 与跨平台 Studio HTTP 服务共同复用，零重复代码）。"""
+    if name in ("hwlab_open_studio", "hwlab_app_state"):
+        return run_studio_state(md_path=a.get("md_path"), profile_path=a.get("profile"))
+    if name == "hwlab_doctor":
+        return run_doctor(a.get("profile"))
+    if name == "hwlab_textbook_search":
+        return run_search_textbook(
+            query=str(a.get("query", "")),
+            book_id=a.get("book_id"),
+            limit=int(a.get("limit", 120)),
+            profile_path=a.get("profile"),
+        )
+    if name == "hwlab_textbook_extract":
+        return run_extract_textbook_chapter(
+            query=a.get("query"),
+            book_id=a.get("book_id"),
+            start_page=a.get("start_page"),
+            end_page=a.get("end_page"),
+            out_dir=a.get("out_dir"),
+            dpi=int(a.get("dpi", 160)),
+            profile_path=a.get("profile"),
+        )
+    if name == "hwlab_textbook_import":
+        return run_import_textbook(
+            pdf_path=str(a["pdf_path"]),
+            title=a.get("title"),
+            copy_file=bool(a.get("copy_file", True)),
+            profile_path=a.get("profile"),
+        )
+    if name == "hwlab_create_workspace":
+        return run_create_workspace(str(a["name"]), a.get("base_dir"), a.get("profile"))
+    if name == "hwlab_ingest_image":
+        return run_ingest_image(
+            src_path=str(a["src_path"]),
+            category=a.get("category"),
+            workspace_dir=a.get("workspace_dir"),
+            sheet_id=a.get("sheet_id"),
+            target_name=a.get("target_name"),
+            move=bool(a.get("move", False)),
+            dry_run=bool(a.get("dry_run", False)),
+            profile_path=a.get("profile"),
+        )
+    if name == "hwlab_generate_sheet":
+        preset = str(a.get("preset", "150"))
+        from_md = a.get("from_md")
+        extra_chars = a.get("extra_chars")
+        comp_only = bool(a.get("compound_only", bool(from_md and not extra_chars)))
+        return run_generate_sheet(
+            preset=preset,
+            from_md=from_md,
+            compound_only=comp_only,
+            extra_chars=extra_chars,
+            out_dir=a.get("out_dir"),
+            profile_path=a.get("profile"),
+        )
+    if name == "hwlab_extract_sheets":
+        return run_extract_sheets(a.get("manifest"), a.get("filled_dir"), a.get("dataset_dir"), a.get("profile"))
+    if name == "hwlab_sheet_coverage":
+        return run_sheet_coverage(a.get("profile"))
+    if name == "hwlab_render_markdown":
+        return run_render_markdown(
+            input_md=str(a["input_md"]),
+            output_pdf=a.get("output_pdf"),
+            profile_path=a.get("profile"),
+            paper=a.get("paper"),
+            images_dir=a.get("images_dir"),
+            no_images=bool(a.get("no_images", False)),
+            start_page=int(a.get("start_page", 1)),
+            header_overrides=a.get("header"),
+            stroke_weight=a.get("stroke_weight"),
+            hanzi_mode=a.get("hanzi_mode"),
+            style_retrieval=a.get("style_retrieval"),
+            max_variants=a.get("max_variants"),
+            seed=a.get("seed"),
+            no_gpu=bool(a.get("no_gpu", False)),
+            qa_enabled=a.get("qa_enabled"),
+        )
+    if name == "hwlab_build_qa_sheet":
+        return run_build_qa_sheet(
+            from_md=a.get("from_md"),
+            chars=a.get("chars"),
+            out_dir=a.get("out_dir"),
+            suspect_threshold=float(a.get("suspect_threshold", 0.42)),
+            profile_path=a.get("profile"),
+        )
+    if name == "hwlab_repair_glyphs":
+        return run_repair_glyphs(
+            items=list(a.get("items", [])),
+            cfg_boost=float(a.get("cfg_boost", 8.0)),
+            num_candidates=int(a.get("num_candidates", 4)),
+            warp_strength=float(a.get("warp_strength", 0.20)),
+            compare_out=a.get("compare_out"),
+            profile_path=a.get("profile"),
+        )
+    if name == "hwlab_app_page":
+        return run_get_render_page(
+            preview_dir=a.get("preview_dir"),
+            page_num=int(a.get("page_num", 1)),
+            max_width=int(a.get("max_width", 1120)),
+            suspect_threshold=float(a.get("suspect_threshold", 0.42)),
+            profile_path=a.get("profile"),
+        )
+    if name == "hwlab_app_glyph_compare":
+        return run_get_glyph_compare(items=list(a.get("items", [])), profile_path=a.get("profile"))
+    if name == "hwlab_app_read_md":
+        return run_read_markdown(str(a["md_path"]))
+    if name == "hwlab_app_save_md":
+        return run_save_markdown(str(a["md_path"]), str(a["content"]))
+    if name == "hwlab_app_export":
+        return run_export_output(
+            src_pdf=a.get("src_pdf"),
+            preview_dir=a.get("preview_dir"),
+            export_format=str(a.get("export_format", "pdf")),
+            filename=a.get("filename"),
+            target_dir=a.get("target_dir"),
+            append_files=a.get("append_files"),
+            profile_path=a.get("profile"),
+        )
+    if name == "hwlab_app_materials":
+        return run_manage_materials(
+            action=str(a.get("action", "list")),
+            kind=str(a.get("kind", "raw_data")),
+            paths=a.get("paths"),
+            item_id=a.get("item_id"),
+            append_to_pdf=a.get("append_to_pdf"),
+            profile_path=a.get("profile"),
+        )
+    if name == "hwlab_app_image_preview":
+        return run_preview_local_image(
+            image_path=str(a["image_path"]),
+            max_width=int(a.get("max_width", 960)),
+        )
+    if name == "hwlab_app_sync_check":
+        return run_sync_check(md_path=a.get("md_path"), profile_path=a.get("profile"))
+    if name == "hwlab_app_rules":
+        return run_manage_rules(
+            action=str(a.get("action", "read")),
+            content=a.get("content"),
+            profile_path=a.get("profile"),
+        )
+    if name == "hwlab_app_papers":
+        return run_manage_papers(
+            action=str(a.get("action", "list")),
+            paper_name=a.get("paper_name"),
+            set_default=bool(a.get("set_default", False)),
+            bg_image_path=a.get("bg_image_path"),
+            description=a.get("description"),
+            layout_overrides=a.get("layout_overrides"),
+            profile_path=a.get("profile"),
+        )
+    if name == "hwlab_app_capture_queue":
+        return run_get_capture_queue(
+            preset=str(a.get("preset", "150")),
+            custom_chars=a.get("custom_chars"),
+            skip_existing=bool(a.get("skip_existing", True)),
+            profile_path=a.get("profile"),
+        )
+    if name == "hwlab_app_save_char":
+        return run_save_handwriting_char(
+            char=str(a["char"]),
+            image_data_url=str(a["image_data_url"]),
+            profile_path=a.get("profile"),
+        )
+    if name == "hwlab_app_train":
+        return run_train(steps=int(a.get("steps", 600)), profile_path=a.get("profile"))
+    if name == "hwlab_app_textbook_page":
+        return run_get_textbook_page_preview(
+            page_num=int(a["page_num"]),
+            book_id=a.get("book_id"),
+            dpi=int(a.get("dpi", 100)),
+            profile_path=a.get("profile"),
+        )
+    raise ValueError(f"未知 MCP 工具: {name}")
+
+
+# 向后兼容旧内部符号名
+_dispatch_tool = dispatch_tool
+
+
+def _compact_model_text(name: str, payload: Dict[str, Any]) -> str:
+    """对返回大 base64 图像数据的 app-only 工具省略 data_url 文本，防止日志膨胀。"""
+    if name in ("hwlab_app_page", "hwlab_app_glyph_compare", "hwlab_app_textbook_page", "hwlab_app_image_preview", "hwlab_app_papers"):
+        summary = {k: v for k, v in payload.items() if k not in ("data_url", "boxes", "items")}
+        if "boxes" in payload:
+            summary["boxes_count"] = len(payload["boxes"])
+        if "items" in payload:
+            summary["items_count"] = len(payload["items"])
+        return json.dumps(summary, ensure_ascii=False)
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def handle_jsonrpc_message(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """处理单条 MCP JSON-RPC 2.0 请求，返回响应字典（Notification 返回 None）。"""
+    method = msg.get("method", "")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "notifications/initialized" or (req_id is None and method.startswith("notifications/")):
+        return None
+
+    try:
+        if method == "initialize":
+            result = {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {}, "prompts": {}, "resources": {}},
+                "serverInfo": {"name": "handwriting-lab", "version": __version__},
+            }
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": TOOLS_SCHEMA}
+        elif method == "tools/call":
+            t_name = str(params.get("name", ""))
+            payload = dispatch_tool(t_name, params.get("arguments") or {})
+            result = {
+                "content": [{"type": "text", "text": _compact_model_text(t_name, payload)}],
+                "structuredContent": payload,
+                "isError": False,
+            }
+        elif method == "resources/list":
+            result = {"resources": RESOURCES_SCHEMA}
+        elif method == "resources/read":
+            uri = str(params.get("uri", ""))
+            if uri != STUDIO_APP_URI:
+                raise ValueError(f"未知资源 URI: {uri}")
+            result = {
+                "contents": [
+                    {
+                        "uri": STUDIO_APP_URI,
+                        "mimeType": STUDIO_MIME_TYPE,
+                        "text": load_studio_html(),
+                        "_meta": {"ui": {"prefersBorder": False}},
+                    }
+                ]
+            }
+        elif method == "prompts/list":
+            result = {"prompts": PROMPTS_SCHEMA}
+        elif method == "prompts/get":
+            p_name = params.get("name", "")
+            if p_name == "glyph_visual_qa_prompt":
+                txt = GLYPH_VISUAL_QA_PROMPT
+            elif p_name == "auto_ingest_images_prompt":
+                txt = AUTO_INGEST_IMAGES_PROMPT
+            else:
+                raise ValueError(f"未知 Prompt: {p_name}")
+            result = {"description": p_name, "messages": [{"role": "user", "content": {"type": "text", "text": txt}}]}
+        else:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+    except Exception as exc:
+        if method == "tools/call":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": f"Error: {exc}\n{traceback.format_exc()}"}], "isError": True},
+            }
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": str(exc)}}
+
+
+def run_stdio_server() -> int:
+    """
+    运行标准行分隔 JSON-RPC 2.0 over stdio MCP 服务循环。
+    关键防护：将全局 sys.stdout 重定向至 sys.stderr，仅通过独占 proto_out 写纯 JSON-RPC 协议帧，
+    彻底防止 engine.py / pool.py / PyTorch 的任意 print() 污染协议管道导致 MCP_SERVER_STATUS_ERROR！
+    """
+    proto_out = sys.stdout
+    try:
+        sys.stdin.reconfigure(encoding="utf-8")
+        proto_out.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+    sys.stdout = sys.stderr
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError as exc:
+            proto_out.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}, ensure_ascii=False) + "\n")
+            proto_out.flush()
+            continue
+        resp = handle_jsonrpc_message(msg)
+        if resp is not None:
+            proto_out.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            proto_out.flush()
+    return 0

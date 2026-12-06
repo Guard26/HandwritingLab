@@ -1,0 +1,1247 @@
+"""
+HandwritingLab 统一应用服务层 (Application Facade / Single Source of Truth)
+
+将全部高层业务编排逻辑收拢于此，彻底消除 CLI / MCP / 未来 Phase 3 FastAPI 之间的代码重复与参数漂移：
+  - run_doctor
+  - run_create_workspace
+  - run_ingest_image
+  - run_generate_sheet
+  - run_extract_sheets
+  - run_sheet_coverage
+  - run_train
+  - run_render_markdown
+  - run_build_qa_sheet
+  - run_repair_glyphs
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import random
+import shutil
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from PIL import Image
+
+from hwlab import __version__
+from hwlab.config import PaperConfig, ProfileConfig, find_system_font_path
+from hwlab.data.charsets import extract_frequent_compounds_from_md
+from hwlab.data.extractor import extract_all_sheets
+from hwlab.data.ids_engine import get_default_ids_engine
+from hwlab.data.ingest import create_workspace, ingest_asset, inspect_image_hint
+from hwlab.data.template_gen import generate_templates
+from hwlab.data.textbook import TextbookStore
+from hwlab.glyph.pool import GlyphPool
+from hwlab.glyph.qa import build_qa_sheets, compute_skeleton_fidelity, repair_glyphs
+from hwlab.model.fontdiffuser_backend import render_content_char
+from hwlab.render.engine import HandwrittenReportEngine, collect_document_chars
+from hwlab.render.markdown_parser import parse_markdown
+
+
+def parse_repair_items(raw_items: Sequence[str]) -> List[Tuple[str, int]]:
+    """解析 ['风:0', '飘:1', '武'] 为 [(char, variant_idx_1based_or_0), ...]。"""
+    targets: List[Tuple[str, int]] = []
+    for tok in raw_items:
+        s = tok.strip()
+        if not s:
+            continue
+        if ":" in s:
+            ch_part, v_part = s.split(":", 1)
+            ch = ch_part.strip()
+            v = int(v_part.strip()) if v_part.strip().isdigit() else 0
+            if len(ch) == 1:
+                targets.append((ch, v))
+        else:
+            for ch in s:
+                targets.append((ch, 0))
+    return targets
+
+
+def _dir_size_mb(d: Path) -> float:
+    if not d.exists():
+        return 0.0
+    return round(sum(f.stat().st_size for f in d.rglob("*") if f.is_file()) / (1024 * 1024), 2)
+
+
+def run_doctor(profile_path: Optional[str] = None) -> Dict[str, Any]:
+    profile = ProfileConfig.load(profile_path)
+    p = profile.paths
+
+    gpu_info: Dict[str, Any] = {"available": False, "name": None, "vram_gb": None}
+    try:
+        import torch
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            gpu_info = {
+                "available": True,
+                "name": torch.cuda.get_device_name(0),
+                "vram_gb": round(props.total_memory / (1024 ** 3), 2),
+                "bf16_supported": bool(torch.cuda.is_bf16_supported()),
+            }
+    except Exception as exc:
+        gpu_info["error"] = str(exc)
+
+    has_personal = (
+        (p.personal_ckpt_dir / "unet.safetensors").exists()
+        or (p.personal_ckpt_dir / "unet.pth").exists()
+    )
+    has_base_ce = (p.base_ckpt_dir / "content_encoder.pth").exists()
+
+    nat_chars, nat_compounds = 0, 0
+    if p.natural_index_path.exists():
+        nat = json.loads(p.natural_index_path.read_text(encoding="utf-8"))
+        nat_chars = len(nat.get("chars", {}))
+        nat_compounds = len(nat.get("compounds", {}))
+
+    cache_meta = p.glyph_cache_dir / "cache_index.json"
+    ai_cached = len(json.loads(cache_meta.read_text(encoding="utf-8"))) if cache_meta.exists() else 0
+
+    try:
+        paper_cfg = PaperConfig.load(profile.render.paper, profile.project_root)
+        paper_info: Dict[str, Any] = {
+            "name": paper_cfg.name,
+            "background_exists": True if paper_cfg.background_image is None else paper_cfg.background_image.exists(),
+            "background_image": str(paper_cfg.background_image) if paper_cfg.background_image else None,
+        }
+    except Exception as exc:
+        paper_info = {"error": str(exc)}
+
+    return {
+        "version": __version__,
+        "project_root": str(profile.project_root),
+        "profile_path": str(profile.profile_path),
+        "gpu": gpu_info,
+        "fonts": {k: find_system_font_path(k) for k in ("song", "sans", "sans_bold", "kai")},
+        "models": {
+            "fontdiffuser_repo": p.fontdiffuser_dir.exists(),
+            "base_content_encoder": has_base_ce,
+            "personal_ckpt_ready": has_personal,
+            "personal_ckpt_dir": str(p.personal_ckpt_dir),
+            "personal_ckpt_mb": _dir_size_mb(p.personal_ckpt_dir),
+        },
+        "glyphs": {
+            "natural_index_ready": p.natural_index_path.exists(),
+            "natural_unique_chars": nat_chars,
+            "natural_compounds": nat_compounds,
+            "ai_cached_chars": ai_cached,
+        },
+        "paper": paper_info,
+    }
+
+
+def run_create_workspace(
+    name: str,
+    base_dir: Optional[str] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    profile = ProfileConfig.load(profile_path)
+    parent = Path(base_dir).resolve() if base_dir else profile.paths.output_dir
+    return create_workspace(parent, name)
+
+
+def run_ingest_image(
+    src_path: str,
+    category: Optional[str] = None,
+    workspace_dir: Optional[str] = None,
+    sheet_id: Optional[str] = None,
+    target_name: Optional[str] = None,
+    move: bool = False,
+    dry_run: bool = False,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    profile = ProfileConfig.load(profile_path)
+    src = Path(src_path).resolve()
+    hint = inspect_image_hint(src)
+    if dry_run or not category:
+        return {"mode": "dry_run_hint", **hint}
+    ws = Path(workspace_dir).resolve() if workspace_dir else None
+    res = ingest_asset(
+        src_path=src,
+        category=category,
+        profile=profile,
+        workspace_dir=ws,
+        sheet_id=sheet_id,
+        target_name=target_name,
+        move=move,
+    )
+    return {"mode": "ingested", "hint": hint["hint_category"], **res}
+
+
+def run_generate_sheet(
+    preset: str = "150",
+    from_md: Optional[str] = None,
+    compound_only: bool = False,
+    top_k: int = 25,
+    variants: int = 2,
+    extra_chars: Optional[str] = None,
+    out_dir: Optional[str] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    profile = ProfileConfig.load(profile_path)
+    dst_dir = Path(out_dir).resolve() if out_dir else profile.paths.templates_dir
+    md_p = Path(from_md).resolve() if from_md else None
+
+    extracted_compounds: List[Dict[str, Any]] = []
+    if md_p is not None:
+        if not md_p.exists():
+            raise FileNotFoundError(f"未找到 Markdown 文件: {md_p}")
+        comps = extract_frequent_compounds_from_md(md_p.read_text(encoding="utf-8-sig"), top_k=top_k)
+        extracted_compounds = [{"key": c.key, "count": c.count} for c in comps]
+
+    existing_hanzi: Optional[List[str]] = None
+    if preset == "300-delta" and profile.paths.natural_index_path.exists():
+        nat = json.loads(profile.paths.natural_index_path.read_text(encoding="utf-8"))
+        existing_hanzi = list(nat.get("chars", {}).keys())
+
+    manifest = generate_templates(
+        out_dir=dst_dir,
+        preset=preset,
+        from_md=md_p,
+        compound_only=compound_only,
+        compound_top_k=top_k,
+        compound_variants=variants,
+        extra_chars=list(extra_chars) if extra_chars else None,
+        existing_hanzi=existing_hanzi,
+    )
+    return {
+        "manifest": str(manifest),
+        "out_dir": str(dst_dir),
+        "preset": preset,
+        "compounds_extracted": extracted_compounds,
+    }
+
+
+def run_extract_sheets(
+    manifest: Optional[str] = None,
+    filled_dir: Optional[str] = None,
+    dataset_dir: Optional[str] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    profile = ProfileConfig.load(profile_path)
+    m_p = Path(manifest).resolve() if manifest else profile.paths.template_manifest_path
+    f_d = Path(filled_dir).resolve() if filled_dir else profile.paths.filled_sheets_dir
+    d_d = Path(dataset_dir).resolve() if dataset_dir else profile.paths.dataset_dir
+    return extract_all_sheets(m_p, f_d, d_d)
+
+
+def run_sheet_coverage(profile_path: Optional[str] = None) -> Dict[str, Any]:
+    profile = ProfileConfig.load(profile_path)
+    eng = get_default_ids_engine()
+    if profile.paths.natural_index_path.exists():
+        nat = json.loads(profile.paths.natural_index_path.read_text(encoding="utf-8"))
+        chars = list(nat.get("chars", {}).keys())
+    else:
+        chars = []
+    return eng.evaluate_coverage(chars)
+
+
+def run_train(
+    steps: int = 600,
+    batch_size: int = 8,
+    eval_every: int = 150,
+    save_all_steps: bool = False,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    from hwlab.model.trainer import finetune_personal_model
+
+    profile = ProfileConfig.load(profile_path)
+    out_ckpt = finetune_personal_model(
+        paths=profile.paths,
+        model_cfg=profile.model,
+        max_steps=steps,
+        batch_size=batch_size,
+        eval_every=eval_every,
+        save_all_steps=save_all_steps,
+    )
+    return {"ckpt_dir": str(out_ckpt), "steps": steps}
+
+
+def run_render_markdown(
+    input_md: str,
+    output_pdf: Optional[str] = None,
+    profile_path: Optional[str] = None,
+    paper: Optional[str] = None,
+    images_dir: Optional[str] = None,
+    no_images: bool = False,
+    keep_draft_notes: bool = False,
+    start_page: int = 1,
+    header_overrides: Optional[Dict[str, str]] = None,
+    stroke_weight: Optional[float] = None,
+    hanzi_mode: Optional[str] = None,
+    style_retrieval: Optional[str] = None,
+    max_variants: Optional[int] = None,
+    em_body: Optional[float] = None,
+    line_step: Optional[float] = None,
+    dpi: Optional[float] = None,
+    jpeg_quality: Optional[int] = None,
+    preview_dir: Optional[str] = None,
+    no_preview: bool = False,
+    seed: Optional[int] = None,
+    no_gpu: bool = False,
+    qa_enabled: Optional[bool] = None,
+    qa_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    t_total = time.perf_counter()
+    profile = ProfileConfig.load(profile_path)
+
+    md_path = Path(input_md).resolve()
+    if not md_path.exists():
+        raise FileNotFoundError(f"未找到输入 Markdown 文件: {md_path}")
+
+    paper_cfg = PaperConfig.load(paper or profile.render.paper, profile.project_root)
+    header_info = dict(profile.default_header)
+    if header_overrides:
+        header_info.update({str(k): str(v) for k, v in header_overrides.items()})
+
+    img_dir = Path(images_dir).resolve() if images_dir else None
+    if img_dir is None and not no_images:
+        for cand_name in ("figures", "output"):
+            cand = md_path.parent / cand_name
+            if cand.exists() and cand.is_dir():
+                img_dir = cand
+                break
+
+    blocks = parse_markdown(
+        md_path.read_text(encoding="utf-8-sig"),
+        md_dir=md_path.parent,
+        images_dir=img_dir,
+        embed_images=not no_images,
+        skip_draft_notes=not keep_draft_notes,
+    )
+
+    if hanzi_mode:
+        profile.model.hanzi_mode = hanzi_mode
+    if style_retrieval:
+        profile.model.style_retrieval = style_retrieval
+    if max_variants is not None:
+        profile.model.max_variants = max(1, int(max_variants))
+
+    random.seed(seed if seed is not None else profile.render.seed)
+    sw = float(stroke_weight if stroke_weight is not None else profile.render.stroke_weight)
+    pool = GlyphPool(profile.paths, profile.model, stroke_weight=sw)
+
+    all_chars = collect_document_chars(blocks, header_info)
+    gpu_stats: Dict[str, Any] = {"generated_chars": 0, "generated_images": 0, "gpu_seconds": 0.0}
+    if not no_gpu:
+        gpu_stats = pool.pregenerate_missing(all_chars)
+
+    t_cpu0 = time.perf_counter()
+    engine = HandwrittenReportEngine(
+        pool=pool,
+        paper_cfg=paper_cfg,
+        header_info=header_info,
+        start_page_num=start_page,
+        em_body=em_body,
+        line_step=line_step,
+    )
+    engine.render_blocks(blocks)
+    cpu_layout_sec = round(time.perf_counter() - t_cpu0, 3)
+
+    out_pdf_p = Path(output_pdf).resolve() if output_pdf else (profile.paths.output_dir / f"{md_path.stem}_手写版.pdf")
+    prev_p = None if no_preview else (Path(preview_dir).resolve() if preview_dir else (out_pdf_p.parent / f"{out_pdf_p.stem}_pages"))
+    eff_dpi = float(dpi if dpi is not None else profile.render.dpi)
+    eff_q = int(jpeg_quality if jpeg_quality is not None else profile.render.jpeg_quality)
+
+    save_info = engine.save(out_pdf_p, preview_dir=prev_p, dpi=eff_dpi, jpeg_quality=eff_q)
+
+    qa_on = profile.render.qa_enabled if qa_enabled is None else bool(qa_enabled)
+    qa_info = None
+    if qa_on:
+        qa_out = Path(qa_dir).resolve() if qa_dir else (out_pdf_p.parent / f"{out_pdf_p.stem}_qa")
+        qa_info = build_qa_sheets(pool, all_chars, out_dir=qa_out)
+
+    if pool.backend is not None:
+        pool.backend.close()
+
+    res = {
+        **save_info,
+        "input_md": str(md_path),
+        "paper": paper_cfg.name,
+        "stroke_weight": sw,
+        "header": header_info,
+        "blocks_count": len(blocks),
+        "images_embedded": sum(1 for b in blocks if b.kind == "image"),
+        "gpu_stats": gpu_stats,
+        "cpu_layout_seconds": cpu_layout_sec,
+        "total_seconds": round(time.perf_counter() - t_total, 3),
+        "norm_cache_entries": len(pool._norm_cache),
+        "qa_enabled": qa_on,
+        "qa_info": qa_info,
+    }
+    _save_studio_session(profile, res, prev_p)
+    return res
+
+
+def run_build_qa_sheet(
+    from_md: Optional[str] = None,
+    chars: Optional[str] = None,
+    out_dir: Optional[str] = None,
+    suspect_threshold: float = 0.42,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    profile = ProfileConfig.load(profile_path)
+    pool = GlyphPool(profile.paths, profile.model, stroke_weight=profile.render.stroke_weight)
+    target_chars: List[str] = []
+    if from_md:
+        md_p = Path(from_md).resolve()
+        blocks = parse_markdown(md_p.read_text(encoding="utf-8-sig"), embed_images=False)
+        target_chars.extend(collect_document_chars(blocks, {}))
+    if chars:
+        target_chars.extend(list(chars))
+    dst = Path(out_dir).resolve() if out_dir else (profile.paths.output_dir / "qa_sheets")
+    return build_qa_sheets(pool, target_chars, out_dir=dst, suspect_threshold=suspect_threshold)
+
+
+def run_repair_glyphs(
+    items: Sequence[str],
+    cfg_boost: float = 8.0,
+    num_candidates: int = 4,
+    warp_strength: float = 0.20,
+    compare_out: Optional[str] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    profile = ProfileConfig.load(profile_path)
+    pool = GlyphPool(profile.paths, profile.model, stroke_weight=profile.render.stroke_weight)
+    targets = parse_repair_items(items)
+    cmp_p = Path(compare_out).resolve() if compare_out else (profile.paths.output_dir / "qa_sheets" / "repair_before_after.png")
+    res = repair_glyphs(
+        pool,
+        targets,
+        cfg_boost=cfg_boost,
+        num_candidates=num_candidates,
+        warp_strength=warp_strength,
+        out_compare_path=cmp_p,
+    )
+    if pool.backend is not None:
+        pool.backend.close()
+    return res
+
+
+# ===================== 实验书库与 Studio / MCP App 画布统一服务 =====================
+
+def _session_file(profile: ProfileConfig) -> Path:
+    return profile.paths.output_dir.parent / "studio_session.json"
+
+
+def _load_studio_session(profile: ProfileConfig) -> Dict[str, Any]:
+    sf = _session_file(profile)
+    if sf.exists():
+        try:
+            return json.loads(sf.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def _save_studio_session(profile: ProfileConfig, render_res: Dict[str, Any], preview_dir: Optional[Path]) -> None:
+    sf = _session_file(profile)
+    cur = _load_studio_session(profile)
+    recent = [x for x in cur.get("recent_mds", []) if x != render_res.get("input_md")]
+    if render_res.get("input_md"):
+        recent.insert(0, str(render_res["input_md"]))
+    cur.update(
+        {
+            "last_md": render_res.get("input_md"),
+            "last_pdf": render_res.get("pdf_path"),
+            "last_preview_dir": str(preview_dir) if preview_dir else cur.get("last_preview_dir"),
+            "last_layout_boxes": render_res.get("layout_boxes_path"),
+            "last_pages": render_res.get("pages", 0),
+            "last_paper": render_res.get("paper"),
+            "last_stroke_weight": render_res.get("stroke_weight", profile.render.stroke_weight),
+            "last_header": render_res.get("header", profile.default_header),
+            "updated_at": int(time.time()),
+            "recent_mds": recent[:12],
+        }
+    )
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    sf.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _list_available_papers(profile: ProfileConfig) -> List[Dict[str, str]]:
+    pdir = profile.project_root / "configs" / "papers"
+    items: List[Dict[str, str]] = []
+    if pdir.exists():
+        for yp in sorted(pdir.glob("*.yaml")):
+            try:
+                cfg = PaperConfig.load(yp, profile.project_root)
+                items.append({"name": cfg.name, "description": cfg.description, "path": str(yp)})
+            except Exception:
+                continue
+    return items
+
+
+def _discover_recent_markdowns(profile: ProfileConfig, extra: Optional[Sequence[str]] = None) -> List[Dict[str, Any]]:
+    seen = set()
+    cands: List[Path] = []
+    for raw in (extra or []):
+        p = Path(raw)
+        if p.exists() and p.is_file() and str(p.resolve()) not in seen:
+            seen.add(str(p.resolve()))
+            cands.append(p.resolve())
+    # 扫描本地 output 与 workspace 常见报告文件（轻量有限深度，避免全盘扫）
+    scan_roots = [profile.paths.output_dir, profile.project_root / "local"]
+    for root in scan_roots:
+        if not root.exists():
+            continue
+        for p in sorted(root.rglob("*.md"), key=lambda x: x.stat().st_mtime, reverse=True)[:16]:
+            rp = p.resolve()
+            if str(rp) not in seen and p.name.lower() not in ("readme.md",):
+                seen.add(str(rp))
+                cands.append(rp)
+    return [
+        {
+            "path": str(p),
+            "name": p.name,
+            "parent": p.parent.name,
+            "mtime": int(p.stat().st_mtime),
+        }
+        for p in cands[:16]
+    ]
+
+
+def run_import_textbook(
+    pdf_path: str,
+    title: Optional[str] = None,
+    copy_file: bool = True,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    profile = ProfileConfig.load(profile_path)
+    store = TextbookStore(profile.paths.textbooks_dir)
+    return store.import_pdf(pdf_path, title=title, copy_file=copy_file)
+
+
+def run_list_textbooks(include_chapters: bool = False, profile_path: Optional[str] = None) -> Dict[str, Any]:
+    profile = ProfileConfig.load(profile_path)
+    store = TextbookStore(profile.paths.textbooks_dir)
+    return {"books": store.list_books(include_chapters=include_chapters)}
+
+
+def run_search_textbook(
+    query: str = "",
+    book_id: Optional[str] = None,
+    limit: int = 120,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    profile = ProfileConfig.load(profile_path)
+    store = TextbookStore(profile.paths.textbooks_dir)
+    books = store.list_books(include_chapters=False)
+    hits = store.search_chapters(query=query, book_id=book_id, limit=limit) if books else []
+    return {"query": query, "books": books, "hits": hits}
+
+
+def run_extract_textbook_chapter(
+    query: Optional[str] = None,
+    book_id: Optional[str] = None,
+    start_page: Optional[int] = None,
+    end_page: Optional[int] = None,
+    out_dir: Optional[str] = None,
+    dpi: int = 160,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    profile = ProfileConfig.load(profile_path)
+    store = TextbookStore(profile.paths.textbooks_dir)
+    return store.extract_pages(
+        book_id=book_id,
+        start_page=start_page,
+        end_page=end_page,
+        query=query,
+        out_dir=out_dir,
+        dpi=dpi,
+    )
+
+
+def run_get_textbook_page_preview(
+    page_num: int,
+    book_id: Optional[str] = None,
+    dpi: int = 100,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    profile = ProfileConfig.load(profile_path)
+    store = TextbookStore(profile.paths.textbooks_dir)
+    png_bytes = store.render_page_png(book_id=book_id, page_num=page_num, dpi=dpi)
+    im = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=80, optimize=True)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return {"page_num": int(page_num), "width": im.width, "height": im.height, "data_url": f"data:image/jpeg;base64,{b64}"}
+
+
+def run_studio_state(
+    md_path: Optional[str] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """聚合前端 Studio / MCP App 初始化所需的完整状态（轻量化 < 80 KB）。"""
+    profile = ProfileConfig.load(profile_path)
+    doctor = run_doctor(profile_path)
+    session = _load_studio_session(profile)
+    store = TextbookStore(profile.paths.textbooks_dir)
+    books = store.list_books(include_chapters=False)
+
+    # 若尚无会话预览，自动发现 output_dir 下最近一次包含 layout_boxes.json 或 page_01.png 的预览目录
+    preview_dir = session.get("last_preview_dir")
+    if not preview_dir or not Path(preview_dir).exists():
+        cand_dirs = sorted(
+            [d for d in profile.paths.output_dir.glob("*_pages") if d.is_dir() and (d / "page_01.png").exists()],
+            key=lambda x: x.stat().st_mtime,
+            reverse=True,
+        )
+        if cand_dirs:
+            preview_dir = str(cand_dirs[0])
+            session["last_preview_dir"] = preview_dir
+            session["last_pages"] = len(list(cand_dirs[0].glob("page_*.png")))
+            pdf_guess = cand_dirs[0].parent / f"{cand_dirs[0].name[:-6]}.pdf"
+            if pdf_guess.exists():
+                session["last_pdf"] = str(pdf_guess)
+
+    active_md = md_path or session.get("last_md")
+    recent_mds = _discover_recent_markdowns(profile, extra=[active_md] if active_md else session.get("recent_mds"))
+    if not active_md and recent_mds:
+        active_md = recent_mds[0]["path"]
+
+    # 过滤掉已不存在的实验材料路径
+    materials = [m for m in session.get("materials", []) if Path(m.get("path", "")).exists()]
+    return {
+        "doctor": doctor,
+        "papers": _list_available_papers(profile),
+        "default_header": profile.default_header,
+        "render_defaults": {
+            "paper": Path(profile.render.paper).stem,
+            "stroke_weight": profile.render.stroke_weight,
+            "hanzi_mode": profile.model.hanzi_mode,
+            "style_retrieval": profile.model.style_retrieval,
+            "max_variants": profile.model.max_variants,
+            "qa_enabled": profile.render.qa_enabled,
+        },
+        "textbooks": books,
+        "materials": materials,
+        "session": {
+            **session,
+            "active_md": active_md,
+            "last_preview_dir": preview_dir,
+            "materials": materials,
+        },
+        "recent_mds": recent_mds,
+    }
+
+
+def run_manage_materials(
+    action: str = "list",
+    kind: str = "raw_data",
+    paths: Optional[Sequence[str]] = None,
+    item_id: Optional[str] = None,
+    append_to_pdf: Optional[bool] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """管理本次实验上传或登记的材料（课堂 PPT/自编讲义、实验原始数据照/原始记录）。"""
+    profile = ProfileConfig.load(profile_path)
+    sf = _session_file(profile)
+    cur = _load_studio_session(profile)
+    items: List[Dict[str, Any]] = [m for m in cur.get("materials", []) if Path(m.get("path", "")).exists()]
+
+    if action == "add_paths":
+        existing_paths = {str(Path(m["path"]).resolve()) for m in items}
+        for raw in (paths or []):
+            s = str(raw).strip().strip('"').strip("'")
+            if not s:
+                continue
+            p = Path(s).expanduser().resolve()
+            if not p.exists() or not p.is_file():
+                continue
+            sp = str(p)
+            if sp in existing_paths:
+                continue
+            ext = p.suffix.lower()
+            is_img_or_pdf = ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".pdf")
+            default_append = (kind == "raw_data" and is_img_or_pdf) if append_to_pdf is None else bool(append_to_pdf)
+            items.append(
+                {
+                    "id": f"mat_{int(time.time() * 1000)}_{len(items)}",
+                    "kind": kind,  # "handout" (课堂PPT/讲义) | "raw_data" (原始数据/记录)
+                    "name": p.name,
+                    "path": sp,
+                    "ext": ext,
+                    "size_kb": round(p.stat().st_size / 1024, 1),
+                    "append_to_pdf": default_append,
+                }
+            )
+            existing_paths.add(sp)
+    elif action == "toggle_append" and item_id:
+        for m in items:
+            if m.get("id") == item_id:
+                m["append_to_pdf"] = (not bool(m.get("append_to_pdf"))) if append_to_pdf is None else bool(append_to_pdf)
+    elif action == "remove" and item_id:
+        items = [m for m in items if m.get("id") != item_id]
+    elif action == "clear":
+        if kind in ("handout", "raw_data"):
+            items = [m for m in items if m.get("kind") != kind]
+        else:
+            items = []
+
+    cur["materials"] = items
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    sf.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"materials": items}
+
+
+def run_preview_local_image(image_path: str, max_width: int = 960) -> Dict[str, Any]:
+    """将工作区中的任意 PNG/JPG 图表或原始记录照片编码为轻量化 JPEG data_url 供画布预览。"""
+    p = Path(image_path).resolve()
+    if not p.exists():
+        raise FileNotFoundError(f"找不到图像文件: {p}")
+    im = Image.open(p).convert("RGB")
+    if im.width > max_width:
+        nh = int(round(im.height * (max_width / im.width)))
+        im = im.resize((max_width, nh), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=84, optimize=True)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return {"path": str(p), "name": p.name, "width": im.width, "height": im.height, "data_url": f"data:image/jpeg;base64,{b64}"}
+
+
+def run_sync_check(md_path: Optional[str] = None, profile_path: Optional[str] = None) -> Dict[str, Any]:
+    """超轻量左右同步心跳（< 200 B）：检测会话、当前报告与关联图表是否发生外部更新。"""
+    profile = ProfileConfig.load(profile_path)
+    sf = _session_file(profile)
+    sess = _load_studio_session(profile)
+    eff_md = md_path or sess.get("last_md")
+    md_mtime = 0
+    fig_count = 0
+    if eff_md:
+        mp = Path(eff_md)
+        if mp.exists():
+            md_mtime = int(mp.stat().st_mtime)
+            for base in (mp.parent / "figures", mp.parent / "output", mp.parent.parent / "figures"):
+                if base.exists() and base.is_dir():
+                    fig_count += sum(1 for _ in base.glob("*.png"))
+    return {
+        "session_mtime": int(sf.stat().st_mtime) if sf.exists() else 0,
+        "md_mtime": md_mtime,
+        "figures_count": fig_count,
+        "last_md": sess.get("last_md"),
+        "last_preview_dir": sess.get("last_preview_dir"),
+        "last_pages": sess.get("last_pages", 0),
+    }
+
+
+def _resolve_rules_files(profile: ProfileConfig) -> Tuple[Path, Optional[Path]]:
+    repo_rules = profile.project_root / "AGENTS.md"
+    plugin_rules = Path.home() / ".gemini" / "config" / "plugins" / "handwriting-lab" / "rules" / "AGENTS.md"
+    return (plugin_rules if plugin_rules.exists() else repo_rules), (repo_rules if plugin_rules.exists() else None)
+
+
+def run_manage_rules(
+    action: str = "read",
+    content: Optional[str] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """读取或保存物理实验报告与运行环境规则（同步插件 rules/AGENTS.md 与仓库 AGENTS.md）。"""
+    profile = ProfileConfig.load(profile_path)
+    primary, mirror = _resolve_rules_files(profile)
+    if action == "save" and content is not None:
+        primary.parent.mkdir(parents=True, exist_ok=True)
+        primary.write_text(content, encoding="utf-8")
+        if mirror is not None and mirror.parent.exists():
+            # 保留仓库一份自定义规则副本到 local/custom_rules.md，避免破坏仓库完整说明
+            (profile.paths.output_dir.parent / "custom_rules.md").write_text(content, encoding="utf-8")
+        return {"path": str(primary), "saved": True, "bytes": primary.stat().st_size}
+    text = primary.read_text(encoding="utf-8-sig") if primary.exists() else ""
+    return {"path": str(primary), "content": text}
+
+
+def run_manage_papers(
+    action: str = "list",
+    paper_name: Optional[str] = None,
+    set_default: bool = False,
+    bg_image_path: Optional[str] = None,
+    description: Optional[str] = None,
+    layout_overrides: Optional[Dict[str, Any]] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """查看纸张模板详情/预览图、切换默认纸张、微调版心或导入空白报告纸生成新模板。"""
+    import yaml
+
+    profile = ProfileConfig.load(profile_path)
+    pdir = profile.project_root / "configs" / "papers"
+    pdir.mkdir(parents=True, exist_ok=True)
+
+    if action == "preview" and paper_name:
+        cfg = PaperConfig.load(paper_name, profile.project_root)
+        from hwlab.render.paper import PaperCanvas
+
+        canvas = PaperCanvas(cfg).new_page_rgb()
+        im = Image.fromarray(canvas)
+        im.thumbnail((540, 800), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=80, optimize=True)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return {
+            "name": cfg.name,
+            "description": cfg.description,
+            "page_size": list(cfg.page_size),
+            "background_exists": True if cfg.background_image is None else cfg.background_image.exists(),
+            "layout": {
+                "margin_left": cfg.layout.margin_left,
+                "margin_right": cfg.layout.margin_right,
+                "content_top": cfg.layout.content_top,
+                "content_bottom": cfg.layout.content_bottom,
+                "em_body": cfg.layout.em_body,
+                "line_step": cfg.layout.line_step,
+            },
+            "data_url": f"data:image/jpeg;base64,{b64}",
+        }
+
+    if action == "set_default" and paper_name:
+        cfg = PaperConfig.load(paper_name, profile.project_root)
+        if profile.profile_path.exists():
+            raw = yaml.safe_load(profile.profile_path.read_text(encoding="utf-8")) or {}
+            raw.setdefault("render", {})["paper"] = f"configs/papers/{cfg.name}.yaml"
+            profile.profile_path.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        return {"default_paper": cfg.name}
+
+    if action == "create" and paper_name:
+        safe_name = "".join(c for c in paper_name.strip() if c.isalnum() or c in ("_", "-")) or "custom_paper"
+        bg_rel: Optional[str] = None
+        pw, ph = 2052, 2902
+        if bg_image_path:
+            src_bg = Path(bg_image_path).expanduser().resolve()
+            if not src_bg.exists():
+                raise FileNotFoundError(f"未找到纸张底图: {src_bg}")
+            papers_local = profile.project_root / "local" / "papers"
+            papers_local.mkdir(parents=True, exist_ok=True)
+            dst_bg = papers_local / f"{safe_name}{src_bg.suffix.lower()}"
+            if dst_bg.resolve() != src_bg:
+                shutil.copy2(src_bg, dst_bg)
+            im_bg = Image.open(dst_bg)
+            pw, ph = im_bg.size
+            bg_rel = f"local/papers/{dst_bg.name}"
+
+        lay = {
+            "margin_left": int(pw * 0.08),
+            "margin_right": int(pw * 0.92),
+            "content_top": int(ph * (0.20 if bg_rel else 0.09)),
+            "content_bottom": int(ph * 0.94),
+            "em_body": 68.0,
+            "line_step": 110.0,
+            "greedy_over_px": 58.0,
+        }
+        if layout_overrides:
+            lay.update(layout_overrides)
+        yml_obj: Dict[str, Any] = {
+            "name": safe_name,
+            "description": description or f"自定义纸张模板 ({pw}x{ph})",
+            "background_image": bg_rel,
+            "page_size": [pw, ph],
+            "dpi": 245.0,
+            "ruled_lines": bg_rel is None,
+            "layout": lay,
+            "header_slots": [],
+        }
+        out_y = pdir / f"{safe_name}.yaml"
+        out_y.write_text(yaml.safe_dump(yml_obj, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        if set_default:
+            run_manage_papers(action="set_default", paper_name=safe_name, profile_path=profile_path)
+        return {"created": safe_name, "path": str(out_y), "papers": _list_available_papers(profile)}
+
+    return {
+        "default_paper": Path(profile.render.paper).stem,
+        "papers": _list_available_papers(profile),
+    }
+
+
+def run_get_capture_queue(
+    preset: str = "150",
+    custom_chars: Optional[str] = None,
+    skip_existing: bool = True,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """为内置「在线压感手写采字板」生成待写字队列（自动标出已写进度）。"""
+    from hwlab.data.charsets import PRESET_150_SHEETS
+
+    profile = ProfileConfig.load(profile_path)
+    existing: set[str] = set()
+    if profile.paths.natural_index_path.exists():
+        try:
+            nat = json.loads(profile.paths.natural_index_path.read_text(encoding="utf-8"))
+            existing = set(nat.get("chars", {}).keys())
+        except Exception:
+            existing = set()
+
+    if custom_chars:
+        raw_list = [c for c in dict.fromkeys(custom_chars.strip()) if c.strip()]
+    elif preset == "300":
+        eng = get_default_ids_engine()
+        hanzi = eng.select_optimal_charset(target_size=300)
+        syms = [c for s in PRESET_150_SHEETS[3:] for c in s["chars"]]
+        raw_list = list(dict.fromkeys(hanzi + syms))
+    elif preset == "300-delta":
+        eng = get_default_ids_engine()
+        raw_list = eng.select_incremental_delta(list(existing), add_count=150)
+    else:
+        raw_list = list(dict.fromkeys(c for s in PRESET_150_SHEETS for c in s["chars"]))
+
+    done_count = sum(1 for c in raw_list if c in existing)
+    queue = [c for c in raw_list if (not skip_existing or c not in existing)]
+    return {
+        "preset": preset,
+        "total": len(raw_list),
+        "done_count": done_count,
+        "remaining": len(queue),
+        "chars": queue,
+    }
+
+
+def run_save_handwriting_char(
+    char: str,
+    image_data_url: str,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    接收在线压感画布传回的单字 PNG base64，自动去白边居中规范化，
+    同步写入 chars_96 / chars_128 / chars_natural 并实时更新 natural_index.json！
+    彻底省去 OneNote 中转与扫描透视切图！
+    """
+    import numpy as np
+
+    profile = ProfileConfig.load(profile_path)
+    ch = str(char).strip()
+    if not ch:
+        raise ValueError("字符不能为空")
+    raw_b64 = image_data_url.split(",", 1)[1] if "," in image_data_url else image_data_url
+    img_bytes = base64.b64decode(raw_b64)
+    im_rgba = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+    bg = Image.new("RGBA", im_rgba.size, (255, 255, 255, 255))
+    im_gray = Image.alpha_composite(bg, im_rgba).convert("L")
+    arr = np.array(im_gray, dtype=np.uint8)
+
+    ys, xs = np.where(arr < 225)
+    if len(xs) < 12:
+        raise ValueError("画布中几乎没有墨迹，请书写后再保存")
+    pad = 4
+    y0, y1 = max(0, int(ys.min()) - pad), min(arr.shape[0], int(ys.max()) + pad + 1)
+    x0, x1 = max(0, int(xs.min()) - pad), min(arr.shape[1], int(xs.max()) + pad + 1)
+    crop = arr[y0:y1, x0:x1]
+    gh, gw = crop.shape
+
+    profile.paths.chars_96_dir.mkdir(parents=True, exist_ok=True)
+    profile.paths.chars_128_dir.mkdir(parents=True, exist_ok=True)
+    profile.paths.chars_natural_dir.mkdir(parents=True, exist_ok=True)
+
+    # 读/初始化 natural_index.json
+    nat_p = profile.paths.natural_index_path
+    if nat_p.exists():
+        nat = json.loads(nat_p.read_text(encoding="utf-8"))
+    else:
+        nat = {"median_hanzi_h": 110.0, "box_h": 204, "chars": {}, "compounds": {}}
+
+    is_compound = len(ch) > 1
+    if is_compound:
+        comp_dir = profile.paths.chars_natural_dir / "compounds"
+        comp_dir.mkdir(parents=True, exist_ok=True)
+        existing_list = nat.setdefault("compounds", {}).setdefault(ch, [])
+        v_num = len(existing_list) + 1
+        safe = "".join(c if c.isalnum() else f"_{ord(c):X}_" for c in ch)[:32]
+        fname = f"CMP_{safe}_v{v_num}.png"
+        Image.fromarray(crop).save(comp_dir / fname)
+        existing_list.append({"file": f"compounds/{fname}", "w": int(gw), "h": int(gh)})
+    else:
+        code_hex = f"U{ord(ch):04X}"
+        existing_list = nat.setdefault("chars", {}).setdefault(ch, [])
+        v_num = len(existing_list) + 1
+        fname = f"{code_hex}_v{v_num}.png"
+        Image.fromarray(crop).save(profile.paths.chars_natural_dir / fname)
+        existing_list.append({"file": fname, "w": int(gw), "h": int(gh)})
+
+        # 同步生成居中留白的 96x96 与 128x128 供 FontDiffuser 微调与风格参考直接使用
+        for sz, dst_dir in ((96, profile.paths.chars_96_dir), (128, profile.paths.chars_128_dir)):
+            canvas = Image.new("L", (sz, sz), 255)
+            max_side = int(sz * 0.78)
+            scale = min(max_side / max(gw, 1), max_side / max(gh, 1))
+            nw, nh = max(1, int(round(gw * scale))), max(1, int(round(gh * scale)))
+            rs = Image.fromarray(crop).resize((nw, nh), Image.Resampling.LANCZOS)
+            canvas.paste(rs, ((sz - nw) // 2, (sz - nh) // 2))
+            canvas.save(dst_dir / fname)
+
+    nat_p.write_text(json.dumps(nat, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {
+        "char": ch,
+        "variant": v_num,
+        "total_natural_chars": len(nat.get("chars", {})),
+        "total_compounds": len(nat.get("compounds", {})),
+    }
+
+
+def _compute_page_fidelity_map(
+    profile: ProfileConfig,
+    boxes: Sequence[Dict[str, Any]],
+    suspect_threshold: float = 0.42,
+) -> Dict[str, Dict[str, Any]]:
+    """计算本页出现过的唯一 AI 汉字骨架保真分（去重后 < 40 ms）。"""
+    uniq_keys = list(dict.fromkeys((b["ch"], int(b.get("v", 1))) for b in boxes if b.get("src") == "ai" and int(b.get("v", 0)) >= 1))
+    if not uniq_keys:
+        return {}
+    try:
+        pool = GlyphPool(profile.paths, profile.model, stroke_weight=profile.render.stroke_weight)
+    except Exception:
+        return {}
+
+    fmap: Dict[str, Dict[str, Any]] = {}
+    for ch, v_idx in uniq_keys:
+        ai_list = pool.ai_cache.get(ch, [])
+        if not ai_list:
+            continue
+        it = ai_list[min(v_idx - 1, len(ai_list) - 1)]
+        try:
+            p = pool._resolve_asset(it["file"], pool.paths.glyph_cache_dir)
+            gray = pool._load_gray(p)
+            fid = compute_skeleton_fidelity(gray, ch)
+            fmap[f"{ch}:{v_idx}"] = {
+                "score": fid["score"],
+                "recall": fid["recall"],
+                "flagged": bool(fid["score"] < suspect_threshold),
+            }
+        except Exception:
+            continue
+    return fmap
+
+
+def run_get_render_page(
+    preview_dir: Optional[str] = None,
+    page_num: int = 1,
+    max_width: int = 1120,
+    suspect_threshold: float = 0.42,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """返回指定渲染页的高清压缩 JPEG data_url + 单字精确坐标 + 骨架保真映射。"""
+    profile = ProfileConfig.load(profile_path)
+    pdir = Path(preview_dir).resolve() if preview_dir else None
+    if pdir is None or not pdir.exists():
+        sess = _load_studio_session(profile)
+        if sess.get("last_preview_dir"):
+            pdir = Path(sess["last_preview_dir"]).resolve()
+    if pdir is None or not pdir.exists():
+        raise FileNotFoundError("尚无已渲染的手写预览页，请先执行一次渲染。")
+
+    page_files = sorted(pdir.glob("page_*.png"))
+    if not page_files:
+        raise FileNotFoundError(f"预览目录中未找到 page_*.png: {pdir}")
+
+    total_pages = len(page_files)
+    pno = max(1, min(total_pages, int(page_num)))
+    img_path = page_files[pno - 1]
+
+    im = Image.open(img_path).convert("RGB")
+    orig_w, orig_h = im.size
+    if orig_w > max_width:
+        nh = int(round(orig_h * (max_width / orig_w)))
+        im_scaled = im.resize((max_width, nh), Image.Resampling.LANCZOS)
+    else:
+        im_scaled = im
+    buf = io.BytesIO()
+    im_scaled.save(buf, format="JPEG", quality=82, optimize=True)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    boxes: List[Dict[str, Any]] = []
+    lb_path = pdir / "layout_boxes.json"
+    if lb_path.exists():
+        try:
+            lb = json.loads(lb_path.read_text(encoding="utf-8"))
+            pages_list = lb.get("pages", [])
+            if 0 <= pno - 1 < len(pages_list):
+                boxes = pages_list[pno - 1]
+        except Exception:
+            boxes = []
+
+    fidelity_map = _compute_page_fidelity_map(profile, boxes, suspect_threshold=suspect_threshold)
+    flagged_count = sum(1 for v in fidelity_map.values() if v.get("flagged"))
+
+    return {
+        "preview_dir": str(pdir),
+        "page_num": pno,
+        "total_pages": total_pages,
+        "orig_size": [orig_w, orig_h],
+        "scaled_size": [im_scaled.width, im_scaled.height],
+        "image_path": str(img_path),
+        "data_url": f"data:image/jpeg;base64,{b64}",
+        "boxes": boxes,
+        "fidelity_map": fidelity_map,
+        "flagged_count": flagged_count,
+    }
+
+
+def run_get_glyph_compare(
+    items: Sequence[str],
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """为框选批注气泡生成多个字的「标准宋体 vs 当前 AI 手写」轻量 PNG base64 对比。"""
+    profile = ProfileConfig.load(profile_path)
+    pool = GlyphPool(profile.paths, profile.model, stroke_weight=profile.render.stroke_weight)
+    targets = parse_repair_items(items)
+    results: List[Dict[str, Any]] = []
+
+    def _to_b64_png(im: Image.Image) -> str:
+        buf = io.BytesIO()
+        im.save(buf, format="PNG", optimize=True)
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    for ch, v_req in targets[:24]:
+        ref_im = render_content_char(ch, size=96, variant_seed=None).convert("RGB")
+        ai_list = pool.ai_cache.get(ch, [])
+        v_eff = v_req if v_req >= 1 else 1
+        gen_b64 = None
+        fid = None
+        if ai_list:
+            idx = min(max(0, v_eff - 1), len(ai_list) - 1)
+            p = pool._resolve_asset(ai_list[idx]["file"], pool.paths.glyph_cache_dir)
+            gray = pool._load_gray(p)
+            fid = compute_skeleton_fidelity(gray, ch)
+            gen_im = Image.fromarray(gray).convert("RGB")
+            gen_im.thumbnail((84, 84), Image.Resampling.LANCZOS)
+            tile = Image.new("RGB", (96, 96), (255, 255, 255))
+            tile.paste(gen_im, ((96 - gen_im.width) // 2, (96 - gen_im.height) // 2))
+            gen_b64 = _to_b64_png(tile)
+        results.append(
+            {
+                "char": ch,
+                "variant": v_eff,
+                "total_variants": len(ai_list),
+                "ref_data_url": _to_b64_png(ref_im),
+                "gen_data_url": gen_b64,
+                "fidelity": fid,
+            }
+        )
+    return {"items": results}
+
+
+def run_read_markdown(md_path: str) -> Dict[str, Any]:
+    """读取 Markdown 原文并列出同工作区下的 figures/output 图表文件。"""
+    p = Path(md_path).resolve()
+    if not p.exists():
+        raise FileNotFoundError(f"未找到 Markdown 文件: {p}")
+    text = p.read_text(encoding="utf-8-sig")
+    figs: List[Dict[str, str]] = []
+    for base in (p.parent / "figures", p.parent / "output", p.parent.parent / "figures"):
+        if base.exists() and base.is_dir():
+            for fp in sorted(base.glob("*.png"))[:30]:
+                figs.append({"name": fp.name, "path": str(fp.resolve()), "folder": base.name})
+    return {
+        "path": str(p),
+        "name": p.name,
+        "content": text,
+        "mtime": int(p.stat().st_mtime),
+        "figures": figs,
+    }
+
+
+def run_save_markdown(md_path: str, content: str) -> Dict[str, Any]:
+    """保存用户在画布中实时修改的 Markdown 文本。"""
+    p = Path(md_path).resolve()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+    return {"path": str(p), "bytes": p.stat().st_size, "mtime": int(p.stat().st_mtime)}
+
+
+def _append_attachments_to_pdf(src_pdf: Path, dst_pdf: Path, append_files: Sequence[str]) -> Dict[str, int]:
+    """使用 PyMuPDF 将原始实验数据记录（照片或 PDF）高质量适配 A4 并无损附在手写报告 PDF 末尾。"""
+    import pymupdf  # type: ignore
+
+    out_doc = pymupdf.open(str(src_pdf))
+    body_pages = len(out_doc)
+    appended_pages = 0
+    try:
+        for raw in append_files:
+            fp = Path(raw).expanduser().resolve()
+            if not fp.exists() or not fp.is_file():
+                continue
+            ext = fp.suffix.lower()
+            if ext == ".pdf":
+                att_doc = pymupdf.open(str(fp))
+                try:
+                    out_doc.insert_pdf(att_doc)
+                    appended_pages += len(att_doc)
+                finally:
+                    att_doc.close()
+            elif ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+                im = Image.open(fp).convert("RGB")
+                # 若原图明显横向，按 A4 横版或竖版居中舒适排版（保留清晰度且无裁切）
+                a4_w, a4_h = (842.0, 595.0) if im.width > im.height * 1.18 else (595.0, 842.0)
+                page = out_doc.new_page(width=a4_w, height=a4_h)
+                margin = 24.0
+                avail_w, avail_h = a4_w - margin * 2, a4_h - margin * 2
+                scale = min(avail_w / max(im.width, 1), avail_h / max(im.height, 1))
+                dw, dh = im.width * scale, im.height * scale
+                x0 = (a4_w - dw) / 2.0
+                y0 = (a4_h - dh) / 2.0
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=90, optimize=True)
+                page.insert_image(pymupdf.Rect(x0, y0, x0 + dw, y0 + dh), stream=buf.getvalue())
+                appended_pages += 1
+
+        tmp_dst = dst_pdf.with_suffix(".tmp.pdf")
+        out_doc.save(str(tmp_dst), deflate=True)
+    finally:
+        out_doc.close()
+
+    shutil.move(str(tmp_dst), str(dst_pdf))
+    return {"body_pages": body_pages, "appended_pages": appended_pages, "total_pages": body_pages + appended_pages}
+
+
+def run_export_output(
+    src_pdf: Optional[str] = None,
+    preview_dir: Optional[str] = None,
+    export_format: str = "pdf",
+    filename: Optional[str] = None,
+    target_dir: Optional[str] = None,
+    append_files: Optional[Sequence[str]] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """将当前渲染产物按指定文件名、格式（pdf / png_dir）与目录导出，并支持将原始数据记录自动附在 PDF 末尾。"""
+    profile = ProfileConfig.load(profile_path)
+    sess = _load_studio_session(profile)
+    pdf_p = Path(src_pdf or sess.get("last_pdf", "")).resolve() if (src_pdf or sess.get("last_pdf")) else None
+    prev_p = Path(preview_dir or sess.get("last_preview_dir", "")).resolve() if (preview_dir or sess.get("last_preview_dir")) else None
+    dst_dir = Path(target_dir).resolve() if target_dir else profile.paths.output_dir
+    dst_dir.mkdir(parents=True, exist_ok=True)
+
+    fmt = export_format.lower().strip()
+    if fmt == "pdf":
+        if pdf_p is None or not pdf_p.exists():
+            raise FileNotFoundError("未找到可导出的 PDF 文件，请先渲染。")
+        stem = (filename or pdf_p.stem).strip()
+        if not stem.lower().endswith(".pdf"):
+            stem += ".pdf"
+        dst = dst_dir / stem
+        valid_appends = [str(f) for f in (append_files or []) if Path(f).exists()]
+        if valid_appends:
+            merge_info = _append_attachments_to_pdf(pdf_p, dst, valid_appends)
+            return {
+                "format": "pdf",
+                "exported_path": str(dst),
+                "size_mb": round(dst.stat().st_size / (1024 * 1024), 2),
+                **merge_info,
+            }
+        if dst.resolve() != pdf_p.resolve():
+            shutil.copy2(pdf_p, dst)
+        return {
+            "format": "pdf",
+            "exported_path": str(dst),
+            "size_mb": round(dst.stat().st_size / (1024 * 1024), 2),
+            "appended_pages": 0,
+        }
+    if fmt in ("png", "png_dir"):
+        if prev_p is None or not prev_p.exists():
+            raise FileNotFoundError("未找到逐页 PNG 预览目录，请先渲染。")
+        folder_name = (filename or prev_p.name).strip()
+        dst_folder = dst_dir / folder_name
+        dst_folder.mkdir(parents=True, exist_ok=True)
+        copied = []
+        for fp in sorted(prev_p.glob("page_*.png")):
+            target_fp = dst_folder / fp.name
+            if target_fp.resolve() != fp.resolve():
+                shutil.copy2(fp, target_fp)
+            copied.append(str(target_fp))
+        return {"format": "png_dir", "exported_path": str(dst_folder), "pages": len(copied)}
+    raise ValueError(f"不支持的导出格式: {export_format}")

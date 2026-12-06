@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "handwriting-lab": {
+      "transport": "stdio",
+      "command": "<HWLAB_ROOT>\\.venv\\Scripts\\python.exe",
+      "args": ["-m", "hwlab.cli", "mcp"],
+      "env": {
+        "HWLAB_ROOT": "<HWLAB_ROOT>",
+        "PYTHONUTF8": "1"
+      }
+    }
+  },
+  "instructions": "AGENTS.md",
+  "skills": [
+    "skills/physics-to-handwriting/SKILL.md",
+    "skills/handwriting-lab/SKILL.md"
+  ]
+}

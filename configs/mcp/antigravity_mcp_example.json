@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "handwriting-lab": {
+      "command": "<HWLAB_ROOT>\\.venv\\Scripts\\python.exe",
+      "args": ["-m", "hwlab.cli", "mcp"],
+      "env": {
+        "HWLAB_ROOT": "<HWLAB_ROOT>",
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

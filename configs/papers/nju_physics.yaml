@@ -1,0 +1,25 @@
+# 南京大学物理实验报告纸模板配置（数据驱动，零像素硬编码）
+name: nju_physics
+description: "南京大学物理实验报告纸（2052x3000 扫描底图）"
+background_image: "local/papers/nju_report_paper.jpg"
+page_size: [2052, 3000]
+dpi: 245.0
+
+layout:
+  margin_left: 152
+  margin_right: 1905
+  content_top: 615
+  content_bottom: 2840
+  em_body: 68.0
+  line_step: 110.0
+  greedy_over_px: 58.0
+
+header_slots:
+  - { key: "dept",    x0: 224,  x1: 520,  baseline_y: 404, em: 52.0, align: "left" }
+  - { key: "sid",     x0: 618,  x1: 874,  baseline_y: 404, em: 52.0, align: "center" }
+  - { key: "name",    x0: 972,  x1: 1212, baseline_y: 404, em: 54.0, align: "center" }
+  - { key: "teacher", x0: 1405, x1: 1640, baseline_y: 404, em: 50.0, align: "left" }
+  - { key: "exp_no",  x0: 285,  x1: 480,  baseline_y: 514, em: 52.0, align: "center" }
+  - { key: "title",   x0: 636,  x1: 1215, baseline_y: 514, em: 54.0, align: "left" }
+  - { key: "date",    x0: 1398, x1: 1662, baseline_y: 514, em: 48.0, align: "center" }
+  - { key: "page",    x0: 1762, x1: 1848, baseline_y: 514, em: 50.0, align: "center" }

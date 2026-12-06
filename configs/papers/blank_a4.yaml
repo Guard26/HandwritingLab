@@ -1,0 +1,23 @@
+# 通用内置 A4 空白/横线稿纸模板（开箱即用，无需扫描底图）
+name: blank_a4
+description: "通用高分辨率 A4 稿纸（支持淡灰横线与简洁页码）"
+background_image: null
+page_size: [2052, 2902]
+dpi: 248.0
+paper_tint: [253, 252, 249]
+ruled_lines: true
+ruled_color: [222, 230, 240]
+
+layout:
+  margin_left: 160
+  margin_right: 1892
+  content_top: 240
+  content_bottom: 2700
+  em_body: 66.0
+  line_step: 110.0
+  greedy_over_px: 56.0
+
+header_slots:
+  - { key: "title", x0: 160,  x1: 1480, baseline_y: 168, em: 54.0, align: "left" }
+  - { key: "date",  x0: 1500, x1: 1892, baseline_y: 168, em: 46.0, align: "right" }
+  - { key: "page",  x0: 960,  x1: 1092, baseline_y: 2805, em: 46.0, align: "center" }
