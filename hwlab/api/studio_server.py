@@ -1,14 +1,12 @@
 """
 HandwritingLab 跨平台独立浏览器工作台服务 (`hwlab studio`)
 
-安全架构（v0.3.2 加固）：
+安全架构（v0.5.0 双令牌与零盲信加固）：
 1. 默认仅绑定本机回环 `127.0.0.1`，不向局域网暴露；平板跨设备采字需显式传入 `--lan`；
-2. 全接口强制随机会话 Token 认证（`X-HWLAB-Token` / SSE `?token=`，常量时间比对），
-   本机回环访问 `/` 自动注入 `<meta name="hwlab-token">`，局域网非回环访问须凭带 `?token=` 的链接鉴权；
-3. 严禁 `CORS *`，仅放行本机 `127.0.0.1` / `localhost` 来源；
-4. 工具调用权限白名单分级：只读 / 采字写入 / 全功能写入；局域网默认 `lan_scope="capture"` 仅开放只读与在线采字；
-5. 文件上传全流式分块落盘、强制单文件体积上限、扩展名 + 文件头魔数（Magic Bytes）双重校验、
-   唯一安全文件名防覆盖/路径穿越，且异常时自动清理临时文件。
+2. 双独立高熵会话 Token（`local_token` 与 `lan_token`），不单靠客户端 IP 授全权；
+3. 取消本机 `/` 无条件注入 Token，仅凭启动一次性 `?token=` 链接注入对应作用域 Token 并由前端从地址栏擦除；
+4. 严禁宽泛 `localhost:*` 或 `CORS *`，仅精确放行当前同端口源（或显式传入来源）；
+5. 工具调用与上传按「只读 / 采字写入 / 全功能写入」分级隔离，文件读写严格受路径白名单沙箱约束。
 """
 
 from __future__ import annotations
@@ -23,7 +21,7 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, Optional, Set
+from typing import Any, Dict, FrozenSet, Optional, Sequence, Set
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -51,6 +49,7 @@ READ_ONLY_TOOLS: FrozenSet[str] = frozenset(
         "hwlab_app_textbook_page",
         "hwlab_app_capture_queue",
         "hwlab_validate_report",
+        "hwlab_exp_status",
     }
 )
 
@@ -75,6 +74,8 @@ FULL_WRITE_TOOLS: FrozenSet[str] = frozenset(
         "hwlab_analyze_experiment",
         "hwlab_plot_experiment",
         "hwlab_generate_report",
+        "hwlab_exp_resolve_issue",
+        "hwlab_exp_update_data",
         "hwlab_app_save_md",
         "hwlab_app_export",
         "hwlab_app_materials",
@@ -207,73 +208,105 @@ def _inject_token_into_html(html: str, token: Optional[str]) -> str:
 def create_studio_app(
     profile_path: Optional[str] = None,
     session_token: Optional[str] = None,
+    lan_token: Optional[str] = None,
     lan_scope: str = "capture",
+    port: Optional[int] = None,
+    allowed_origins: Optional[Sequence[str]] = None,
 ) -> FastAPI:
     """
     构建安全加固的 Studio FastAPI 实例：
-    - session_token: 留空则自动生成高熵随机会话 Token，挂载于 app.state.session_token；
-    - lan_scope: 非回环局域网客户端权限范围："capture"（默认：仅只读 + 压感采字）| "full"（完整读写）。
+    - session_token (local_token): 本机全权会话令牌；
+    - lan_token: 局域网跨设备专用令牌（与本机令牌严格分离，受 lan_scope 约束）；
+    - lan_scope: 持有 lan_token 客户端的权限范围："capture"（默认：仅只读 + 压感采字）| "full"（完整读写）；
+    - port / allowed_origins: 仅放行精确同端口起源，彻底封堵本机其他端口恶意跨域访问。
     """
     enable_persistent_backend_cache(True, idle_ttl_seconds=180.0)
-    eff_token = (session_token or os.environ.get("HWLAB_STUDIO_TOKEN") or secrets.token_urlsafe(24)).strip()
+    local_tok = (session_token or os.environ.get("HWLAB_STUDIO_TOKEN") or secrets.token_urlsafe(24)).strip()
+    eff_lan_tok = (lan_token or os.environ.get("HWLAB_STUDIO_LAN_TOKEN") or secrets.token_urlsafe(24)).strip()
+    if eff_lan_tok == local_tok:
+        eff_lan_tok = secrets.token_urlsafe(24)
     eff_lan_scope = "full" if str(lan_scope).strip().lower() == "full" else "capture"
 
     app = FastAPI(title="HandwritingLab Studio", version=__version__)
-    app.state.session_token = eff_token
+    app.state.session_token = local_tok
+    app.state.local_token = local_tok
+    app.state.lan_token = eff_lan_tok
     app.state.lan_scope = eff_lan_scope
 
-    # 严格本机回环 CORS，彻底杜绝任意外部网页跨域调用本地工具
+    # 精确同端口 CORS：仅放行显式端口对应的本机起源，绝不对任意 localhost:* 敞开大门
+    cors_origins: list[str] = []
+    if port is not None:
+        cors_origins.extend([f"http://127.0.0.1:{int(port)}", f"http://localhost:{int(port)}"])
+    if allowed_origins:
+        for orig in allowed_origins:
+            s = str(orig).strip().rstrip("/")
+            if s and s != "*" and s not in cors_origins:
+                cors_origins.append(s)
+
     app.add_middleware(
         CORSMiddleware,
-        allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
+        allow_origins=cors_origins,
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Content-Type", "X-HWLAB-Token"],
     )
     gpu_lock = threading.Lock()
 
-    def _verify_auth(request: Request) -> bool:
-        """校验会话 Token，返回客户端是否为本机回环连接。"""
+    def _verify_auth(request: Request) -> str:
+        """
+        双令牌恒定时间校验，不单靠源 IP 授全权：
+        - 匹配 local_token -> 返回 "local"（若请求来自非回环地址则直接拒绝，防止本机令牌跨网滥用）；
+        - 匹配 lan_token -> 返回 "lan"（权限严格受 eff_lan_scope 约束）。
+        """
         provided = (
             request.headers.get("X-HWLAB-Token")
             or request.query_params.get("token")
             or ""
         ).strip()
-        if not provided or not secrets.compare_digest(provided, eff_token):
-            raise HTTPException(
-                status_code=401,
-                detail="未授权访问：缺少或无效的 X-HWLAB-Token（局域网访问请使用终端打印的带 ?token= 链接）",
-            )
-        client_host = request.client.host if request.client else None
-        return _is_loopback_host(client_host)
+        if provided and secrets.compare_digest(provided, local_tok):
+            client_host = request.client.host if request.client else None
+            if not _is_loopback_host(client_host):
+                raise HTTPException(status_code=403, detail="禁止从非回环地址使用本机主会话令牌")
+            return "local"
+        if provided and secrets.compare_digest(provided, eff_lan_tok):
+            return "lan"
+        raise HTTPException(
+            status_code=401,
+            detail="未授权访问：缺少或无效的会话令牌（请使用启动时打印的带 ?token= 安全链接打开页面）",
+        )
 
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request) -> HTMLResponse:
-        client_host = request.client.host if request.client else None
-        is_local = _is_loopback_host(client_host)
+        # 取消回环无条件注入 Token！仅当 ?token= 匹配其中之一时才将对应的单域 Token 注入页面
         q_tok = (request.query_params.get("token") or "").strip()
-        allow_inject = is_local or (bool(q_tok) and secrets.compare_digest(q_tok, eff_token))
+        injected: Optional[str] = None
+        if q_tok and secrets.compare_digest(q_tok, local_tok):
+            client_host = request.client.host if request.client else None
+            if _is_loopback_host(client_host):
+                injected = local_tok
+        elif q_tok and secrets.compare_digest(q_tok, eff_lan_tok):
+            injected = eff_lan_tok
         html = load_studio_html()
         return HTMLResponse(
-            content=_inject_token_into_html(html, eff_token if allow_inject else None),
+            content=_inject_token_into_html(html, injected),
             headers={"Cache-Control": "no-store"},
         )
 
     @app.get("/api/health")
     def health() -> Dict[str, Any]:
-        return {"ok": True, "version": __version__, "mode": "local_http", "auth_required": True}
+        return {"ok": True, "version": __version__, "mode": "local_http", "auth_required": True, "dual_token": True}
 
     @app.post("/api/tool/{tool_name}")
     async def call_tool(tool_name: str, request: Request) -> JSONResponse:
-        is_local = _verify_auth(request)
+        role = _verify_auth(request)
         if tool_name not in ALL_ALLOWED_TOOLS:
             raise HTTPException(status_code=403, detail=f"禁止调用未授权工具: {tool_name}")
 
-        if not is_local and eff_lan_scope != "full":
+        if role == "lan" and eff_lan_scope != "full":
             allowed_lan: Set[str] = set(READ_ONLY_TOOLS | CAPTURE_WRITE_TOOLS)
             if tool_name not in allowed_lan:
                 raise HTTPException(
                     status_code=403,
-                    detail=f"当前局域网为安全采字模式 (lan_scope=capture)，禁止跨网执行高权限写操作: {tool_name}",
+                    detail=f"当前局域网令牌为安全采字作用域 (lan_scope=capture)，禁止执行高权限写操作: {tool_name}",
                 )
 
         try:
@@ -313,8 +346,8 @@ def create_studio_app(
         file: UploadFile = File(...),
         title: Optional[str] = None,
     ) -> JSONResponse:
-        is_local = _verify_auth(request)
-        if not is_local and eff_lan_scope != "full":
+        role = _verify_auth(request)
+        if role == "lan" and eff_lan_scope != "full":
             raise HTTPException(status_code=403, detail="当前局域网采字模式禁止上传教材 PDF")
 
         profile = ProfileConfig.load(profile_path)
@@ -346,8 +379,8 @@ def create_studio_app(
         file: UploadFile = File(...),
         kind: str = Form("auto"),
     ) -> JSONResponse:
-        is_local = _verify_auth(request)
-        if not is_local and eff_lan_scope != "full":
+        role = _verify_auth(request)
+        if role == "lan" and eff_lan_scope != "full":
             raise HTTPException(status_code=403, detail="当前局域网采字模式禁止上传实验材料")
 
         profile = ProfileConfig.load(profile_path)
@@ -418,17 +451,18 @@ def run_studio_server(
     import uvicorn
 
     eff_host = "0.0.0.0" if lan else host
-    app = create_studio_app(profile_path=profile_path, lan_scope=lan_scope)
-    tok = app.state.session_token
-    local_url = f"http://127.0.0.1:{port}"
+    app = create_studio_app(profile_path=profile_path, lan_scope=lan_scope, port=int(port))
+    local_tok = app.state.local_token
+    lan_tok = app.state.lan_token
+    local_url = f"http://127.0.0.1:{port}/?token={local_tok}"
     print(f"[Studio] HandwritingLab 安全画布已启动 (v{__version__})", flush=True)
-    print(f"[Studio] 本机访问 : {local_url}", flush=True)
+    print(f"[Studio] 本机安全链接 (请勿分享给他人) : {local_url}", flush=True)
 
     if eff_host == "0.0.0.0" or not _is_loopback_host(eff_host):
         lan_ip = _guess_lan_ip() or "<你的电脑局域网IP>"
         print(
-            f"[Studio] 局域网平板采字链接 (lan_scope={app.state.lan_scope}, 含一次性会话 Token，请勿泄露给他人):\n"
-            f"         http://{lan_ip}:{port}/?token={tok}",
+            f"[Studio] 局域网平板采字专用链接 (lan_scope={app.state.lan_scope}，权限独立隔离):\n"
+            f"         http://{lan_ip}:{port}/?token={lan_tok}",
             flush=True,
         )
 

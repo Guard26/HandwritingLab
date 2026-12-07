@@ -543,40 +543,60 @@ def test_bootstrap_check_and_host_detection():
 def test_studio_auth_cors_and_tool_permissions():
     import json
     import socket
+    import tempfile
     import threading
     import time
     import urllib.error
     import urllib.request
     import uvicorn
     from hwlab.api.studio_server import CAPTURE_WRITE_TOOLS, READ_ONLY_TOOLS, create_studio_app
+    from hwlab.service import run_preview_local_image, run_read_markdown, run_save_markdown
 
-    app = create_studio_app(session_token="unit-test-secret-token", lan_scope="capture")
+    app = create_studio_app(
+        session_token="local-secret-tok",
+        lan_token="lan-secret-tok",
+        lan_scope="capture",
+    )
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         port = int(s.getsockname()[1])
 
+    # 重建绑定精确端口 CORS 的 app
+    app = create_studio_app(
+        session_token="local-secret-tok",
+        lan_token="lan-secret-tok",
+        lan_scope="capture",
+        port=port,
+    )
     cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
     server = uvicorn.Server(cfg)
     th = threading.Thread(target=server.run, daemon=True)
     th.start()
 
     base = f"http://127.0.0.1:{port}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         for _ in range(40):
             try:
-                with urllib.request.urlopen(f"{base}/api/health", timeout=1) as r:
+                with opener.open(f"{base}/api/health", timeout=1) as r:
                     if r.status == 200:
                         break
             except Exception:
                 time.sleep(0.1)
 
-        # 1. 回环 GET / 注入 <meta name="hwlab-token"> 且禁止缓存
-        with urllib.request.urlopen(f"{base}/", timeout=3) as r:
-            html = r.read().decode("utf-8")
-            assert '<meta name="hwlab-token" content="unit-test-secret-token">' in html
+        # 1. 不带 ?token= 的 GET / 不得泄漏会话 Token！
+        with opener.open(f"{base}/", timeout=3) as r:
+            html_anon = r.read().decode("utf-8")
+            assert '<meta name="hwlab-token"' not in html_anon
+            assert "local-secret-tok" not in html_anon
             assert "no-store" in r.headers.get("Cache-Control", "")
 
-        # 2. 未带 Token 调用工具必须返回 401
+        # 2. 携带启动 ?token=local-secret-tok 访问 GET / 才注入对应 Token
+        with opener.open(f"{base}/?token=local-secret-tok", timeout=3) as r:
+            html_authed = r.read().decode("utf-8")
+            assert '<meta name="hwlab-token" content="local-secret-tok">' in html_authed
+
+        # 3. 未带 Token 调用工具必须返回 401
         req_unauth = urllib.request.Request(
             f"{base}/api/tool/hwlab_status",
             data=b"{}",
@@ -584,50 +604,80 @@ def test_studio_auth_cors_and_tool_permissions():
             method="POST",
         )
         try:
-            urllib.request.urlopen(req_unauth, timeout=3)
+            opener.open(req_unauth, timeout=3)
             raise AssertionError("未认证请求不应放行")
         except urllib.error.HTTPError as e:
             assert e.code == 401
 
-        # 3. 携正确 X-HWLAB-Token 调用白名单只读工具必须成功
+        # 4. 携本机令牌调用只读/全权工具成功
         req_ok = urllib.request.Request(
             f"{base}/api/tool/hwlab_status",
             data=b"{}",
-            headers={"Content-Type": "application/json", "X-HWLAB-Token": "unit-test-secret-token"},
+            headers={"Content-Type": "application/json", "X-HWLAB-Token": "local-secret-tok"},
             method="POST",
         )
-        with urllib.request.urlopen(req_ok, timeout=3) as r:
+        with opener.open(req_ok, timeout=3) as r:
             body = json.loads(r.read().decode("utf-8"))
             assert body["ok"] is True
 
-        # 4. 未授权未知工具返回 403
-        req_bad_tool = urllib.request.Request(
-            f"{base}/api/tool/evil_exec_tool",
-            data=b"{}",
-            headers={"Content-Type": "application/json", "X-HWLAB-Token": "unit-test-secret-token"},
+        # 5. 双令牌权限隔离：即使走 127.0.0.1 回环，携 lan_token 调用全写工具也必须被 403 拒绝（不靠 IP 盲授全权）
+        req_lan_write = urllib.request.Request(
+            f"{base}/api/tool/hwlab_app_save_md",
+            data=b'{"md_path":"x.md","content":"hi"}',
+            headers={"Content-Type": "application/json", "X-HWLAB-Token": "lan-secret-tok"},
             method="POST",
         )
         try:
-            urllib.request.urlopen(req_bad_tool, timeout=3)
-            raise AssertionError("未知工具不应被放行")
+            opener.open(req_lan_write, timeout=3)
+            raise AssertionError("lan_token 不应允许调用高权限写入工具")
         except urllib.error.HTTPError as e:
             assert e.code == 403
 
-        # 5. 外部恶意 Origin 请求绝不允许返回 Access-Control-Allow-Origin: * 或回显恶意域
-        req_cors = urllib.request.Request(
-            f"{base}/api/health",
-            headers={"Origin": "https://evil.example"},
-            method="GET",
+        req_lan_ro = urllib.request.Request(
+            f"{base}/api/tool/hwlab_status",
+            data=b"{}",
+            headers={"Content-Type": "application/json", "X-HWLAB-Token": "lan-secret-tok"},
+            method="POST",
         )
-        with urllib.request.urlopen(req_cors, timeout=3) as r:
-            acao = r.headers.get("Access-Control-Allow-Origin")
-            assert acao is None or acao not in ("*", "https://evil.example")
+        with opener.open(req_lan_ro, timeout=3) as r:
+            assert json.loads(r.read().decode("utf-8"))["ok"] is True
+
+        # 6. 精确同端口 CORS：拒绝外部域与其他本机端口 (localhost:3000)
+        for bad_orig in ("https://evil.example", "http://localhost:3000"):
+            req_cors = urllib.request.Request(
+                f"{base}/api/health",
+                headers={"Origin": bad_orig},
+                method="GET",
+            )
+            with opener.open(req_cors, timeout=3) as r:
+                acao = r.headers.get("Access-Control-Allow-Origin")
+                assert acao is None or acao != bad_orig and acao != "*"
 
         assert "hwlab_app_save_char" in CAPTURE_WRITE_TOOLS
-        assert "hwlab_status" in READ_ONLY_TOOLS
+        assert "hwlab_status" in READ_ONLY_TOOLS and "hwlab_exp_status" in READ_ONLY_TOOLS
     finally:
         server.should_exit = True
         th.join(timeout=5)
+
+    # 7. 路径沙箱检查：拦截越界系统文件与非白名单扩展名
+    try:
+        run_read_markdown(r"C:\Windows\win.ini")
+        raise AssertionError("系统文件读取必须被路径沙箱拒绝")
+    except PermissionError:
+        pass
+    with tempfile.TemporaryDirectory() as td:
+        p_py = Path(td) / "evil.py"
+        p_py.write_text("print(1)", encoding="utf-8")
+        try:
+            run_save_markdown(str(p_py), "hack")
+            raise AssertionError("非 Markdown 扩展名写入必须被拦截")
+        except PermissionError:
+            pass
+        try:
+            run_preview_local_image(str(p_py))
+            raise AssertionError("越界或非图片后缀预览必须被拦截")
+        except PermissionError:
+            pass
 
 
 def test_studio_upload_magic_size_and_unique_name():

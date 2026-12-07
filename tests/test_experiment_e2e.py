@@ -66,35 +66,37 @@ def test_exp_simple_single_measurement():
 
 def test_exp_repeated_uncertainty_and_grubbs():
     # 单摆周期多次测量：第 5 个点 2.980 s 为明显读表错 1 秒离群点
+    # v0.5.0 默认只标记不自动剔除（flag_only），提供「保留 vs 剔除」完整对比供用户确认
     clean_vals = [2.004, 2.006, 2.002, 2.005, 2.003, 2.007, 2.005, 2.004, 2.006]
     vals_with_outlier = clean_vals[:4] + [2.980] + clean_vals[4:]
-    spec = {
-        "title": "单摆周期精密测量",
-        "measurements": [
-            {
-                "name": "单摆周期",
-                "symbol": "T",
-                "unit": "s",
-                "values": vals_with_outlier,
-                "instrument_error": 0.002,
-                "distribution": "uniform",
-                "outlier_method": "grubbs",
-            }
-        ],
+    base_meas = {
+        "name": "单摆周期",
+        "symbol": "T",
+        "unit": "s",
+        "values": vals_with_outlier,
+        "instrument_error": 0.002,
+        "distribution": "uniform",
+        "outlier_method": "grubbs",
     }
-    res = analyze_experiment(spec)
-    m = res["measurements"][0]
-    assert len(m["outliers"]) == 1
-    assert m["outliers"][0]["index"] == 4 and abs(m["outliers"][0]["value"] - 2.980) < 1e-9
-    assert m["n_used"] == len(clean_vals)
+    res_flag = analyze_experiment({"title": "单摆周期精密测量", "measurements": [base_meas]})
+    m_flag = res_flag["measurements"][0]
+    assert len(m_flag["outliers"]) == 1
+    assert m_flag["outliers"][0]["index"] == 4 and abs(m_flag["outliers"][0]["value"] - 2.980) < 1e-9
+    assert m_flag["n_used"] == len(vals_with_outlier)  # 默认保留全部样本！
+    assert m_flag["outlier_comparison"] is not None
+    assert res_flag["status"] == "needs_confirmation"
 
+    # 用户确认剔除异常点 (outlier_policy="exclude") 后，均值与不确定度严格对齐清洁样本
+    res_excl = analyze_experiment({"title": "单摆周期精密测量", "measurements": [{**base_meas, "outlier_policy": "exclude"}]})
+    m_excl = res_excl["measurements"][0]
+    assert m_excl["n_used"] == len(clean_vals)
     exp_mean = float(np.mean(clean_vals))
     exp_ua = float(np.std(clean_vals, ddof=1)) / math.sqrt(len(clean_vals))
     exp_ub = 0.002 / math.sqrt(3.0)
     exp_uc = math.hypot(exp_ua, exp_ub)
-    assert abs(m["mean"] - exp_mean) < 1e-10
-    assert abs(m["u_a"] - exp_ua) < 1e-10
-    assert abs(m["u_c"] - exp_uc) < 1e-10
+    assert abs(m_excl["mean"] - exp_mean) < 1e-10
+    assert abs(m_excl["u_a"] - exp_ua) < 1e-10
+    assert abs(m_excl["u_c"] - exp_uc) < 1e-10
 
 
 def test_exp_linear_fit_and_300dpi_plots():

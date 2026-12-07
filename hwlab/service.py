@@ -19,12 +19,13 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import random
 import shutil
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple, Union
 
 from PIL import Image
 
@@ -437,6 +438,9 @@ def run_render_markdown(
     no_gpu: bool = False,
     qa_enabled: Optional[bool] = None,
     qa_dir: Optional[str] = None,
+    summary_path: Optional[str] = None,
+    state_path: Optional[str] = None,
+    enforce_validation: Optional[bool] = None,
 ) -> Dict[str, Any]:
     t_total = time.perf_counter()
     profile = ProfileConfig.load(profile_path)
@@ -445,11 +449,6 @@ def run_render_markdown(
     if not md_path.exists():
         raise FileNotFoundError(f"未找到输入 Markdown 文件: {md_path}")
 
-    paper_cfg = PaperConfig.load(paper or profile.render.paper, profile.project_root)
-    header_info = dict(profile.default_header)
-    if header_overrides:
-        header_info.update({str(k): str(v) for k, v in header_overrides.items()})
-
     img_dir = Path(images_dir).resolve() if images_dir else None
     if img_dir is None and not no_images:
         for cand_name in ("figures", "output"):
@@ -457,6 +456,56 @@ def run_render_markdown(
             if cand.exists() and cand.is_dir():
                 img_dir = cand
                 break
+
+    # 渲染前硬闸门：若显式要求或工作区已启用 ExperimentWorkflow，未通过校验或产物过期直接阻断渲染
+    eff_state_p: Optional[Path] = Path(state_path).resolve() if state_path else None
+    if eff_state_p is None:
+        for cand in (
+            md_path.parent / "experiment_state.json",
+            md_path.parent / "output" / "experiment_state.json",
+            md_path.parent.parent / "experiment_state.json",
+        ):
+            if cand.exists():
+                eff_state_p = cand
+                break
+
+    eff_sum_p: Optional[Path] = Path(summary_path).resolve() if summary_path else None
+    if eff_sum_p is None and (enforce_validation is True or eff_state_p is not None):
+        for cand in (
+            md_path.parent / "analysis_summary.json",
+            md_path.parent / "output" / "analysis_summary.json",
+            md_path.parent.parent / "analysis_summary.json",
+        ):
+            if cand.exists():
+                eff_sum_p = cand
+                break
+
+    should_gate = bool(enforce_validation) if enforce_validation is not None else (
+        (eff_state_p is not None and eff_state_p.exists()) or (summary_path is not None)
+    )
+    if should_gate:
+        from hwlab.experiment import ExperimentWorkflow, validate_report
+
+        if eff_state_p is not None and eff_state_p.exists():
+            wf = ExperimentWorkflow.load_or_create(eff_state_p)
+            wf.assert_ready_for_render(require_validation=False)
+        val = validate_report(
+            md_path=md_path,
+            summary_path=eff_sum_p,
+            profile_path=profile_path,
+            images_dir=img_dir,
+            state_path=eff_state_p,
+        )
+        if not val["passed"]:
+            raise ValueError(
+                "渲染前质量与一致性审计未通过，已阻断生成手写 PDF:\n- "
+                + "\n- ".join(val["errors"][:5])
+            )
+
+    paper_cfg = PaperConfig.load(paper or profile.render.paper, profile.project_root)
+    header_info = dict(profile.default_header)
+    if header_overrides:
+        header_info.update({str(k): str(v) for k, v in header_overrides.items()})
 
     blocks = parse_markdown(
         md_path.read_text(encoding="utf-8-sig"),
@@ -858,9 +907,99 @@ def run_manage_materials(
     return {"materials": items}
 
 
-def run_preview_local_image(image_path: str, max_width: int = 960) -> Dict[str, Any]:
-    """将工作区中的任意 PNG/JPG 图表或原始记录照片编码为轻量化 JPEG data_url 供画布预览。"""
-    p = Path(image_path).resolve()
+_BLOCKED_SENSITIVE_PARTS: Tuple[str, ...] = (
+    "windows",
+    "system32",
+    "program files",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+)
+
+
+def _is_sensitive_system_dir(p: Path) -> bool:
+    s = str(p).replace("\\", "/").lower().strip("/")
+    if s in ("etc", "proc", "sys", "dev", "root", "boot"):
+        return True
+    if any(s.startswith(prefix) for prefix in ("etc/", "proc/", "sys/", "dev/")):
+        return True
+    parts = {part.lower() for part in p.parts}
+    return any(b in parts for b in _BLOCKED_SENSITIVE_PARTS)
+
+
+def _allowed_workspace_roots(profile: ProfileConfig) -> List[Path]:
+    """收集安全允许访问的工作区根目录白名单（自动屏蔽系统敏感目录）。"""
+    cands: List[Path] = [
+        profile.project_root.resolve(),
+        profile.paths.output_dir.parent.resolve(),
+        Path.cwd().resolve(),
+    ]
+    env_roots = os.environ.get("HWLAB_ALLOWED_ROOTS", "")
+    if env_roots:
+        for seg in env_roots.split(os.pathsep):
+            seg = seg.strip()
+            if seg:
+                cands.append(Path(seg).expanduser().resolve())
+    try:
+        sess = _load_studio_session(profile)
+        for p_str in list(sess.get("recent_mds") or []) + [sess.get("last_md") or ""]:
+            if p_str:
+                cands.append(Path(p_str).expanduser().resolve().parent)
+        for mat in sess.get("materials") or []:
+            mp = mat.get("path")
+            if mp:
+                cands.append(Path(mp).expanduser().resolve().parent)
+    except Exception:
+        pass
+
+    roots: List[Path] = []
+    seen: set[str] = set()
+    for c in cands:
+        key = str(c).lower()
+        if key in seen or _is_sensitive_system_dir(c):
+            continue
+        seen.add(key)
+        roots.append(c)
+    return roots
+
+
+def _assert_safe_path(
+    raw_path: Union[str, Path],
+    profile: ProfileConfig,
+    allowed_exts: Optional[FrozenSet[str]] = None,
+) -> Path:
+    """强制校验读写路径位于授权工作区内且扩展名合法，防止任意磁盘路径越界与系统目录读取。"""
+    if not str(raw_path or "").strip():
+        raise ValueError("文件路径不能为空")
+    target = Path(raw_path).expanduser().resolve()
+    if _is_sensitive_system_dir(target):
+        raise PermissionError(f"禁止访问系统敏感目录或受保护路径: {target}")
+    if allowed_exts is not None and target.suffix.lower() not in allowed_exts:
+        raise PermissionError(
+            f"不允许的文件类型 ({target.suffix or '无后缀'})，仅允许: {', '.join(sorted(allowed_exts))}"
+        )
+    roots = _allowed_workspace_roots(profile)
+    for r in roots:
+        try:
+            if target.is_relative_to(r):
+                return target
+        except ValueError:
+            continue
+    raise PermissionError(f"路径越界拒绝访问：{target} 不在当前项目或授权工作区根目录内")
+
+
+_SAFE_MD_EXTS: FrozenSet[str] = frozenset({".md", ".markdown", ".txt"})
+_SAFE_IMG_EXTS: FrozenSet[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
+
+
+def run_preview_local_image(
+    image_path: str,
+    max_width: int = 960,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """将工作区中的任意 PNG/JPG 图表或原始记录照片编码为轻量化 JPEG data_url 供画布预览（带路径沙箱）。"""
+    profile = ProfileConfig.load(profile_path)
+    p = _assert_safe_path(image_path, profile, allowed_exts=_SAFE_IMG_EXTS)
     if not p.exists():
         raise FileNotFoundError(f"找不到图像文件: {p}")
     im = Image.open(p).convert("RGB")
@@ -1288,9 +1427,10 @@ def run_get_glyph_compare(
     return {"items": results}
 
 
-def run_read_markdown(md_path: str) -> Dict[str, Any]:
-    """读取 Markdown 原文并列出同工作区下的 figures/output 图表文件。"""
-    p = Path(md_path).resolve()
+def run_read_markdown(md_path: str, profile_path: Optional[str] = None) -> Dict[str, Any]:
+    """读取 Markdown 原文并列出同工作区下的 figures/output 图表文件（带路径与后缀沙箱）。"""
+    profile = ProfileConfig.load(profile_path)
+    p = _assert_safe_path(md_path, profile, allowed_exts=_SAFE_MD_EXTS)
     if not p.exists():
         raise FileNotFoundError(f"未找到 Markdown 文件: {p}")
     text = p.read_text(encoding="utf-8-sig")
@@ -1308,9 +1448,14 @@ def run_read_markdown(md_path: str) -> Dict[str, Any]:
     }
 
 
-def run_save_markdown(md_path: str, content: str) -> Dict[str, Any]:
-    """保存用户在画布中实时修改的 Markdown 文本。"""
-    p = Path(md_path).resolve()
+def run_save_markdown(
+    md_path: str,
+    content: str,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """保存用户在画布中实时修改的 Markdown 文本（带路径与后缀沙箱）。"""
+    profile = ProfileConfig.load(profile_path)
+    p = _assert_safe_path(md_path, profile, allowed_exts=_SAFE_MD_EXTS)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
     return {"path": str(p), "bytes": p.stat().st_size, "mtime": int(p.stat().st_mtime)}
@@ -1425,16 +1570,30 @@ def run_analyze_experiment(
     spec: Optional[Dict[str, Any]] = None,
     spec_path: Optional[str] = None,
     out_json: Optional[str] = None,
+    workspace_dir: Optional[str] = None,
+    state_path: Optional[str] = None,
     profile_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """运行确定性物理实验数据处理（Grubbs/3σ 体检 + A/B/合成不确定度 + 拟合 + 误差传递 + 缺测保护）。"""
-    from hwlab.experiment import analyze_experiment
+    """运行确定性物理实验数据处理（含工作流状态追踪、B类默认0提示、异常值双对照、量纲检查与 OCR 溯源）。"""
+    from hwlab.experiment import ExperimentWorkflow, analyze_experiment, load_experiment_spec
 
     profile = ProfileConfig.load(profile_path)
     src = spec if spec is not None else spec_path
     if src is None:
         raise ValueError("必须提供结构化 spec 字典或 spec_path 文件路径")
-    dst = Path(out_json).resolve() if out_json else (profile.paths.output_dir / "analysis_summary.json")
+    dst = Path(out_json).resolve() if out_json else (
+        (Path(workspace_dir).resolve() / "analysis_summary.json") if workspace_dir else (profile.paths.output_dir / "analysis_summary.json")
+    )
+    eff_state: Optional[Path] = Path(state_path).resolve() if state_path else None
+    if eff_state is None and workspace_dir:
+        eff_state = Path(workspace_dir).resolve() / "experiment_state.json"
+    elif eff_state is None and (dst.parent / "experiment_state.json").exists():
+        eff_state = dst.parent / "experiment_state.json"
+
+    if eff_state is not None:
+        loaded = load_experiment_spec(src)
+        wf = ExperimentWorkflow.load_or_create(eff_state)
+        return wf.run_analysis(loaded, out_json=dst)
     return analyze_experiment(src, out_json=dst)
 
 
@@ -1466,10 +1625,11 @@ def run_generate_report_draft(
     figures_dir: Optional[str] = None,
     experiment_meta: Optional[Dict[str, Any]] = None,
     include_sections_1_to_3: bool = True,
+    state_path: Optional[str] = None,
     profile_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """基于唯一数值真理源生成结构化、数值可追溯的 Markdown 报告草稿（缺测项标记待补充）。"""
-    from hwlab.experiment import generate_report_draft
+    from hwlab.experiment import ExperimentWorkflow, generate_report_draft
 
     profile = ProfileConfig.load(profile_path)
     src = summary if summary is not None else summary_path
@@ -1487,6 +1647,18 @@ def run_generate_report_draft(
                 figs.append({"name": p.name, "path": str(p), "caption": p.stem})
 
     dst_md = Path(out_md).resolve() if out_md else (profile.paths.output_dir / "experiment_report_draft.md")
+    eff_state: Optional[Path] = Path(state_path).resolve() if state_path else None
+    if eff_state is None and (dst_md.parent / "experiment_state.json").exists():
+        eff_state = dst_md.parent / "experiment_state.json"
+    if eff_state is not None and eff_state.exists() and summary is None:
+        wf = ExperimentWorkflow.load_or_create(eff_state)
+        return wf.build_draft(
+            out_md=dst_md,
+            figures=figs if figures_dir else None,
+            experiment_meta=experiment_meta,
+            include_sections_1_to_3=include_sections_1_to_3,
+        )
+
     return generate_report_draft(
         src,
         out_md=dst_md,
@@ -1500,9 +1672,10 @@ def run_validate_report(
     md_path: str,
     summary_path: Optional[str] = None,
     images_dir: Optional[str] = None,
+    state_path: Optional[str] = None,
     profile_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """渲染前执行五重审计：缺测占位拦截 + 数值一致性校验 + 图表存在性 + LaTeX 语法 + 缺失字形预检。"""
+    """渲染前结构化审计闸门：占位符 + 数值单位一致性 + 过期产物检查 + 图表 + LaTeX + 字库覆盖预检。"""
     from hwlab.experiment import validate_report
 
     return validate_report(
@@ -1510,4 +1683,88 @@ def run_validate_report(
         summary_path=summary_path,
         profile_path=profile_path,
         images_dir=images_dir,
+        state_path=state_path,
     )
+
+
+def _resolve_exp_state_path(
+    state_path: Optional[str] = None,
+    workspace_dir: Optional[str] = None,
+    profile_path: Optional[str] = None,
+) -> Path:
+    if state_path:
+        return Path(state_path).resolve()
+    if workspace_dir:
+        return Path(workspace_dir).resolve() / "experiment_state.json"
+    profile = ProfileConfig.load(profile_path)
+    return profile.paths.output_dir / "experiment_state.json"
+
+
+def run_exp_status(
+    state_path: Optional[str] = None,
+    workspace_dir: Optional[str] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """查询当前实验工作流状态、产物新鲜度与集中排序后的未决问题清单。"""
+    from hwlab.experiment import ExperimentWorkflow
+
+    p = _resolve_exp_state_path(state_path=state_path, workspace_dir=workspace_dir, profile_path=profile_path)
+    if not p.exists():
+        raise FileNotFoundError(f"未找到实验工作流状态文件: {p}")
+    return ExperimentWorkflow.load_or_create(p).snapshot()
+
+
+def run_exp_resolve_issue(
+    issue_id: str,
+    decision: str,
+    rationale: str = "",
+    resolved_by: str = "user",
+    auto_reanalyze: bool = True,
+    state_path: Optional[str] = None,
+    workspace_dir: Optional[str] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """记录学生对异常点/OCR/阻断项的处理决定并在输入变化时自动触发重算。"""
+    from hwlab.experiment import ExperimentWorkflow
+
+    p = _resolve_exp_state_path(state_path=state_path, workspace_dir=workspace_dir, profile_path=profile_path)
+    if not p.exists():
+        raise FileNotFoundError(f"未找到实验工作流状态文件: {p}")
+    return ExperimentWorkflow.load_or_create(p).resolve_issue(
+        issue_id=issue_id,
+        decision=decision,
+        rationale=rationale,
+        resolved_by=resolved_by,
+        auto_reanalyze=auto_reanalyze,
+    )
+
+
+def run_exp_update_data(
+    patch: Dict[str, Any],
+    auto_reanalyze: bool = True,
+    state_path: Optional[str] = None,
+    workspace_dir: Optional[str] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """增量更新原始测量读数或实验参数，自动使过期下游产物失效并重算最新分析摘要。"""
+    from hwlab.experiment import ExperimentWorkflow
+
+    p = _resolve_exp_state_path(state_path=state_path, workspace_dir=workspace_dir, profile_path=profile_path)
+    if not p.exists():
+        raise FileNotFoundError(f"未找到实验工作流状态文件: {p}")
+    return ExperimentWorkflow.load_or_create(p).update_data(patch=patch, auto_reanalyze=auto_reanalyze)
+
+
+def run_exp_approve_report(
+    approved_by: str = "user",
+    state_path: Optional[str] = None,
+    workspace_dir: Optional[str] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """最终手写渲染前的用户人工确认批准闸门。"""
+    from hwlab.experiment import ExperimentWorkflow
+
+    p = _resolve_exp_state_path(state_path=state_path, workspace_dir=workspace_dir, profile_path=profile_path)
+    if not p.exists():
+        raise FileNotFoundError(f"未找到实验工作流状态文件: {p}")
+    return ExperimentWorkflow.load_or_create(p).approve_report(approved_by=approved_by)

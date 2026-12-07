@@ -34,6 +34,9 @@ from hwlab.service import (
     run_build_qa_sheet,
     run_create_workspace,
     run_doctor,
+    run_exp_resolve_issue,
+    run_exp_status,
+    run_exp_update_data,
     run_extract_sheets,
     run_extract_textbook_chapter,
     run_generate_report_draft,
@@ -281,6 +284,9 @@ def cmd_render(args: argparse.Namespace) -> int:
         no_gpu=args.no_gpu,
         qa_enabled=qa_flag,
         qa_dir=args.qa_dir,
+        summary_path=args.summary,
+        state_path=args.state,
+        enforce_validation=True if args.enforce_validation else None,
     )
     if args.json:
         _emit_json(res)
@@ -405,13 +411,21 @@ def cmd_textbook_extract(args: argparse.Namespace) -> int:
 
 
 def cmd_exp_analyze(args: argparse.Namespace) -> int:
-    res = run_analyze_experiment(spec_path=args.spec, out_json=args.output, profile_path=args.profile)
+    res = run_analyze_experiment(
+        spec_path=args.spec,
+        out_json=args.output,
+        workspace_dir=args.workspace_dir,
+        state_path=args.state,
+        profile_path=args.profile,
+    )
     if args.json:
         _emit_json(res)
     else:
         print(f"[Experiment] 分析完成 ({res['status']}): {res['title']} -> {res.get('summary_path')}")
-        if res["missing_items"]:
+        if res.get("missing_items"):
             print(f"  ⚠️ 缺测项: {res['missing_items']}")
+        if res.get("concise_issues"):
+            print(res["concise_issues"])
     return 0
 
 
@@ -444,6 +458,7 @@ def cmd_exp_validate(args: argparse.Namespace) -> int:
         md_path=args.report,
         summary_path=args.summary,
         images_dir=args.images_dir,
+        state_path=args.state,
         profile_path=args.profile,
     )
     if args.json:
@@ -455,6 +470,56 @@ def cmd_exp_validate(args: argparse.Namespace) -> int:
         for w in res["warnings"]:
             print(f"  [WARN] {w}")
     return 0 if res["passed"] else 1
+
+
+def cmd_exp_status(args: argparse.Namespace) -> int:
+    res = run_exp_status(state_path=args.state, workspace_dir=args.workspace_dir, profile_path=args.profile)
+    if args.json:
+        _emit_json(res)
+    else:
+        print(f"[Workflow] 状态={res['state']} | 可渲染={'是' if res['can_render'] else '否'} | 问题={res['issue_counts']}")
+        print(res["concise_issues"])
+    return 0
+
+
+def cmd_exp_resolve(args: argparse.Namespace) -> int:
+    res = run_exp_resolve_issue(
+        issue_id=args.issue_id,
+        decision=args.decision,
+        rationale=args.rationale,
+        resolved_by=args.by,
+        auto_reanalyze=not args.no_reanalyze,
+        state_path=args.state,
+        workspace_dir=args.workspace_dir,
+        profile_path=args.profile,
+    )
+    if args.json:
+        _emit_json(res)
+    else:
+        wf = res["workflow"]
+        print(f"[Resolve] 已处理 {args.issue_id} -> {args.decision} | 当前状态={wf['state']} | 重算={res['reanalyzed']}")
+    return 0
+
+
+def cmd_exp_update(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    raw = args.patch
+    p = Path(raw)
+    patch = json.loads(p.read_text(encoding="utf-8-sig")) if p.exists() and p.is_file() else json.loads(raw)
+    res = run_exp_update_data(
+        patch=patch,
+        auto_reanalyze=not args.no_reanalyze,
+        state_path=args.state,
+        workspace_dir=args.workspace_dir,
+        profile_path=args.profile,
+    )
+    if args.json:
+        _emit_json(res)
+    else:
+        wf = res["workflow"]
+        print(f"[Update] 规格已更新={res['updated']} | 已失效重算={res['reanalyzed']} | 当前状态={wf['state']}")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -560,6 +625,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rd.add_argument("--qa", action="store_true")
     p_rd.add_argument("--no-qa", action="store_true")
     p_rd.add_argument("--qa-dir", type=str, default=None)
+    p_rd.add_argument("--summary", type=str, default=None)
+    p_rd.add_argument("--state", type=str, default=None)
+    p_rd.add_argument("--enforce-validation", action="store_true")
     p_rd.add_argument("--json", action="store_true")
     p_rd.set_defaults(func=cmd_render)
 
@@ -654,6 +722,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ea = exp_sub.add_parser("analyze", help="解析结构化原始数据 JSON 并执行不确定度/拟合/误差传递")
     p_ea.add_argument("spec", type=str)
     p_ea.add_argument("-o", "--output", type=str, default=None)
+    p_ea.add_argument("--workspace-dir", type=str, default=None)
+    p_ea.add_argument("--state", type=str, default=None)
     p_ea.add_argument("--profile", type=str, default=None)
     p_ea.add_argument("--json", action="store_true")
     p_ea.set_defaults(func=cmd_exp_analyze)
@@ -678,9 +748,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("report", type=str)
     p_ev.add_argument("--summary", type=str, default=None)
     p_ev.add_argument("--images-dir", type=str, default=None)
+    p_ev.add_argument("--state", type=str, default=None)
     p_ev.add_argument("--profile", type=str, default=None)
     p_ev.add_argument("--json", action="store_true")
     p_ev.set_defaults(func=cmd_exp_validate)
+
+    p_es = exp_sub.add_parser("status", help="查看当前实验工作流状态、过期标记与问题汇总")
+    p_es.add_argument("--state", type=str, default=None)
+    p_es.add_argument("--workspace-dir", type=str, default=None)
+    p_es.add_argument("--profile", type=str, default=None)
+    p_es.add_argument("--json", action="store_true")
+    p_es.set_defaults(func=cmd_exp_status)
+
+    p_er = exp_sub.add_parser("resolve", help="记录学生对异常点/OCR/阻断问题的处理决策并按需重算")
+    p_er.add_argument("issue_id", type=str)
+    p_er.add_argument("--decision", type=str, required=True)
+    p_er.add_argument("--rationale", type=str, default="")
+    p_er.add_argument("--by", type=str, default="user")
+    p_er.add_argument("--no-reanalyze", action="store_true")
+    p_er.add_argument("--state", type=str, default=None)
+    p_er.add_argument("--workspace-dir", type=str, default=None)
+    p_er.add_argument("--profile", type=str, default=None)
+    p_er.add_argument("--json", action="store_true")
+    p_er.set_defaults(func=cmd_exp_resolve)
+
+    p_eu = exp_sub.add_parser("update", help="修改实验原始数据（JSON 字符串或补丁文件）并自动失效重算")
+    p_eu.add_argument("patch", type=str)
+    p_eu.add_argument("--no-reanalyze", action="store_true")
+    p_eu.add_argument("--state", type=str, default=None)
+    p_eu.add_argument("--workspace-dir", type=str, default=None)
+    p_eu.add_argument("--profile", type=str, default=None)
+    p_eu.add_argument("--json", action="store_true")
+    p_eu.set_defaults(func=cmd_exp_update)
 
     return parser
 

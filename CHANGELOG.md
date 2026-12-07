@@ -2,6 +2,39 @@
 
 All notable changes to **HandwritingLab** are documented in this file.
 
+## [0.5.0] - 2026-12-06
+
+AI 实验助教交互架构（`IssueManager` + 状态机失效重算）、科学数值/量纲/校验重构与深度安全加固版。
+
+### Added
+- **统一问题管理中心 (`hwlab/experiment/issues.py`)**：
+  - 将实验各阶段（OCR、单位量纲、分析、拟合、推导、作图、报告一致性、字库预检、渲染）收敛为统一 12 字段 `Issue` 模型，分为 `Blocker` / `Confirmation` / `Suggestion` 三级；
+  - 问题收集与展示分离，按严重程度与阶段集中排序输出极简「发现的问题 / 影响 / 建议」报告；
+  - 严禁 Agent 擅自将未解决的 `Blocker` 标为已解决（越权抛出 `PermissionError`）。
+- **多轮交互工作流状态机与脏数据失效重算 (`hwlab/experiment/workflow.py`)**：
+  - 持久化 `experiment_state.json`（含 `INGEST -> ANALYZE -> NEEDS_CONFIRMATION/BLOCKED -> REANALYZE -> VALIDATE -> REPORT_REVIEW -> USER_APPROVAL -> RENDER`）；
+  - 无问题自动推进直达审稿，有问题才停下来集中确认；修改原始数据、确认异常值或修正 OCR 读数后自动变更 `spec_hash`，下游摘要/图表/草稿/校验自动标脏（`stale=True`）并支持一键重算；
+  - 在 `hwlab_render_markdown` 与 CLI `hwlab render` 接入硬闸门：未决 `Blocker`/`Confirmation` 或过期产物直接阻断手写 PDF 生成。
+- **轻量 SI 单位与 AST 静态量纲引擎 (`hwlab/experiment/units.py`)**：
+  - 支持常见大物实验单位换算（`mm/cm/m`, `Hz/kHz`, `MPa/GPa`, `mA/V/Ω/μF` 等）与复合单位解析，AST 静态拦截加减两端的量纲冲突、目标单位不兼容及未换算的多尺度单位混用。
+- **MCP & CLI 助教接口**：新增 `hwlab_exp_status`、`hwlab_exp_resolve_issue`、`hwlab_exp_update_data` 及 `hwlab exp {status, resolve, update}`；升级 `experiment_report_workflow` 为极简少啰嗦交互提示词。
+
+### Fixed & Improved
+- **数值与统计学引擎 (`hwlab/experiment/analyzer.py`)**：
+  - 缺仪器误差或分度值时，遵照常见单次测量习惯默认将 $u_B$ 记为 `0.0` 并给出一条不阻断的简短提示（仅 `require_instrument_error=True` 时升级确认）；
+  - Grubbs / $3\sigma$ 异常点默认只标记不自动剔除，同步给出「保留 vs 剔除」两套完整结果对比交由学生决策；
+  - 二次拟合 `poly2` 严格要求 $n \ge 4$（自由度 $n-3 \ge 1$）；加权线性拟合 `weighted_linear` 缺误差棒禁止静默降级为普通 OLS；
+  - 误差传递新增输入量协方差支持（含拟合斜率/截距负协方差自动传导）、定义域/零除诊断、非物理值检查与 OCR 数据溯源低置信度确认。
+- **结构化报告校验 (`hwlab/experiment/report_builder.py`)**：
+  - 用正则+HTML 溯源锚点解析报告物理量数值与单位，彻底淘汰易被子串欺骗的简单 `v_s in text` 匹配；
+  - 移除字库预检 `except Exception: pass` 静默放行，异常直接拦截为 `GLYPH_PREFLIGHT_ERROR`；
+  - `markdown_parser.py` 自动过滤 `<!-- ... -->` 注释锚点避免打印进手写稿。
+- **深度安全加固 (`hwlab/api/studio_server.py`, `hwlab/service.py`, `web/src/bridge.ts`)**：
+  - 实行本机 `local_token` 与局域网 `lan_token` 双令牌权限隔离（不再仅凭来源 IP 授全权）；
+  - 取消 `GET /` 本机回环无条件注入 Token，前端从 URL 读完后立刻擦除地址栏参数；
+  - 封堵宽泛 `localhost:*` CORS，收紧至精确同端口源；
+  - 为 `run_read_markdown`、`run_save_markdown` 与 `run_preview_local_image` 增加工作区根白名单 + 扩展名沙箱。
+
 ## [0.4.0] - 2026-12-06
 
 物理实验确定性引擎（Experiment Engine）与全链路质量闭环版。

@@ -124,6 +124,13 @@ def parse_markdown(
             i += 1
             continue
 
+        # HTML 注释（含结构化数值溯源锚点 <!-- hwlab:... -->）：不排版渲染
+        if stripped.startswith("<!--"):
+            while i < n and "-->" not in lines[i]:
+                i += 1
+            i += 1
+            continue
+
         # 水平分隔线 --- -> 段落轻量呼吸间距
         if re.match(r"^[-*_]{3,}$", stripped):
             blocks.append(DocBlock(kind="spacer", extra={"height": 18}))

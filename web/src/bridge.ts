@@ -38,12 +38,17 @@ export class HwlabBridge {
   private resolveSessionToken(): string {
     if (this.authToken) return this.authToken;
     if (typeof window === 'undefined' || typeof document === 'undefined') return '';
-    // 1) 优先从后端为本机/鉴权访问注入的 <meta name="hwlab-token"> 读取
+    // 1) 优先从后端凭启动 ?token= 注入的 <meta name="hwlab-token"> 读取，同时立刻抹除地址栏 token 参数
     const meta = document.querySelector('meta[name="hwlab-token"]') as HTMLMetaElement | null;
     if (meta?.content) {
       this.authToken = meta.content.trim();
       try {
         window.sessionStorage.setItem('hwlab_studio_token', this.authToken);
+        const url = new URL(window.location.href);
+        if (url.searchParams.has('token')) {
+          url.searchParams.delete('token');
+          window.history.replaceState({}, '', url.toString());
+        }
       } catch {
         // ignore
       }
@@ -87,7 +92,7 @@ export class HwlabBridge {
     // 当作为 DeepSeek Harness 侧栏 iframe (http://127.0.0.1:8767) 或独立浏览器打开时，0ms 瞬连本地 HTTP + SSE
     if (inIframe && !isHttpHosted) {
       try {
-        const app = new App({ name: 'HandwritingLab Studio', version: '0.4.0' }, {});
+        const app = new App({ name: 'HandwritingLab Studio', version: '0.5.0' }, {});
         app.ontoolresult = (result: any) => {
           const sc = result?.structuredContent;
           if (sc && typeof sc === 'object') {
