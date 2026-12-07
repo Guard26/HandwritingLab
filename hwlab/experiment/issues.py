@@ -311,7 +311,6 @@ class IssueManager:
         operation_source: str = "cli",
         decision_basis: str = "direct_user_cli",
         user_instruction: str = "",
-        resolved_by: Optional[str] = None,
         new_status: Optional[str] = None,
     ) -> Issue:
         item = self._items.get(issue_id)
@@ -324,12 +323,8 @@ class IssueManager:
                 f"Blocker ({item.id}: {item.title}) 禁止手动强行关闭；请先修复数据/公式/报告根因，再重跑分析或校验由引擎自动消除。"
             )
 
-        # 向后兼容老签名中未传 operation_source 但传了 resolved_by 的场景
         eff_source = str(operation_source or "cli").strip().lower()
         eff_basis = str(decision_basis or "direct_user_cli").strip().lower()
-        if resolved_by and resolved_by.strip().lower() == "agent" and eff_source == "cli":
-            eff_source = "mcp_agent"
-            eff_basis = "agent_relayed_chat"
 
         eff_status = new_status or (STATUS_ACCEPTED if item.severity == SEVERITY_SUGGESTION else STATUS_RESOLVED)
         if eff_status not in (STATUS_RESOLVED, STATUS_ACCEPTED, STATUS_DISMISSED):

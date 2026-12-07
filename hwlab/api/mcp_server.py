@@ -52,6 +52,7 @@ from hwlab.service import (
     run_manage_workspaces,
     run_plot_experiment,
     run_preview_local_image,
+    run_preview_markdown,
     run_read_markdown,
     run_render_markdown,
     run_repair_glyphs,
@@ -271,14 +272,32 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 "qa_enabled": {"type": "boolean"},
                 "summary_path": {"type": "string", "description": "可选，关联 analysis_summary.json 启用渲染前一致性闸门"},
                 "state_path": {"type": "string", "description": "可选，关联 experiment_state.json 启用防过期闸门"},
-                "enforce_validation": {"type": "boolean", "description": "可选，显式强制渲染前审计校验"},
-                "require_approval": {"type": "boolean", "description": "可选，是否强制要求已通过最终审核批准"},
                 "workspace_id": {"type": "string"},
                 "profile": {"type": "string"},
             },
             "required": ["input_md"],
         },
         "_meta": STUDIO_INLINE_META,
+    },
+    {
+        "name": "hwlab_preview_markdown",
+        "description": "生成未经最终审核的只读草稿预览 PDF（固定输出 *_draft_preview.pdf，带草稿页眉标记且不覆盖正式输出）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input_md": {"type": "string"},
+                "output_pdf": {"type": "string"},
+                "paper": {"type": "string"},
+                "images_dir": {"type": "string"},
+                "no_images": {"type": "boolean"},
+                "start_page": {"type": "integer"},
+                "header": {"type": "object"},
+                "stroke_weight": {"type": "number"},
+                "no_gpu": {"type": "boolean"},
+                "profile": {"type": "string"},
+            },
+            "required": ["input_md"],
+        },
     },
     {
         "name": "hwlab_build_qa_sheet",
@@ -440,6 +459,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 "md_path": {"type": "string"},
                 "images_dir": {"type": "string"},
                 "paper": {"type": "string"},
+                "header": {"type": "object"},
                 "state_path": {"type": "string"},
                 "workspace_dir": {"type": "string"},
                 "workspace_id": {"type": "string"},
@@ -527,6 +547,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 "md_path": {"type": "string"},
                 "images_dir": {"type": "string"},
                 "paper": {"type": "string"},
+                "header": {"type": "object"},
                 "state_path": {"type": "string"},
                 "workspace_dir": {"type": "string"},
                 "workspace_id": {"type": "string"},
@@ -547,6 +568,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 "filename": {"type": "string"},
                 "target_dir": {"type": "string"},
                 "append_files": {"type": "array", "items": {"type": "string"}},
+                "append_material_ids": {"type": "array", "items": {"type": "string"}},
                 "workspace_id": {"type": "string"},
                 "profile": {"type": "string"},
             },
@@ -723,6 +745,8 @@ def dispatch_tool(
     eff_source = str(caller_source or "mcp_agent").strip().lower()
     if eff_source == "studio_ui":
         eff_basis = "direct_user_ui"
+    elif eff_source == "lan_capture":
+        eff_basis = "direct_user_lan"
     elif eff_source == "cli":
         eff_basis = "direct_user_cli"
     else:
@@ -817,10 +841,21 @@ def dispatch_tool(
             qa_enabled=a.get("qa_enabled"),
             summary_path=a.get("summary_path"),
             state_path=a.get("state_path"),
-            enforce_validation=a.get("enforce_validation"),
-            require_approval=a.get("require_approval"),
             attachments=a.get("attachments"),
             workspace_id=a.get("workspace_id"),
+        )
+    if name == "hwlab_preview_markdown":
+        return run_preview_markdown(
+            input_md=str(a["input_md"]),
+            output_pdf=a.get("output_pdf"),
+            profile_path=a.get("profile"),
+            paper=a.get("paper"),
+            images_dir=a.get("images_dir"),
+            no_images=bool(a.get("no_images", False)),
+            start_page=int(a.get("start_page", 1)),
+            header_overrides=a.get("header"),
+            stroke_weight=a.get("stroke_weight"),
+            no_gpu=bool(a.get("no_gpu", True)),
         )
     if name == "hwlab_build_qa_sheet":
         return run_build_qa_sheet(
@@ -923,6 +958,7 @@ def dispatch_tool(
             images_dir=a.get("images_dir"),
             attachments=a.get("attachments"),
             paper=a.get("paper"),
+            header=a.get("header"),
             state_path=a.get("state_path"),
             workspace_dir=a.get("workspace_dir"),
             workspace_id=a.get("workspace_id"),
@@ -963,6 +999,7 @@ def dispatch_tool(
             filename=a.get("filename"),
             target_dir=a.get("target_dir"),
             append_files=a.get("append_files"),
+            append_material_ids=a.get("append_material_ids"),
             workspace_id=a.get("workspace_id"),
             profile_path=a.get("profile"),
         )

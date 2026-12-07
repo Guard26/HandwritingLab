@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import json
 import secrets
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -70,6 +71,8 @@ def _default_basis(operation_source: str) -> str:
     s = str(operation_source or "cli").strip().lower()
     if s == "studio_ui":
         return "direct_user_ui"
+    if s == "lan_capture":
+        return "direct_user_lan"
     if s == "mcp_agent":
         return "agent_relayed_chat"
     return "direct_user_cli"
@@ -535,7 +538,6 @@ class ExperimentWorkflow:
         operation_source: str = "cli",
         decision_basis: Optional[str] = None,
         user_instruction: str = "",
-        resolved_by: Optional[str] = None,
         auto_reanalyze: bool = True,
     ) -> Dict[str, Any]:
         """
@@ -553,7 +555,6 @@ class ExperimentWorkflow:
             operation_source=eff_source,
             decision_basis=eff_basis,
             user_instruction=user_instruction,
-            resolved_by=resolved_by,
         )
         self._log(
             "resolve_issue",
@@ -667,12 +668,17 @@ class ExperimentWorkflow:
         attachments: Optional[Sequence[Union[str, Path]]] = None,
         template_path: Optional[Union[str, Path]] = None,
         raw_material_paths: Optional[Sequence[Union[str, Path]]] = None,
+        header: Optional[Dict[str, Any]] = None,
+        md_text_override: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], str]:
         """汇总与最终 PDF 输出相关的全部不可变 Hash 清单及总 `approval_hash`。"""
         eff_md = Path(md_path).resolve() if md_path else Path(self.artifacts.get("report", {}).get("md_path") or "")
-        if not str(eff_md) or not eff_md.exists():
-            raise FileNotFoundError("计算审批清单时未找到报告 Markdown 文件")
-        md_text = eff_md.read_text(encoding="utf-8-sig")
+        if md_text_override is not None:
+            md_text = md_text_override
+        else:
+            if not str(eff_md) or not eff_md.exists():
+                raise FileNotFoundError("计算审批清单时未找到报告 Markdown 文件")
+            md_text = eff_md.read_text(encoding="utf-8-sig")
         report_md_hash = sha256_text(md_text)
 
         sum_p_str = (self.artifacts.get("summary") or {}).get("path")
@@ -714,6 +720,12 @@ class ExperimentWorkflow:
             if tp.exists() and tp.is_file():
                 tpl_hash = sha256_file(tp)
 
+        # 页眉核心信息 Hash（实验名、姓名、学号、日期属于报告实质内容；视觉粗细/随机种子不纳入）
+        header_hash = ""
+        if header is not None:
+            norm_hdr = {str(k): str(v) for k, v in dict(header).items() if v is not None}
+            header_hash = sha256_text(json.dumps(norm_hdr, sort_keys=True, ensure_ascii=False))
+
         manifest = {
             "report_md_hash": report_md_hash,
             "spec_hash": self.spec_hash,
@@ -722,6 +734,7 @@ class ExperimentWorkflow:
             "figures_manifest_hash": figures_manifest_hash,
             "attachments_manifest_hash": attachments_manifest_hash,
             "template_hash": tpl_hash,
+            "header_hash": header_hash,
         }
         approval_hash = sha256_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
         return manifest, approval_hash
@@ -733,31 +746,37 @@ class ExperimentWorkflow:
         attachments: Optional[Sequence[Union[str, Path]]] = None,
         template_path: Optional[Union[str, Path]] = None,
         raw_material_paths: Optional[Sequence[Union[str, Path]]] = None,
+        header: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, Optional[str]]:
         if not self.user_approved or not self.approval or self.approval.get("invalidated"):
             return False, "报告尚未批准或批准已失效"
         try:
             saved_kwargs = self.approval.get("context") or {}
             saved_manifest = self.approval.get("approval_manifest") or {}
-            # 仅当审批上下文显式锁定过对应维度时才校验该维度变化；避免底层 wf.approve_report() 未传 template_path 时与默认纸张冲突
-            eff_att = attachments if saved_kwargs.get("attachments") is not None else None
-            if attachments is not None and not saved_manifest.get("attachments_manifest_hash"):
-                eff_att = attachments if attachments else None
-            eff_mat = raw_material_paths if saved_kwargs.get("raw_material_paths") is not None else None
-            eff_tpl = template_path if saved_kwargs.get("template_path") else None
-            eff_img = images_dir if (saved_kwargs.get("images_dir") or self.artifacts.get("figures", {}).get("dir")) else None
+            # 仅当审批上下文显式锁定过对应维度时才校验该维度变化；若未传参数（如 snapshot 实时探测）则从 context 还原
+            eff_att = attachments if attachments is not None else saved_kwargs.get("attachments")
+            if saved_kwargs.get("attachments") is None and not saved_manifest.get("attachments_manifest_hash"):
+                if attachments is None:
+                    eff_att = None
+            elif saved_kwargs.get("attachments") is None and attachments is None:
+                eff_att = None
+            eff_mat = raw_material_paths if (raw_material_paths is not None and saved_kwargs.get("raw_material_paths") is not None) else saved_kwargs.get("raw_material_paths")
+            eff_tpl = template_path if (template_path and saved_kwargs.get("template_path")) else saved_kwargs.get("template_path")
+            eff_img = images_dir if (images_dir is not None and (saved_kwargs.get("images_dir") or self.artifacts.get("figures", {}).get("dir"))) else (saved_kwargs.get("images_dir") or self.artifacts.get("figures", {}).get("dir"))
             eff_md = md_path if md_path is not None else saved_kwargs.get("md_path")
+            eff_hdr = header if (header is not None and saved_kwargs.get("header") is not None) else saved_kwargs.get("header")
             _, cur_hash = self.compute_approval_manifest(
                 md_path=eff_md,
                 images_dir=eff_img,
                 attachments=eff_att,
                 template_path=eff_tpl,
                 raw_material_paths=eff_mat,
+                header=eff_hdr,
             )
         except Exception as exc:
             return False, f"无法校验审批清单完整性: {exc}"
         if cur_hash != self.approval.get("approval_hash"):
-            return False, "审批后检测到报告、数据、图表、附件或模板发生变化，批准已自动失效，请重新审核。"
+            return False, "审批后检测到报告、数据、图表、附件、页眉或模板发生变化，批准已自动失效，请重新审核。"
         return True, None
 
     def approve_report(
@@ -770,12 +789,15 @@ class ExperimentWorkflow:
         attachments: Optional[Sequence[Union[str, Path]]] = None,
         template_path: Optional[Union[str, Path]] = None,
         raw_material_paths: Optional[Sequence[Union[str, Path]]] = None,
+        header: Optional[Dict[str, Any]] = None,
         strict_ui_approval: bool = False,
         approved_by: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        最终手写渲染前的正式审核批准（生成完整 `approval_manifest` 与防竞态不可变 `.approved_snapshot.md`）。
-        - 若开启 `strict_ui_approval=True`，仅允许 `studio_ui` 或 `cli` 批准，拒绝 `mcp_agent` 委托批准。
+        最终手写渲染前的正式审核批准（v0.6.1 单锁防 TOCTOU）：
+        - 在同一把跨进程 `file_lock` 内单次读取报告文本、计算 `approval_manifest`，并冻结完整不可变快照目录 `.approved_snapshot/`；
+        - 写完快照后回读 `report.md` 核验 SHA-256 与 `report_md_hash` 严格一致；
+        - 若开启 `strict_ui_approval=True`，仅允许 `studio_ui`、`lan_capture` 或 `cli` 批准，拒绝 `mcp_agent` 委托批准。
         """
         eff_source = str(operation_source or "studio_ui").strip().lower()
         eff_basis = str(decision_basis or _default_basis(eff_source)).strip().lower()
@@ -788,48 +810,113 @@ class ExperimentWorkflow:
         self.assert_ready_for_render(require_validation=True, require_approval=False)
 
         eff_md = Path(md_path).resolve() if md_path else Path(self.artifacts.get("report", {}).get("md_path") or "")
-        manifest, approval_hash = self.compute_approval_manifest(
-            md_path=eff_md,
-            images_dir=images_dir,
-            attachments=attachments,
-            template_path=template_path,
-            raw_material_paths=raw_material_paths,
+        if not str(eff_md) or not eff_md.exists():
+            raise FileNotFoundError("未找到待批准的报告 Markdown 文件")
+
+        eff_img = Path(images_dir).resolve() if images_dir else (
+            Path(self.artifacts["figures"]["dir"]).resolve()
+            if (self.artifacts.get("figures") or {}).get("dir")
+            else None
         )
 
-        # 冻结不可变快照，渲染阶段直接读取此快照杜绝审批后被改稿的竞态漏洞
-        snap_md_path = self.workspace_dir / ".approved_snapshot.md"
-        atomic_write_text(snap_md_path, eff_md.read_text(encoding="utf-8-sig"), encoding="utf-8")
+        snap_dir = self.workspace_dir / ".approved_snapshot"
+        snap_tmp = self.workspace_dir / ".approved_snapshot.tmp"
+        snap_md_compat = self.workspace_dir / ".approved_snapshot.md"
 
-        now = _utc_now()
-        approval_source = "chat_delegated" if eff_source == "mcp_agent" else eff_source
-        self.approval = {
-            "approval_hash": approval_hash,
-            "approval_manifest": manifest,
-            "approval_source": approval_source,
-            "operation_source": eff_source,
-            "decision_basis": eff_basis,
-            "user_quote": str(user_quote or ""),
-            "snapshot_md_path": str(snap_md_path),
-            "approved_at": now,
-            "invalidated": False,
-            "context": {
-                "md_path": str(eff_md),
-                "images_dir": str(Path(images_dir).resolve()) if images_dir else None,
-                "attachments": [str(Path(a).resolve()) for a in (attachments or [])],
-                "raw_material_paths": [str(Path(m).resolve()) for m in (raw_material_paths or [])],
-                "template_path": str(Path(template_path).resolve()) if template_path else None,
-            },
-        }
-        self.user_approved = True
-        self.approved_spec_hash = self.spec_hash
-        self.approved_by = approval_source
-        self.approved_at = now
-        self.state = "USER_APPROVAL"
-        self._log(
-            "approve_report",
-            {"approval_hash": approval_hash[:12], "approval_source": approval_source, "decision_basis": eff_basis},
-        )
-        self.save()
+        with file_lock(self.state_path):
+            md_text = eff_md.read_text(encoding="utf-8-sig")
+            manifest, approval_hash = self.compute_approval_manifest(
+                md_path=eff_md,
+                images_dir=eff_img,
+                attachments=attachments,
+                template_path=template_path,
+                raw_material_paths=raw_material_paths,
+                header=header,
+                md_text_override=md_text,
+            )
+
+            # 在锁保护下构建单份不可变快照目录（覆盖式替换，杜绝多版本膨胀）
+            if snap_tmp.exists():
+                shutil.rmtree(snap_tmp, ignore_errors=True)
+            snap_tmp.mkdir(parents=True, exist_ok=True)
+            frozen_md = snap_tmp / "report.md"
+            atomic_write_text(frozen_md, md_text, encoding="utf-8")
+
+            frozen_fig_dir = snap_tmp / "figures"
+            if eff_img and eff_img.exists() and eff_img.is_dir():
+                figs = sorted([p for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp") for p in eff_img.glob(ext)], key=lambda x: x.name)
+                if figs:
+                    frozen_fig_dir.mkdir(parents=True, exist_ok=True)
+                    for fp in figs:
+                        shutil.copy2(fp, frozen_fig_dir / fp.name)
+
+            frozen_att_dir = snap_tmp / "attachments"
+            frozen_att_rel: List[str] = []
+            if attachments:
+                valid_atts = [Path(a).expanduser().resolve() for a in attachments if Path(a).expanduser().resolve().is_file()]
+                if valid_atts:
+                    frozen_att_dir.mkdir(parents=True, exist_ok=True)
+                    for idx, ap in enumerate(valid_atts):
+                        dst_att = frozen_att_dir / f"{idx:03d}_{ap.name}"
+                        shutil.copy2(ap, dst_att)
+                        frozen_att_rel.append(str(snap_dir / "attachments" / dst_att.name))
+
+            frozen_tpl_path = ""
+            if template_path:
+                tp = Path(template_path).expanduser().resolve()
+                if tp.exists() and tp.is_file():
+                    shutil.copy2(tp, snap_tmp / f"template{tp.suffix}")
+                    frozen_tpl_path = str(snap_dir / f"template{tp.suffix}")
+
+            # 写入后立即二次回读校验，彻底封死读写窗 TOCTOU
+            rechecked_hash = sha256_text(frozen_md.read_text(encoding="utf-8-sig"))
+            if rechecked_hash != manifest["report_md_hash"]:
+                shutil.rmtree(snap_tmp, ignore_errors=True)
+                raise RuntimeError("快照完整性校验失败：写入前后 Markdown 内容不一致，请重试。")
+
+            if snap_dir.exists():
+                shutil.rmtree(snap_dir, ignore_errors=True)
+            snap_tmp.rename(snap_dir)
+            atomic_write_text(snap_md_compat, md_text, encoding="utf-8")
+
+            final_snap_md = snap_dir / "report.md"
+            final_snap_figs = snap_dir / "figures"
+
+            now = _utc_now()
+            approval_source = "chat_delegated" if eff_source == "mcp_agent" else eff_source
+            self.approval = {
+                "approval_hash": approval_hash,
+                "approval_manifest": manifest,
+                "approval_source": approval_source,
+                "operation_source": eff_source,
+                "decision_basis": eff_basis,
+                "user_quote": str(user_quote or ""),
+                "snapshot_dir": str(snap_dir),
+                "snapshot_md_path": str(final_snap_md),
+                "snapshot_figures_dir": str(final_snap_figs) if final_snap_figs.exists() else None,
+                "snapshot_attachments": frozen_att_rel,
+                "snapshot_template_path": frozen_tpl_path or None,
+                "approved_at": now,
+                "invalidated": False,
+                "context": {
+                    "md_path": str(eff_md),
+                    "images_dir": str(eff_img) if eff_img else None,
+                    "attachments": [str(Path(a).resolve()) for a in (attachments or [])],
+                    "raw_material_paths": [str(Path(m).resolve()) for m in (raw_material_paths or [])],
+                    "template_path": str(Path(template_path).resolve()) if template_path else None,
+                    "header": {str(k): str(v) for k, v in dict(header).items() if v is not None} if header is not None else None,
+                },
+            }
+            self.user_approved = True
+            self.approved_spec_hash = self.spec_hash
+            self.approved_by = approval_source
+            self.approved_at = now
+            self.state = "USER_APPROVAL"
+            self._log(
+                "approve_report",
+                {"approval_hash": approval_hash[:12], "approval_source": approval_source, "decision_basis": eff_basis},
+            )
+            self.save()
         return self.snapshot()
 
     def assert_ready_for_render(
@@ -841,6 +928,7 @@ class ExperimentWorkflow:
         attachments: Optional[Sequence[Union[str, Path]]] = None,
         template_path: Optional[Union[str, Path]] = None,
         raw_material_paths: Optional[Sequence[Union[str, Path]]] = None,
+        header: Optional[Dict[str, Any]] = None,
     ) -> Optional[Path]:
         if self.issue_manager.has_open_blockers() or self.issue_manager.has_open_confirmations():
             raise ValueError(
@@ -864,6 +952,7 @@ class ExperimentWorkflow:
                 attachments=attachments,
                 template_path=template_path,
                 raw_material_paths=raw_material_paths,
+                header=header,
             )
             if not ok:
                 self._invalidate_approval(reason or "批准失效")
@@ -871,6 +960,11 @@ class ExperimentWorkflow:
                 raise ValueError(f"最终报告尚未通过审核或审核已失效：{reason}")
             snap_p = Path((self.approval or {}).get("snapshot_md_path") or "")
             if snap_p.exists():
+                expected_md_h = ((self.approval or {}).get("approval_manifest") or {}).get("report_md_hash")
+                if expected_md_h and sha256_text(snap_p.read_text(encoding="utf-8-sig")) != expected_md_h:
+                    self._invalidate_approval("冻结快照文本哈希不匹配")
+                    self.save()
+                    raise ValueError("冻结的已审快照文件已损坏或被篡改，请重新审核批准。")
                 return snap_p
         return None
 
@@ -885,12 +979,14 @@ class ExperimentWorkflow:
             and not bool(rep_art.get("stale"))
             and not bool(val_art.get("stale"))
         )
-        approval_valid = bool(
-            self.user_approved
-            and self.approval
-            and not self.approval.get("invalidated")
-            and self.approval.get("approval_manifest", {}).get("spec_hash") == self.spec_hash
-        )
+        approval_stale_reason: Optional[str] = None
+        if self.user_approved and self.approval and not self.approval.get("invalidated"):
+            ok, reason = self._is_approval_valid_now()
+            approval_valid = bool(ok)
+            if not ok:
+                approval_stale_reason = reason
+        else:
+            approval_valid = False
         return {
             "revision": self.revision,
             "state": self.state,
@@ -899,6 +995,7 @@ class ExperimentWorkflow:
             "spec_hash": self.spec_hash,
             "can_render": can_render,
             "approval_valid": approval_valid,
+            "approval_stale_reason": approval_stale_reason,
             "ready_for_final_pdf": bool(can_render and approval_valid),
             "user_approved": self.user_approved,
             "approval": self.approval,

@@ -2,6 +2,19 @@
 
 All notable changes to **HandwritingLab** are documented in this file.
 
+## [0.6.1] - 2026-12-07
+
+### Security & Consistency Hardening
+- **Closed P0 MCP Gate Bypass**: Removed `enforce_validation` and `require_approval` bypass parameters from `hwlab_render_markdown`'s MCP schema and dispatch path. Any workspace backed by `ExperimentWorkflow` (`experiment_state.json` or `summary_path`) now unconditionally enforces full validation and final approval. Added isolated `hwlab_preview_markdown` (`*_draft_preview.pdf`) for non-final draft previews.
+- **TOCTOU-Free Frozen Snapshot Directory**: `approve_report()` now executes single-read hashing, `.approved_snapshot/` atomic directory replacement (`report.md`, `figures/`, `attachments/`, `template.yaml`), and post-write SHA-256 verification inside one cross-process `file_lock`. Formal rendering consumes the frozen snapshot markdown and figures directly.
+- **Header Approval Scope & Live UI Validity**: Added report header metadata (`header_hash`) to `approval_manifest` (keeping visual style settings like `stroke_weight` / `seed` independent). `workflow.snapshot()` now runs live manifest verification to surface `approval_valid` and `approval_stale_reason` immediately on disk tampering.
+- **Strict Workspace & Attachment Guards**:
+  - `_resolve_active_workspace` / `run_studio_state` / `run_manage_materials` / `run_sync_check` now raise `ValueError` on invalid explicit `workspace_id` instead of silently falling back to the global session.
+  - `run_export_output` and `_collect_workspace_approval_paths` enforce workspace material ownership and `append_to_pdf=True` on the backend, supporting explicit `append_material_ids`.
+- **Frontend Conflict & Sync Fixes**: Added `expected_hash` conflict protection, live `syncTick` disk-change detection, and `append_material_ids` export to `RenderTab.tsx`, auto-following `active_md` switches in `App.tsx` when no unsaved edits exist, and showing `approval_stale_reason` banners.
+- **Internal Cleanup & LAN Provenance**: Removed legacy `resolved_by` parameters from internal `IssueManager.resolve()` / `ExperimentWorkflow.resolve_issue()` APIs, and preserved `lan_capture` (`direct_user_lan`) as a distinct audit source.
+- **Tests**: Added `test_v061_p0_gate_frozen_snapshot_header_and_isolation_guards`, bringing the full suite to **49/49 passing**.
+
 ## [0.6.0] - 2026-12-07
 
 ### Added & Hardened

@@ -106,7 +106,7 @@ HandwritingLab/
 ├── plugins/                # 各平台原生图形插件（含 DeepSeek Harness Cordis 侧栏插件）
 ├── configs/                # 通用纸张模板、自适应示例配置与 MCP 模板（零个人隐私）
 ├── skills/                 # 跨平台 Agent 技能包（物理实验全链路 & 手写审字）
-├── tests/                  # 自动化核心单元、安全门禁与四类物理实验端到端工作流测试（48 项）
+├── tests/                  # 自动化核心单元、安全门禁与四类物理实验端到端工作流测试（49 项；2.5s 心跳用轻量 stat 探测，最终审批与渲染一律基于真实 SHA-256）
 ├── setup_windows.ps1       # Windows 全硬件自动匹配一键安装脚本
 ├── setup_unix.sh           # macOS (MPS) / Linux (CUDA/CPU) 一键安装脚本
 ├── AGENTS.md               # 通用 Agent 自动执行规范

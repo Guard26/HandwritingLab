@@ -28,9 +28,11 @@ interface Props {
   activeWorkspaceId?: string | null;
   header: Record<string, string>;
   materials: ExperimentMaterial[];
+  syncTick?: number;
   refreshToken: number;
   autoGpuTrigger: number;
   onRefreshState: () => Promise<void>;
+  onDirtyChange?: (dirty: boolean) => void;
   notify: (msg: string, kind?: 'ok' | 'err' | 'info') => void;
 }
 
@@ -47,9 +49,11 @@ export const RenderTab: React.FC<Props> = ({
   activeWorkspaceId,
   header,
   materials,
+  syncTick = 0,
   refreshToken,
   autoGpuTrigger,
   onRefreshState,
+  onDirtyChange,
   notify,
 }) => {
   const [paper, setPaper] = useState(state.session.last_paper || state.render_defaults.paper || 'nju_physics');
@@ -69,6 +73,13 @@ export const RenderTab: React.FC<Props> = ({
   const [mdText, setMdText] = useState<string>('');
   const [mdDirty, setMdDirty] = useState<boolean>(false);
   const [mdBaseHash, setMdBaseHash] = useState<string>('');
+  const [mdConflict, setMdConflict] = useState<{ diskContent: string; diskHash: string } | null>(null);
+  const mdDirtyRef = useRef(false);
+  const mdLoadedPathRef = useRef('');
+  mdDirtyRef.current = mdDirty;
+  useEffect(() => {
+    onDirtyChange?.(mdDirty);
+  }, [mdDirty, onDirtyChange]);
 
   // 鼠标框选修字状态
   const frameRef = useRef<HTMLDivElement | null>(null);
@@ -136,32 +147,81 @@ export const RenderTab: React.FC<Props> = ({
 
   useEffect(() => {
     if (!showMdSplit || !activeMd) return;
+    const isSameFile = mdLoadedPathRef.current === activeMd;
     bridge
       .callTool('hwlab_app_read_md', { md_path: activeMd })
       .then((res) => {
-        setMdText(res.content || '');
-        setMdBaseHash(res.content_hash || '');
-        setMdDirty(false);
+        const diskHash = res.content_hash || '';
+        const diskText = res.content || '';
+        if (!isSameFile || !mdBaseHash) {
+          mdLoadedPathRef.current = activeMd;
+          setMdText(diskText);
+          setMdBaseHash(diskHash);
+          setMdDirty(false);
+          setMdConflict(null);
+        } else if (diskHash && diskHash !== mdBaseHash) {
+          if (!mdDirtyRef.current) {
+            setMdText(diskText);
+            setMdBaseHash(diskHash);
+            setMdConflict(null);
+            notify('检测到分屏稿件已被外部更新，已自动刷新', 'info');
+          } else {
+            setMdConflict({ diskContent: diskText, diskHash });
+          }
+        }
       })
       .catch(() => {});
-  }, [showMdSplit, activeMd]);
+  }, [showMdSplit, activeMd, syncTick]);
+
+  const saveSplitMd = async (force = false): Promise<boolean> => {
+    if (!activeMd) return false;
+    try {
+      const saved = await bridge.callTool('hwlab_app_save_md', {
+        md_path: activeMd,
+        content: mdText,
+        expected_hash: force ? undefined : mdBaseHash || undefined,
+        force,
+      });
+      setMdBaseHash(saved.content_hash || '');
+      setMdDirty(false);
+      setMdConflict(null);
+      await onRefreshState();
+      return true;
+    } catch (e: any) {
+      const msg = e?.message || '分屏保存失败';
+      if (msg.includes('FILE_CONFLICT')) {
+        try {
+          const latest = await bridge.callTool('hwlab_app_read_md', { md_path: activeMd });
+          setMdConflict({ diskContent: latest.content || '', diskHash: latest.content_hash || '' });
+        } catch {
+          // ignore
+        }
+        notify('检测到后台已更新报告正文，已阻止静默覆盖，请在分屏顶部处理冲突', 'err');
+      } else {
+        notify(msg, 'err');
+      }
+      return false;
+    }
+  };
 
   const triggerRender = async (noGpu: boolean, extraSeed?: number) => {
     if (!activeMd) {
       notify('请先在「配置」页选择一份 Markdown 报告', 'err');
       return;
     }
+    if (mdConflict) {
+      notify('分屏正文存在未解决的文件冲突，请先处理后再渲染', 'err');
+      return;
+    }
     setRendering(true);
     setRenderLabel(noGpu ? '极速重排中（免GPU）...' : 'RTX GPU 补全全部新字并渲染中...');
     try {
       if (showMdSplit && mdDirty) {
-        const saved = await bridge.callTool('hwlab_app_save_md', {
-          md_path: activeMd,
-          content: mdText,
-          expected_hash: mdBaseHash || undefined,
-        });
-        setMdBaseHash(saved.content_hash || '');
-        setMdDirty(false);
+        const savedOk = await saveSplitMd(false);
+        if (!savedOk) {
+          setRendering(false);
+          return;
+        }
       }
       const res = await bridge.callTool('hwlab_render_markdown', {
         input_md: activeMd,
@@ -358,14 +418,14 @@ export const RenderTab: React.FC<Props> = ({
   const handleExport = async () => {
     setExporting(true);
     try {
-      const appendList = exportFormat === 'pdf' ? appendCandidates.map((m) => m.path) : [];
+      const appendIds = exportFormat === 'pdf' ? appendCandidates.map((m) => m.id) : [];
       const res = await bridge.callTool('hwlab_app_export', {
         src_pdf: pdfPath || undefined,
         preview_dir: previewDir || undefined,
         export_format: exportFormat,
         filename: exportFilename.trim() || undefined,
         target_dir: exportDir.trim() || undefined,
-        append_files: appendList,
+        append_material_ids: appendIds,
         workspace_id: activeWorkspaceId || undefined,
       });
       const tailMsg = res.appended_pages ? `（含末尾 ${res.appended_pages} 页原始记录，共 ${res.total_pages} 页）` : '';
@@ -472,6 +532,24 @@ export const RenderTab: React.FC<Props> = ({
         </div>
       </div>
 
+      {/* 审批失效及时警告条 */}
+      {state.workflow_status && !state.workflow_status.approval_valid && state.workflow_status.approval_stale_reason && (
+        <div
+          style={{
+            padding: '7px 14px',
+            background: 'var(--warn-soft)',
+            borderBottom: '1px solid rgba(245,158,11,0.35)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            fontSize: 12.2,
+          }}
+        >
+          <AlertTriangle size={14} color="var(--warn)" />
+          <span>当前工作区审核状态已失效（正式渲染将被阻断）：{state.workflow_status.approval_stale_reason}</span>
+        </div>
+      )}
+
       {/* 若检测到本页存在未跑 GPU 补字的楷体兜底字，明确友好提示并一键 GPU 补齐 */}
       {fallbackCount > 0 && !rendering && (
         <div
@@ -500,19 +578,56 @@ export const RenderTab: React.FC<Props> = ({
         {showMdSplit && (
           <div className="render-md-pane">
             <div style={{ padding: '8px 12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border)' }}>
-              <span style={{ fontSize: 12, fontWeight: 600 }}>实时改稿（改完点极速重排）</span>
+              <span style={{ fontSize: 12, fontWeight: 600 }}>实时改稿（带冲突锁保护）</span>
               <button
                 className="btn sm"
                 disabled={!mdDirty}
                 onClick={async () => {
-                  await bridge.callTool('hwlab_app_save_md', { md_path: activeMd, content: mdText });
-                  setMdDirty(false);
-                  notify('已保存并可重排', 'ok');
+                  const ok = await saveSplitMd(false);
+                  if (ok) notify('已保存并同步最新文件哈希', 'ok');
                 }}
               >
                 <Save size={12} /> 保存
               </button>
             </div>
+            {mdConflict && (
+              <div
+                style={{
+                  padding: '7px 10px',
+                  background: 'var(--danger-soft)',
+                  borderBottom: '1px solid rgba(239,68,68,0.35)',
+                  fontSize: 11.5,
+                  color: 'var(--danger)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                <span>⚠️ 检测到磁盘文档已被后台更新，已拦截盲覆盖：</span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    className="btn sm primary"
+                    onClick={() => {
+                      setMdText(mdConflict.diskContent);
+                      setMdBaseHash(mdConflict.diskHash);
+                      setMdDirty(false);
+                      setMdConflict(null);
+                    }}
+                  >
+                    刷新最新磁盘稿
+                  </button>
+                  <button
+                    className="btn sm"
+                    onClick={async () => {
+                      const ok = await saveSplitMd(true);
+                      if (ok) notify('已强制使用当前分屏版本覆盖磁盘文件', 'info');
+                    }}
+                  >
+                    强制覆盖保存
+                  </button>
+                </div>
+              </div>
+            )}
             <textarea
               className="textarea"
               style={{ flex: 1, border: 'none', borderRadius: 0 }}

@@ -85,6 +85,10 @@ export const App: React.FC = () => {
   }, [themeMode]);
 
   const lastLoadedWsId = useRef<string | null | undefined>(undefined);
+  const editorDirtyRef = useRef<boolean>(false);
+  const handleEditorDirtyChange = useCallback((d: boolean) => {
+    editorDirtyRef.current = d;
+  }, []);
 
   const loadState = useCallback(async () => {
     try {
@@ -95,7 +99,13 @@ export const App: React.FC = () => {
       if (wsChanged) {
         setActiveMd(s.session.active_md || '');
       } else {
-        setActiveMd((prev) => prev || s.session.active_md || '');
+        setActiveMd((prev) => {
+          if (!prev) return s.session.active_md || '';
+          if (s.session.active_md && s.session.active_md !== prev && !editorDirtyRef.current) {
+            return s.session.active_md;
+          }
+          return prev;
+        });
       }
       setHeader((prev) => (Object.keys(prev).length > 0 ? prev : { ...(s.session.last_header || s.default_header || {}) }));
     } catch (e: any) {
@@ -427,10 +437,12 @@ export const App: React.FC = () => {
             activeMd={activeMd}
             activeWorkspaceId={state.active_workspace_id}
             activeWorkspaceDir={state.active_workspace?.workspace_dir}
+            header={header}
             workflowStatus={state.workflow_status}
             materials={state.materials || []}
             syncTick={syncTick}
             onRefreshState={loadState}
+            onDirtyChange={handleEditorDirtyChange}
             onStep2ConfirmAndRender={() => {
               setTab('render');
               setAutoGpuTrigger((n) => n + 1);
@@ -446,9 +458,11 @@ export const App: React.FC = () => {
             activeWorkspaceId={state.active_workspace_id}
             header={header}
             materials={state.materials || []}
+            syncTick={syncTick}
             refreshToken={refreshToken}
             autoGpuTrigger={autoGpuTrigger}
             onRefreshState={loadState}
+            onDirtyChange={handleEditorDirtyChange}
             notify={notify}
           />
         )}

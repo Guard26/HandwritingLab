@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-handwriting-lab",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "HandwritingLab for DeepSeek Harness — 在 DSH 右侧栏原生内嵌物理实验手写工坊（60章实验书按章切图、在线压感采字板、仿真手写纸鼠标框选修字与末尾自动附原始记录导出 PDF）",
   "private": false,
   "main": "lib/server.js",

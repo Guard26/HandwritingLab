@@ -20,10 +20,12 @@ interface Props {
   activeMd: string;
   activeWorkspaceId?: string | null;
   activeWorkspaceDir?: string | null;
+  header?: Record<string, string>;
   workflowStatus?: WorkflowStatusSummary | null;
   materials: ExperimentMaterial[];
   syncTick: number;
   onRefreshState: () => Promise<void>;
+  onDirtyChange?: (dirty: boolean) => void;
   onStep2ConfirmAndRender: () => void;
   notify: (msg: string, kind?: 'ok' | 'err' | 'info') => void;
 }
@@ -39,10 +41,12 @@ export const WorkspaceTab: React.FC<Props> = ({
   activeMd,
   activeWorkspaceId,
   activeWorkspaceDir,
+  header,
   workflowStatus,
   materials,
   syncTick,
   onRefreshState,
+  onDirtyChange,
   onStep2ConfirmAndRender,
   notify,
 }) => {
@@ -63,6 +67,9 @@ export const WorkspaceTab: React.FC<Props> = ({
   const [pendingSwitchPath, setPendingSwitchPath] = useState<string | null>(null);
   const dirtyRef = useRef(false);
   dirtyRef.current = dirty;
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
 
   const fetchDoc = async (targetPath: string, silent = false, forceReplace = false) => {
     if (!targetPath) {
@@ -194,6 +201,7 @@ export const WorkspaceTab: React.FC<Props> = ({
       try {
         await bridge.callTool('hwlab_app_approve_report', {
           md_path: activeMd,
+          header,
           workspace_dir: activeWorkspaceDir || undefined,
           workspace_id: activeWorkspaceId || undefined,
         });
@@ -270,6 +278,24 @@ export const WorkspaceTab: React.FC<Props> = ({
           </button>
         </div>
       </div>
+
+      {/* 审批失效及时提示条 */}
+      {workflowStatus && !workflowStatus.approval_valid && workflowStatus.approval_stale_reason && (
+        <div
+          style={{
+            padding: '7px 14px',
+            background: 'var(--warn-soft)',
+            borderBottom: '1px solid rgba(245,158,11,0.35)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            fontSize: 12,
+          }}
+        >
+          <AlertTriangle size={14} color="var(--warn)" />
+          <span>审核状态已失效：{workflowStatus.approval_stale_reason}</span>
+        </div>
+      )}
 
       {/* 切换文件未保存拦截条 */}
       {pendingSwitchPath && (

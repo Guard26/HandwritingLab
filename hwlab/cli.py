@@ -573,6 +573,8 @@ def cmd_exp_approve(args: argparse.Namespace) -> int:
         decision_basis="direct_user_cli",
         md_path=args.report,
         images_dir=args.images_dir,
+        paper=args.paper,
+        header=_parse_kv_pairs(args.header) if args.header else None,
         state_path=args.state,
         workspace_dir=args.workspace_dir,
         profile_path=args.profile,
@@ -867,6 +869,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_eap = exp_sub.add_parser("approve", help="正式审核批准当前报告并生成不可变渲染快照")
     p_eap.add_argument("--report", type=str, default=None)
     p_eap.add_argument("--images-dir", type=str, default=None)
+    p_eap.add_argument("--paper", type=str, default=None)
+    p_eap.add_argument("--header", action="append", default=None, help="页眉键值如 title=单摆实验")
     p_eap.add_argument("--state", type=str, default=None)
     p_eap.add_argument("--workspace-dir", type=str, default=None)
     p_eap.add_argument("--profile", type=str, default=None)

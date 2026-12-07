@@ -546,17 +546,23 @@ def run_render_markdown(
                 eff_sum_p = cand
                 break
 
-    should_gate = bool(enforce_validation) if enforce_validation is not None else (
-        (eff_state_p is not None and eff_state_p.exists()) or (summary_path is not None)
+    should_gate = (
+        (eff_state_p is not None and eff_state_p.exists())
+        or (summary_path is not None)
+        or bool(enforce_validation)
     )
+    header_info = dict(profile.default_header)
+    if header_overrides:
+        header_info.update({str(k): str(v) for k, v in header_overrides.items()})
+
     approved_snapshot_path: Optional[Path] = None
+    snapshot_figures_dir: Optional[Path] = None
     if should_gate:
         from hwlab.experiment import ExperimentWorkflow, validate_report
 
         if eff_state_p is not None and eff_state_p.exists():
             wf = ExperimentWorkflow.load_or_create(eff_state_p)
-            eff_req_app = True if require_approval is None else bool(require_approval)
-            # 获取当前工作区原始材料及勾选附件路径，加入审批完整性校验
+            # P0 铁律：只要启用了 ExperimentWorkflow 工作区，必须强制完整校验与正式批准，严禁任何外部参数绕过
             eff_ws_for_gate = _resolve_workspace_for_path(profile, md_path, explicit_workspace_id=workspace_id)
             ws_atts, ws_raw_mats = _collect_workspace_approval_paths(
                 profile,
@@ -566,18 +572,23 @@ def run_render_markdown(
             )
             approved_snapshot_path = wf.assert_ready_for_render(
                 require_validation=True,
-                require_approval=eff_req_app,
+                require_approval=True,
                 md_path=md_path,
                 images_dir=img_dir,
                 attachments=ws_atts if ws_atts else attachments,
                 template_path=paper_tpl_path,
                 raw_material_paths=ws_raw_mats if ws_raw_mats else None,
+                header=header_info,
             )
+            snap_fig_str = (wf.approval or {}).get("snapshot_figures_dir")
+            if snap_fig_str and Path(snap_fig_str).is_dir():
+                snapshot_figures_dir = Path(snap_fig_str).resolve()
+        eff_render_img_dir = snapshot_figures_dir or img_dir
         val = validate_report(
             md_path=approved_snapshot_path or md_path,
             summary_path=eff_sum_p,
             profile_path=profile_path,
-            images_dir=img_dir,
+            images_dir=eff_render_img_dir,
             state_path=eff_state_p,
         )
         if not val["passed"]:
@@ -585,16 +596,14 @@ def run_render_markdown(
                 "渲染前质量与一致性审计未通过，已阻断生成手写 PDF:\n- "
                 + "\n- ".join(val["errors"][:5])
             )
-
-    header_info = dict(profile.default_header)
-    if header_overrides:
-        header_info.update({str(k): str(v) for k, v in header_overrides.items()})
+    else:
+        eff_render_img_dir = img_dir
 
     render_src_md = approved_snapshot_path or md_path
     blocks = parse_markdown(
         render_src_md.read_text(encoding="utf-8-sig"),
         md_dir=md_path.parent,
-        images_dir=img_dir,
+        images_dir=eff_render_img_dir,
         embed_images=not no_images,
         skip_draft_notes=not keep_draft_notes,
     )
@@ -666,6 +675,91 @@ def run_render_markdown(
     }
     _save_studio_session(profile, res, prev_p)
     return res
+
+
+def run_preview_markdown(
+    input_md: str,
+    output_pdf: Optional[str] = None,
+    profile_path: Optional[str] = None,
+    paper: Optional[str] = None,
+    images_dir: Optional[str] = None,
+    no_images: bool = False,
+    start_page: int = 1,
+    header_overrides: Optional[Dict[str, str]] = None,
+    stroke_weight: Optional[float] = None,
+    hanzi_mode: Optional[str] = None,
+    style_retrieval: Optional[str] = None,
+    max_variants: Optional[int] = None,
+    power_mode: Optional[str] = None,
+    seed: Optional[int] = None,
+    no_gpu: bool = True,
+) -> Dict[str, Any]:
+    """
+    未审批前的只读草稿预览渲染（强制生成 `<stem>_draft_preview.pdf`，绝不覆盖正式 PDF 也不污染工作区正式记录）。
+    """
+    profile = ProfileConfig.load(profile_path)
+    md_path = Path(input_md).resolve()
+    if not md_path.exists():
+        raise FileNotFoundError(f"未找到待预览 Markdown 文件: {md_path}")
+    paper_cfg = PaperConfig.load(paper or profile.render.paper, profile.project_root)
+    img_dir = Path(images_dir).resolve() if images_dir else None
+    if img_dir is None and not no_images:
+        for cand_name in ("figures", "output"):
+            cand = md_path.parent / cand_name
+            if cand.exists() and cand.is_dir():
+                img_dir = cand
+                break
+
+    header_info = dict(profile.default_header)
+    if header_overrides:
+        header_info.update({str(k): str(v) for k, v in header_overrides.items()})
+    header_info["note"] = "[草稿预览·未经最终审核]"
+
+    blocks = parse_markdown(
+        md_path.read_text(encoding="utf-8-sig"),
+        md_dir=md_path.parent,
+        images_dir=img_dir,
+        embed_images=not no_images,
+        skip_draft_notes=False,
+    )
+    if hanzi_mode:
+        profile.model.hanzi_mode = hanzi_mode
+    if style_retrieval:
+        profile.model.style_retrieval = style_retrieval
+    if max_variants is not None:
+        profile.model.max_variants = max(1, int(max_variants))
+    if power_mode:
+        profile.model.power_mode = power_mode
+
+    random.seed(seed if seed is not None else profile.render.seed)
+    sw = float(stroke_weight if stroke_weight is not None else profile.render.stroke_weight)
+    shared_be, is_shared = _BACKEND_POOL.acquire(profile) if not no_gpu else (None, False)
+    pool = GlyphPool(profile.paths, profile.model, stroke_weight=sw, backend=shared_be)
+    all_chars = collect_document_chars(blocks, header_info)
+    try:
+        if not no_gpu:
+            pool.pregenerate_missing(all_chars)
+        engine = HandwrittenReportEngine(pool=pool, paper_cfg=paper_cfg, header_info=header_info, start_page_num=start_page)
+        engine.render_blocks(blocks)
+        if output_pdf:
+            raw_out = Path(output_pdf).resolve()
+            out_pdf_p = raw_out if raw_out.stem.endswith("_draft_preview") else (raw_out.parent / f"{raw_out.stem}_draft_preview.pdf")
+        else:
+            out_pdf_p = profile.paths.output_dir / f"{md_path.stem}_draft_preview.pdf"
+        prev_p = out_pdf_p.parent / f"{out_pdf_p.stem}_pages"
+        save_info = engine.save(out_pdf_p, preview_dir=prev_p, dpi=float(profile.render.dpi), jpeg_quality=int(profile.render.jpeg_quality))
+    finally:
+        if is_shared:
+            _BACKEND_POOL.touch()
+        elif pool.backend is not None:
+            pool.backend.close()
+    return {
+        **save_info,
+        "is_draft_preview": True,
+        "input_md": str(md_path),
+        "paper": paper_cfg.name,
+        "header": header_info,
+    }
 
 
 def run_build_qa_sheet(
@@ -794,12 +888,23 @@ def _register_workspace(
 def _resolve_active_workspace(
     profile: ProfileConfig,
     workspace_id: Optional[str] = None,
+    strict_explicit: bool = True,
 ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
     reg = _load_workspace_registry(profile)
     wss = reg.get("workspaces") or {}
-    eff_id = workspace_id or reg.get("active_workspace_id")
-    if eff_id and eff_id in wss:
-        return str(eff_id), dict(wss[eff_id])
+    if workspace_id is not None and str(workspace_id).strip():
+        req_id = str(workspace_id).strip()
+        if req_id in wss:
+            return req_id, dict(wss[req_id])
+        if strict_explicit:
+            raise ValueError(f"指定实验工作区不存在或已失效: {req_id}")
+        return None, None
+    act_id = reg.get("active_workspace_id")
+    if act_id and act_id in wss:
+        return str(act_id), dict(wss[act_id])
+    if wss:
+        latest_id, latest_ws = max(wss.items(), key=lambda kv: int((kv[1] or {}).get("updated_at") or 0))
+        return str(latest_id), dict(latest_ws)
     return None, None
 
 
@@ -809,7 +914,8 @@ def _resolve_workspace_for_path(
     explicit_workspace_id: Optional[str] = None,
 ) -> Optional[str]:
     if explicit_workspace_id:
-        return explicit_workspace_id
+        wid, _ = _resolve_active_workspace(profile, workspace_id=explicit_workspace_id, strict_explicit=True)
+        return wid
     if not target_path:
         return None
     tp = Path(target_path).expanduser().resolve()
@@ -834,12 +940,13 @@ def _collect_workspace_approval_paths(
 ) -> Tuple[List[str], List[str]]:
     ws: Optional[Dict[str, Any]] = None
     if workspace_id or fallback_to_active:
-        _, ws = _resolve_active_workspace(profile, workspace_id=workspace_id)
+        _, ws = _resolve_active_workspace(profile, workspace_id=workspace_id, strict_explicit=bool(workspace_id))
     mats = ws.get("materials") if ws is not None else []
     raw_paths: List[str] = []
     att_paths: List[str] = []
     seen_raw: set[str] = set()
     seen_att: set[str] = set()
+    allowed_att_keys: set[str] = set()
     for m in mats or []:
         mp = str(m.get("path") or "").strip()
         if not mp or not Path(mp).exists():
@@ -848,17 +955,25 @@ def _collect_workspace_approval_paths(
         if rp not in seen_raw:
             seen_raw.add(rp)
             raw_paths.append(rp)
-        if m.get("append_to_pdf") and rp not in seen_att:
-            seen_att.add(rp)
-            att_paths.append(rp)
+        if m.get("append_to_pdf"):
+            allowed_att_keys.add(rp.lower())
+            if rp not in seen_att:
+                seen_att.add(rp)
+                att_paths.append(rp)
     if explicit_attachments is not None:
-        att_paths = []
-        seen_att = set()
+        checked_atts: List[str] = []
+        seen_exp: set[str] = set()
         for ap in explicit_attachments:
             p = Path(ap).expanduser().resolve()
-            if p.exists() and p.is_file() and str(p) not in seen_att:
-                seen_att.add(str(p))
-                att_paths.append(str(p))
+            if not (p.exists() and p.is_file()):
+                continue
+            sp = str(p)
+            if ws is not None and sp.lower() not in allowed_att_keys:
+                raise PermissionError(f"拒绝未在当前工作区登记或未勾选追加的附件路径: {p.name}")
+            if sp not in seen_exp:
+                seen_exp.add(sp)
+                checked_atts.append(sp)
+        att_paths = checked_atts
     return att_paths, raw_paths
 
 
@@ -1098,6 +1213,8 @@ def run_studio_state(
                 "revision": snap["revision"],
                 "can_render": snap["can_render"],
                 "approval_valid": snap["approval_valid"],
+                "approval_stale_reason": snap.get("approval_stale_reason"),
+                "approval_hash": (snap.get("approval") or {}).get("approval_hash"),
                 "ready_for_final_pdf": snap["ready_for_final_pdf"],
                 "issue_counts": snap["issue_counts"],
                 "issues": snap["issues"],
@@ -1224,7 +1341,19 @@ def run_manage_materials(
     with file_lock(rf):
         reg = _load_workspace_registry(profile)
         wss = reg.get("workspaces") or {}
-        eff_ws_id = workspace_id or reg.get("active_workspace_id")
+        if workspace_id is not None and str(workspace_id).strip():
+            req_id = str(workspace_id).strip()
+            if req_id not in wss:
+                raise ValueError(f"指定实验工作区不存在或已失效: {req_id}")
+            eff_ws_id: Optional[str] = req_id
+        else:
+            act_id = reg.get("active_workspace_id")
+            if act_id and act_id in wss:
+                eff_ws_id = str(act_id)
+            elif wss:
+                eff_ws_id = str(max(wss.items(), key=lambda kv: int((kv[1] or {}).get("updated_at") or 0))[0])
+            else:
+                eff_ws_id = None
         if eff_ws_id and eff_ws_id in wss:
             cur_ws = wss[eff_ws_id]
             new_items = _apply_ops(list(cur_ws.get("materials") or []))
@@ -1926,13 +2055,14 @@ def run_export_output(
     filename: Optional[str] = None,
     target_dir: Optional[str] = None,
     append_files: Optional[Sequence[str]] = None,
+    append_material_ids: Optional[Sequence[str]] = None,
     workspace_id: Optional[str] = None,
     profile_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """导出渲染产物；默认仅附加当前活动工作区勾选 `append_to_pdf=True` 的附件，并按序自动去重。"""
+    """导出渲染产物；后端强校验所有追加附件必须归属当前活动工作区且勾选 `append_to_pdf=True`，并按序自动去重。"""
     profile = ProfileConfig.load(profile_path)
     sess = _load_studio_session(profile)
-    _, active_ws = _resolve_active_workspace(profile, workspace_id=workspace_id)
+    _, active_ws = _resolve_active_workspace(profile, workspace_id=workspace_id, strict_explicit=bool(workspace_id))
     eff_pdf_src = src_pdf or (active_ws.get("last_pdf") if active_ws else None) or sess.get("last_pdf", "")
     eff_prev_src = preview_dir or (active_ws.get("last_preview_dir") if active_ws else None) or sess.get("last_preview_dir", "")
 
@@ -1950,13 +2080,43 @@ def run_export_output(
             stem += ".pdf"
         dst = dst_dir / stem
 
-        raw_candidates: List[str]
-        if append_files is not None:
+        raw_candidates: List[str] = []
+        if active_ws is not None:
+            ws_mats = [m for m in (active_ws.get("materials") or []) if m.get("path") and Path(str(m["path"])).exists()]
+            allowed_by_id = {
+                str(m.get("id")): str(Path(str(m["path"])).resolve())
+                for m in ws_mats
+                if m.get("id") and m.get("append_to_pdf")
+            }
+            allowed_by_path = {p.lower(): p for p in allowed_by_id.values()}
+            if not allowed_by_path:
+                allowed_by_path = {
+                    str(Path(str(m["path"])).resolve()).lower(): str(Path(str(m["path"])).resolve())
+                    for m in ws_mats
+                    if m.get("append_to_pdf")
+                }
+
+            if append_material_ids is not None:
+                for mid in append_material_ids:
+                    if str(mid) not in allowed_by_id:
+                        raise PermissionError(f"附件材料不属于当前工作区或未勾选追加至 PDF: {mid}")
+                    raw_candidates.append(allowed_by_id[str(mid)])
+            elif append_files is not None:
+                for f in append_files:
+                    if not f:
+                        continue
+                    fp = Path(f).expanduser().resolve()
+                    if str(fp).lower() not in allowed_by_path:
+                        raise PermissionError(f"拒绝导出跨工作区或未在当前工作区勾选附加的附件: {fp.name}")
+                    raw_candidates.append(allowed_by_path[str(fp).lower()])
+            else:
+                raw_candidates = [
+                    str(Path(str(m["path"])).resolve())
+                    for m in ws_mats
+                    if m.get("append_to_pdf")
+                ]
+        elif append_files is not None:
             raw_candidates = list(append_files)
-        elif active_ws is not None:
-            raw_candidates = [str(m.get("path") or "") for m in (active_ws.get("materials") or []) if m.get("append_to_pdf")]
-        else:
-            raw_candidates = []
 
         valid_appends: List[str] = []
         seen_app: set[str] = set()
@@ -2241,12 +2401,13 @@ def run_exp_approve_report(
     images_dir: Optional[str] = None,
     attachments: Optional[Sequence[str]] = None,
     paper: Optional[str] = None,
+    header: Optional[Dict[str, str]] = None,
     state_path: Optional[str] = None,
     workspace_dir: Optional[str] = None,
     workspace_id: Optional[str] = None,
     profile_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """最终手写渲染前的正式审核批准（生成完整 approval_manifest 与防竞态不可变快照）。"""
+    """最终手写渲染前的正式审核批准（生成完整 approval_manifest 与单锁防 TOCTOU 不可变快照）。"""
     from hwlab.experiment import ExperimentWorkflow
 
     profile = ProfileConfig.load(profile_path)
@@ -2278,6 +2439,10 @@ def run_exp_approve_report(
             paper_tpl = cand_tpl.resolve()
             break
 
+    eff_header = dict(profile.default_header)
+    if header:
+        eff_header.update({str(k): str(v) for k, v in header.items()})
+
     eff_ws_id = _resolve_workspace_for_path(profile, p, explicit_workspace_id=workspace_id)
     ws_atts, ws_raw_mats = _collect_workspace_approval_paths(
         profile,
@@ -2294,5 +2459,6 @@ def run_exp_approve_report(
         attachments=ws_atts if ws_atts else attachments,
         template_path=paper_tpl,
         raw_material_paths=ws_raw_mats if ws_raw_mats else None,
+        header=eff_header,
         strict_ui_approval=bool(profile.render.strict_ui_approval),
     )

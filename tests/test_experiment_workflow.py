@@ -301,7 +301,7 @@ def test_e2e_scene1_pendulum_outlier_discussion_reanalyze():
         assert "without_outliers" in out_issues[0]["evidence"]["comparison"]
 
         # 学生确认剔除异常点 -> 自动失效并触发重算
-        res_out = wf.resolve_issue(out_issues[0]["id"], decision="exclude", rationale="读表错1秒", resolved_by="user")
+        res_out = wf.resolve_issue(out_issues[0]["id"], decision="exclude", rationale="读表错1秒", operation_source="studio_ui")
         assert res_out["reanalyzed"] is True
         assert wf.state == "ANALYZE"
         g_val = res_out["summary"]["derived"][0]["value"]

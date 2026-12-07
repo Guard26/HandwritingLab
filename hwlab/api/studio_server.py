@@ -69,6 +69,7 @@ FULL_WRITE_TOOLS: FrozenSet[str] = frozenset(
         "hwlab_generate_sheet",
         "hwlab_extract_sheets",
         "hwlab_render_markdown",
+        "hwlab_preview_markdown",
         "hwlab_build_qa_sheet",
         "hwlab_repair_glyphs",
         "hwlab_analyze_experiment",

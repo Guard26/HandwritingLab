@@ -92,7 +92,7 @@ export class HwlabBridge {
     // 当作为 DeepSeek Harness 侧栏 iframe (http://127.0.0.1:8767) 或独立浏览器打开时，0ms 瞬连本地 HTTP + SSE
     if (inIframe && !isHttpHosted) {
       try {
-        const app = new App({ name: 'HandwritingLab Studio', version: '0.6.0' }, {});
+        const app = new App({ name: 'HandwritingLab Studio', version: '0.6.1' }, {});
         app.ontoolresult = (result: any) => {
           const sc = result?.structuredContent;
           if (sc && typeof sc === 'object') {

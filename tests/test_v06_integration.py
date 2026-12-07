@@ -629,3 +629,204 @@ def test_v06_sanitized_pdf_and_photo_e2e_four_labs():
             assert exp_pdf["total_pages"] == r_res["pages"] + 1
             assert len(exp_pdf["appended_files"]) == 1
             assert Path(exp_pdf["appended_files"][0]).name == f"{ws_name}_data_sheet.png"
+
+
+def test_v061_p0_gate_frozen_snapshot_header_and_isolation_guards():
+    """v0.6.1 专项回归：封死 P0 MCP 绕过、单锁冻结快照目录、header 审批锁、实时 approval_valid、无效 workspace 报错、附件强校验与 lan_capture 来源。"""
+    import inspect
+
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        prof = str(_make_isolated_profile(t))
+
+        # 1. 验证 MCP Schema 彻底移除 enforce_validation / require_approval，且 resolved_by 不再存在于内部 API
+        tools_list = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+        render_schema = next(item for item in tools_list if item["name"] == "hwlab_render_markdown")
+        props = render_schema["inputSchema"]["properties"]
+        assert "enforce_validation" not in props and "require_approval" not in props
+        assert any(item["name"] == "hwlab_preview_markdown" for item in tools_list)
+        assert "resolved_by" not in inspect.signature(IssueManager.resolve).parameters
+        assert "resolved_by" not in inspect.signature(ExperimentWorkflow.resolve_issue).parameters
+
+        # 2. 创建两个严格隔离的工作区 A / B 并测试无效 workspace_id 报错 + 跨工作区附件拦截
+        ws_a = run_create_workspace("波尔共振A", profile_path=prof)
+        ws_a_dir = Path(ws_a["workspace_dir"])
+        att_a1 = _make_sample_png(t / "att_a1.png", (245, 250, 255), "A1 Checked")
+        att_a2 = _make_sample_png(t / "att_a2.png", (245, 250, 255), "A2 Unchecked")
+        res_ma = run_manage_materials(action="add_paths", kind="raw_data", paths=[str(att_a1), str(att_a2)], workspace_id=ws_a["workspace_id"], profile_path=prof)
+        id_a1 = res_ma["materials"][0]["id"]
+        id_a2 = res_ma["materials"][1]["id"]
+        run_manage_materials(action="toggle_append", item_id=id_a2, append_to_pdf=False, workspace_id=ws_a["workspace_id"], profile_path=prof)
+
+        ws_b = run_create_workspace("迈克耳孙B", profile_path=prof)
+        att_b1 = _make_sample_png(t / "att_b1.png", (255, 245, 245), "B1 Other")
+        res_mb = run_manage_materials(action="add_paths", kind="raw_data", paths=[str(att_b1)], workspace_id=ws_b["workspace_id"], profile_path=prof)
+        id_b1 = res_mb["materials"][0]["id"]
+
+        for fn_call in (
+            lambda: run_studio_state(workspace_id="ws_invalid_999", profile_path=prof),
+            lambda: run_manage_materials(action="list", workspace_id="ws_invalid_999", profile_path=prof),
+        ):
+            try:
+                fn_call()
+                raise AssertionError("显式无效 workspace_id 不得回退全局 Session")
+            except ValueError:
+                pass
+
+        # 切回工作区 A 并跑通工作流（含一个异常点用于校验 lan_capture 来源）
+        run_manage_workspaces(action="switch", workspace_id=ws_a["workspace_id"], profile_path=prof)
+        state_p = ws_a_dir / "experiment_state.json"
+        md_p = ws_a_dir / "reports" / "pohl.md"
+        fig_dir = ws_a_dir / "figures"
+        spec = {
+            "title": "单摆",
+            "constants": {"pi": 3.141592653589793},
+            "measurements": [{"name": "摆长", "symbol": "L", "unit": "m", "values": [1.0, 1.002, 1.001, 1.003, 0.999], "instrument_error": 0.001}],
+            "derived": [{"name": "2L", "symbol": "D", "unit": "m", "expr": "2 * L"}],
+        }
+        wf = ExperimentWorkflow.load_or_create(state_p, spec=spec)
+        s_res = wf.run_analysis(out_json=ws_a_dir / "analysis_summary.json")
+        # 若有建议项则测试 lan_capture 独立来源盖章（不被转写为 mcp_agent）
+        sug = next((i for i in s_res["issues"] if i["severity"] == "suggestion"), None)
+        if sug:
+            r_lan = dispatch_tool(
+                "hwlab_exp_resolve_issue",
+                {"issue_id": sug["id"], "decision": "acknowledge", "rationale": "平板端已阅", "state_path": str(state_p)},
+                caller_source="lan_capture",
+            )
+            assert r_lan["issue"]["resolution"]["operation_source"] == "lan_capture"
+            assert r_lan["issue"]["resolution"]["decision_basis"] == "direct_user_lan"
+
+        wf = ExperimentWorkflow.load_or_create(state_p)
+        wf.run_plots(out_dir=fig_dir)
+        wf.build_draft(out_md=md_p, include_sections_1_to_3=False)
+        wf.run_validate(md_path=md_p, images_dir=fig_dir)
+
+        # 3. 验证 P0：即使 MCP 强行塞入 enforce_validation=False, require_approval=False 也绝对无法绕过审批！
+        try:
+            dispatch_tool(
+                "hwlab_render_markdown",
+                {
+                    "input_md": str(md_p),
+                    "output_pdf": str(ws_a_dir / "bypass.pdf"),
+                    "paper": "blank_a4",
+                    "no_gpu": True,
+                    "enforce_validation": False,
+                    "require_approval": False,
+                    "workspace_id": ws_a["workspace_id"],
+                    "profile": prof,
+                },
+                caller_source="mcp_agent",
+            )
+            raise AssertionError("MCP 不得通过参数绕过实验工作流审批闸门")
+        except ValueError:
+            pass
+
+        # 草稿预览专用通道可用且强制输出 *_draft_preview.pdf，带 is_draft_preview=True
+        prev_res = dispatch_tool(
+            "hwlab_preview_markdown",
+            {
+                "input_md": str(md_p),
+                "output_pdf": str(ws_a_dir / "preview_only.pdf"),
+                "paper": "blank_a4",
+                "no_gpu": True,
+                "profile": prof,
+            },
+            caller_source="mcp_agent",
+        )
+        assert prev_res["is_draft_preview"] is True
+        assert Path(prev_res["pdf_path"]).stem.endswith("_draft_preview")
+
+        # 4. 正式批准 -> 验证单锁覆盖式 .approved_snapshot/ 完整冻结 + 实时 approval_valid + header 锁
+        app_res = run_exp_approve_report(
+            operation_source="studio_ui",
+            md_path=str(md_p),
+            images_dir=str(fig_dir),
+            header={"title": "单摆实验", "student_id": "20260001"},
+            state_path=str(state_p),
+            workspace_id=ws_a["workspace_id"],
+            profile_path=prof,
+        )
+        assert app_res["approval_valid"] is True
+        snap_dir = Path(app_res["approval"]["snapshot_dir"])
+        assert (snap_dir / "report.md").exists()
+        assert (snap_dir / "attachments").exists()
+
+        # 改写原稿正文后，snapshot() 无需等渲染即刻反应 approval_valid=False！
+        orig_md = md_p.read_text(encoding="utf-8-sig")
+        md_p.write_text(orig_md + "\n<!-- external tamper -->\n", encoding="utf-8")
+        live_snap = ExperimentWorkflow.load_or_create(state_p).snapshot()
+        assert live_snap["approval_valid"] is False and live_snap["approval_stale_reason"]
+
+        # 恢复原稿重新批准 -> 修改页眉应被拦截；仅改 stroke_weight 样式参数应放行！
+        md_p.write_text(orig_md, encoding="utf-8")
+        run_exp_approve_report(
+            operation_source="studio_ui",
+            md_path=str(md_p),
+            images_dir=str(fig_dir),
+            header={"title": "单摆实验", "student_id": "20260001"},
+            state_path=str(state_p),
+            workspace_id=ws_a["workspace_id"],
+            profile_path=prof,
+        )
+        try:
+            run_render_markdown(
+                input_md=str(md_p),
+                output_pdf=str(ws_a_dir / "hdr_tamper.pdf"),
+                paper="blank_a4",
+                images_dir=str(fig_dir),
+                header_overrides={"title": "单摆实验", "student_id": "99999999"},
+                no_gpu=True,
+                workspace_id=ws_a["workspace_id"],
+                profile_path=prof,
+            )
+            raise AssertionError("修改已审批页眉字段必须被阻断")
+        except ValueError:
+            pass
+
+        # 篡改拦截后原批准已自动作废，须重新批准一次；随后仅改视觉粗细 stroke_weight=1.15 应正常放行！
+        run_exp_approve_report(
+            operation_source="studio_ui",
+            md_path=str(md_p),
+            images_dir=str(fig_dir),
+            header={"title": "单摆实验", "student_id": "20260001"},
+            state_path=str(state_p),
+            workspace_id=ws_a["workspace_id"],
+            profile_path=prof,
+        )
+        ok_pdf = run_render_markdown(
+            input_md=str(md_p),
+            output_pdf=str(ws_a_dir / "final_body.pdf"),
+            paper="blank_a4",
+            images_dir=str(fig_dir),
+            header_overrides={"title": "单摆实验", "student_id": "20260001"},
+            stroke_weight=1.15,
+            no_gpu=True,
+            no_preview=True,
+            qa_enabled=False,
+            workspace_id=ws_a["workspace_id"],
+            profile_path=prof,
+        )
+        assert Path(ok_pdf["pdf_path"]).exists()
+
+        # 5. 后端强校验导出附件归属（拒绝工作区 B 附件、未勾选 A2 与无效 ID）
+        for bad_call in (
+            lambda: run_export_output(src_pdf=ok_pdf["pdf_path"], append_files=[str(att_b1)], workspace_id=ws_a["workspace_id"], profile_path=prof),
+            lambda: run_export_output(src_pdf=ok_pdf["pdf_path"], append_files=[str(att_a2)], workspace_id=ws_a["workspace_id"], profile_path=prof),
+            lambda: run_export_output(src_pdf=ok_pdf["pdf_path"], append_material_ids=[id_b1], workspace_id=ws_a["workspace_id"], profile_path=prof),
+        ):
+            try:
+                bad_call()
+                raise AssertionError("后端必须拦截跨工作区或未勾选追加的导出附件")
+            except PermissionError:
+                pass
+
+        good_exp = run_export_output(
+            src_pdf=ok_pdf["pdf_path"],
+            filename="pohl_final_v061",
+            append_material_ids=[id_a1],
+            workspace_id=ws_a["workspace_id"],
+            profile_path=prof,
+        )
+        assert good_exp["appended_pages"] == 1 and Path(good_exp["appended_files"][0]).name == "att_a1.png"
+

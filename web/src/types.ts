@@ -101,6 +101,8 @@ export interface WorkflowStatusSummary {
   revision: number;
   can_render: boolean;
   approval_valid: boolean;
+  approval_stale_reason?: string | null;
+  approval_hash?: string | null;
   ready_for_final_pdf: boolean;
   issue_counts: Record<string, number>;
   issues: any[];
