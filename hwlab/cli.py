@@ -2,12 +2,15 @@
 HandwritingLab 命令行工具 (hwlab CLI — 薄交互壳，全部业务编排委托 hwlab.service)
 
 子命令体系：
-  hwlab doctor            — 环境、GPU、字体、权重与字库体检
+  hwlab bootstrap         — 一键零配置开箱引导（初始化 + 底模补齐 + 宿主自动配置 + 体检）
+  hwlab setup-models      — 自动拉取或导入 FontDiffuser 源码与底模权重
+  hwlab status            — 实时查看后台渲染/微调进度、速度与剩余时间
+  hwlab doctor            — 环境、全硬件(CUDA/XPU/MPS/CPU)、字体、权重与字库体检
   hwlab init              — 初始化本地隐私隔离区 local/ 与个人配置
   hwlab sheet generate    — 生成 150 / 300 / 300-delta 采字表及 --from-md / --chars 补充页
   hwlab sheet extract     — 自动纠偏切片并同步产出 chars_96 / chars_natural
   hwlab sheet coverage    — 基于 Unicode IDS 量化评估当前亲笔字库部件与结构覆盖率
-  hwlab train             — 启动 RTX bf16 防过拟合个人笔迹微调
+  hwlab train             — 启动全硬件自适应防过拟合个人笔迹微调
   hwlab render <md>       — Markdown + 图表一键输出多页手写 PDF（含 --qa 质检开关）
   hwlab qa sheet|repair   — 生成双列审字质检板 / 高 CFG 外科手术定向纠错
   hwlab workspace create  — 一键建立标准实验/文档工作区目录
@@ -40,6 +43,7 @@ from hwlab.service import (
     run_repair_glyphs,
     run_search_textbook,
     run_sheet_coverage,
+    run_status,
     run_train,
 )
 
@@ -62,18 +66,49 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if args.json:
         _emit_json(report)
         return 0
+    hw = report.get("hardware") or {}
     gpu = report["gpu"]
     m = report["models"]
     g = report["glyphs"]
     print(f"=== HandwritingLab v{report['version']} 环境体检 ===")
     print(f"项目根目录 : {report['project_root']}")
     print(f"当前配置   : {report['profile_path']}")
-    if gpu.get("available"):
-        print(f"GPU        : [OK] {gpu['name']} ({gpu['vram_gb']} GB, bf16={gpu.get('bf16_supported')})")
+    backend = hw.get("backend") or gpu.get("backend") or ("cuda" if gpu.get("available") else "cpu")
+    if backend == "cuda":
+        free_s = f", 可用 {hw['vram_free_gb']} GB" if hw.get("vram_free_gb") is not None else ""
+        print(
+            f"加速硬件   : [OK] CUDA · {gpu['name']} ({gpu['vram_gb']} GB{free_s}) | "
+            f"档位={hw.get('tier')} | 精度={hw.get('amp_dtype')} | 功耗={hw.get('power_mode', 'balanced')} | "
+            f"自动批={hw.get('recommended_infer_batch')} | 步数={hw.get('recommended_steps')} | 变体上限={hw.get('recommended_max_variants')}"
+        )
+    elif backend == "xpu":
+        vram_s = f" ({gpu['vram_gb']} GB)" if gpu.get("vram_gb") else ""
+        print(
+            f"加速硬件   : [OK] Intel XPU 核显/显卡 · {gpu.get('name')}{vram_s} | "
+            f"精度={hw.get('amp_dtype')} | 功耗={hw.get('power_mode', 'balanced')} | "
+            f"自动批={hw.get('recommended_infer_batch')} | 步数={hw.get('recommended_steps')}"
+        )
+    elif backend == "mps":
+        print(
+            f"加速硬件   : [OK] Apple Silicon MPS · {gpu.get('name')} | "
+            f"精度={hw.get('amp_dtype')} | 功耗={hw.get('power_mode', 'balanced')} | "
+            f"自动批={hw.get('recommended_infer_batch')} | 步数={hw.get('recommended_steps')}"
+        )
     else:
-        print("GPU        : [WARN] 未检测到 CUDA GPU（将仅使用 CPU / 既有缓存）")
-    print(f"底模仓库   : {'[OK]' if m['fontdiffuser_repo'] else '[MISS]'}")
-    print(f"个人权重   : {'[OK]' if m['personal_ckpt_ready'] else '[MISS]'} {m['personal_ckpt_dir']} ({m['personal_ckpt_mb']} MB)")
+        ram_s = f", RAM {hw['system_ram_gb']} GB" if hw.get("system_ram_gb") else ""
+        bf16_tag = "oneDNN bf16" if hw.get("cpu_bf16_fast") else "fp32"
+        print(
+            f"加速硬件   : [CPU/核显轻量模式] {hw.get('device_name', 'CPU')} "
+            f"(后台安全线程 {hw.get('safe_cpu_threads', '?')}/{hw.get('cpu_cores', '?')}{ram_s}) | "
+            f"精度={bf16_tag} | 自动 hybrid 亲笔直出 + 步数={hw.get('recommended_steps')} + 免微调开箱可用"
+        )
+        if hw.get("diagnostic_warning"):
+            print(f"  ⚠️ 诊断  : {hw['diagnostic_warning']}")
+        if hw.get("diagnostic_fix_cmd"):
+            print(f"  💡 修复  : {hw['diagnostic_fix_cmd']}")
+    print(f"底模引擎   : {'[OK] 已就绪' if m.get('base_models_ready') else '[MISS] 运行 hwlab setup-models 补齐'}")
+    p_tag = "[OK]" if m["personal_ckpt_ready"] else ("[零微调可用]" if m.get("zero_finetune_ready") else "[MISS]")
+    print(f"个人权重   : {p_tag} {m['personal_ckpt_dir']} ({m['personal_ckpt_mb']} MB)")
     print(f"亲笔字库   : {'[OK]' if g['natural_index_ready'] else '[MISS]'} {g['natural_unique_chars']} 字符 / {g['natural_compounds']} 复合角标")
     print(f"AI 缓存库  : {g['ai_cached_chars']} 个已缓存汉字")
     print(f"系统字体   : song={report['fonts']['song']} | kai={report['fonts']['kai']}")
@@ -140,9 +175,78 @@ def cmd_sheet_coverage(args: argparse.Namespace) -> int:
 
 
 def cmd_train(args: argparse.Namespace) -> int:
-    res = run_train(args.steps, args.batch_size, args.eval_every, args.save_all_steps, args.profile)
+    res = run_train(args.steps, args.batch_size, args.eval_every, args.save_all_steps, args.power_mode, args.profile)
     if args.json:
         _emit_json(res)
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    st = run_status(args.profile)
+    if args.json:
+        _emit_json(st)
+        return 0
+    if st.get("state") == "running":
+        print(
+            f"[Status] 运行中 ({st.get('task')}) | 进度 {st.get('done')}/{st.get('total')} ({st.get('pct')}%) | "
+            f"设备={st.get('device')} ({st.get('power_mode')}) | 预计剩余 {st.get('eta_seconds', '?')}s"
+        )
+    else:
+        print(f"[Status] {st.get('state', 'idle')} · {st.get('summary', '当前无活跃后台任务')}")
+    return 0
+
+
+def cmd_bootstrap(args: argparse.Namespace) -> int:
+    from hwlab.bootstrap import run_bootstrap
+
+    res = run_bootstrap(
+        apply_host=args.apply_host,
+        skip_models=args.skip_models,
+        ckpt_url=args.ckpt_url,
+        link_ckpt=args.link_ckpt,
+    )
+    if args.json:
+        _emit_json(res)
+        return 0
+    hw = res["hardware"]
+    bm = res["base_models"]
+    print(f"=== HandwritingLab 零配置开箱引导完成 ===")
+    print(f"项目目录   : {res['project_root']}")
+    print(f"硬件档位   : {hw['tier']} ({hw['device_name']}) | 精度={hw['amp_dtype']} | 功耗={hw['power_mode']} | 模式={hw['recommended_hanzi_mode']}")
+    print(f"底模状态   : {'[OK] 完整就绪' if bm['ready'] else '[待补齐] 缺失 ' + ','.join(bm['missing_modules'])}")
+    detected = [k for k, v in res["agent_hosts"]["hosts"].items() if v.get("detected")]
+    configured = [k for k, v in res["agent_hosts"]["hosts"].items() if v.get("configured")]
+    print(f"AI 宿主    : 检测到={detected or '无'} | 已接入={configured or '待注册(加 --apply-host 可自动写入)'}")
+    print("下一步建议 :")
+    for s in res["next_steps"]:
+        print(f"  - {s}")
+    return 0
+
+
+def cmd_setup_models(args: argparse.Namespace) -> int:
+    from hwlab.bootstrap import setup_base_models
+
+    res = setup_base_models(ckpt_url=args.ckpt_url, link_ckpt=args.link_ckpt, skip_download=args.check_only)
+    if args.json:
+        _emit_json(res)
+        return 0
+    if res["ready"]:
+        print(f"[SetupModels] ✅ FontDiffuser 源码与底模权重已 100% 就绪: {res['ckpt_dir']}")
+    else:
+        print(f"[SetupModels] ⚠️ 尚未就绪（缺失: {res['missing_modules']}）")
+        if res.get("manual_hint"):
+            print(f"  {res['manual_hint']}")
+    return 0
+
+
+def cmd_export_base_ckpt(args: argparse.Namespace) -> int:
+    from hwlab.bootstrap import export_compact_base_ckpt
+
+    res = export_compact_base_ckpt(out_zip=args.output)
+    if args.json:
+        _emit_json(res)
+    else:
+        print(f"[ExportBase] ✅ 已无损打包紧凑 bf16 底模包: {res['zip_path']} ({res['total_mb']} MB)")
     return 0
 
 
@@ -162,6 +266,7 @@ def cmd_render(args: argparse.Namespace) -> int:
         hanzi_mode=args.hanzi_mode,
         style_retrieval=args.style_retrieval,
         max_variants=args.max_variants,
+        power_mode=args.power_mode,
         em_body=args.em,
         line_step=args.line_step,
         dpi=args.dpi,
@@ -298,10 +403,35 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-V", "--version", action="version", version=f"hwlab {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_doc = sub.add_parser("doctor", help="体检 GPU、底模、个人权重、字库与字体环境")
+    p_doc = sub.add_parser("doctor", help="体检全硬件(CUDA/XPU/MPS/CPU)、底模、个人权重、字库与字体环境")
     p_doc.add_argument("--profile", type=str, default=None)
     p_doc.add_argument("--json", action="store_true")
     p_doc.set_defaults(func=cmd_doctor)
+
+    p_bs = sub.add_parser("bootstrap", help="一键零配置开箱引导（初始化 + 底模补齐 + 自动接入本机 AI 宿主）")
+    p_bs.add_argument("--apply-host", action="store_true", help="自动安全写入本机已安装的 Codex/Claude/Cursor/DSH 配置")
+    p_bs.add_argument("--skip-models", action="store_true", help="跳过自动联网下载底模")
+    p_bs.add_argument("--ckpt-url", type=str, default=None, help="自定义底模压缩包或目录下载地址")
+    p_bs.add_argument("--link-ckpt", type=str, default=None, help="从本机已有底模目录导入权重")
+    p_bs.add_argument("--json", action="store_true")
+    p_bs.set_defaults(func=cmd_bootstrap)
+
+    p_sm = sub.add_parser("setup-models", help="检测、拉取或导入 FontDiffuser 源码与基础底模权重")
+    p_sm.add_argument("--ckpt-url", type=str, default=None)
+    p_sm.add_argument("--link-ckpt", type=str, default=None)
+    p_sm.add_argument("--check-only", action="store_true")
+    p_sm.add_argument("--json", action="store_true")
+    p_sm.set_defaults(func=cmd_setup_models)
+
+    p_eb = sub.add_parser("export-base-ckpt", help="将本地 384MB .pth 底模压缩打包为 ~192MB bf16 safetensors zip（便于发 Release）")
+    p_eb.add_argument("-o", "--output", type=str, default=None)
+    p_eb.add_argument("--json", action="store_true")
+    p_eb.set_defaults(func=cmd_export_base_ckpt)
+
+    p_st_now = sub.add_parser("status", help="实时查看后台渲染或微调的进度、速度与预计剩余时间")
+    p_st_now.add_argument("--profile", type=str, default=None)
+    p_st_now.add_argument("--json", action="store_true")
+    p_st_now.set_defaults(func=cmd_status)
 
     p_init = sub.add_parser("init", help="初始化本地 local/ 目录与个人配置模板")
     p_init.add_argument("--force", action="store_true")
@@ -335,11 +465,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("--json", action="store_true")
     p_sc.set_defaults(func=cmd_sheet_coverage)
 
-    p_tr = sub.add_parser("train", help="使用个人手写样本微调 FontDiffuser（bf16 + safetensors）")
+    p_tr = sub.add_parser("train", help="使用个人手写样本微调 FontDiffuser（全硬件自适配 + 后台防卡顿）")
     p_tr.add_argument("--profile", type=str, default=None)
     p_tr.add_argument("--steps", type=int, default=600)
     p_tr.add_argument("--batch-size", type=int, default=8)
     p_tr.add_argument("--eval-every", type=int, default=150)
+    p_tr.add_argument("--power-mode", choices=["eco", "balanced", "turbo"], default=None)
     p_tr.add_argument("--save-all-steps", action="store_true")
     p_tr.add_argument("--json", action="store_true")
     p_tr.set_defaults(func=cmd_train)
@@ -355,9 +486,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_rd.add_argument("--start-page", type=int, default=1)
     p_rd.add_argument("--header", action="append", default=None)
     p_rd.add_argument("--stroke-weight", type=float, default=None)
-    p_rd.add_argument("--hanzi-mode", choices=["ai_only", "hybrid"], default=None)
+    p_rd.add_argument("--hanzi-mode", choices=["auto", "ai_only", "hybrid"], default=None)
     p_rd.add_argument("--style-retrieval", choices=["ids", "aspect"], default=None)
     p_rd.add_argument("--max-variants", type=int, default=None)
+    p_rd.add_argument("--power-mode", choices=["eco", "balanced", "turbo"], default=None)
     p_rd.add_argument("--em", type=float, default=None)
     p_rd.add_argument("--line-step", type=float, default=None)
     p_rd.add_argument("--dpi", type=float, default=None)

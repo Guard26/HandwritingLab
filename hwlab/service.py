@@ -21,6 +21,7 @@ import io
 import json
 import random
 import shutil
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -36,10 +37,112 @@ from hwlab.data.ingest import create_workspace, ingest_asset, inspect_image_hint
 from hwlab.data.template_gen import generate_templates
 from hwlab.data.textbook import TextbookStore
 from hwlab.glyph.pool import GlyphPool
-from hwlab.glyph.qa import build_qa_sheets, compute_skeleton_fidelity, repair_glyphs
-from hwlab.model.fontdiffuser_backend import render_content_char
+from hwlab.glyph.qa import FidelityScoreCache, build_qa_sheets, compute_skeleton_fidelity, repair_glyphs
+from hwlab.hardware import detect_hardware, resolve_max_variants
+from hwlab.model.fontdiffuser_backend import FontDiffuserBackend, render_content_char
 from hwlab.render.engine import HandwrittenReportEngine, collect_document_chars
 from hwlab.render.markdown_parser import parse_markdown
+from hwlab.runtime import RuntimeStatusTracker, get_power_policy
+
+
+# ===================== 常驻进程热模型缓存（Studio / MCP 免重复冷加载 + 空闲自动归还显存） =====================
+
+class _PersistentBackendPool:
+    """线程安全常驻模型缓存：连续渲染/框选修字免 3~5s 冷加载，空闲超时自动释放全部显存。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._enabled = False
+        self._idle_ttl = 300.0
+        self._key: Optional[Tuple[Any, ...]] = None
+        self._backend: Optional[FontDiffuserBackend] = None
+        self._timer: Optional[threading.Timer] = None
+
+    def configure(self, enabled: bool, idle_ttl_seconds: float = 300.0) -> None:
+        with self._lock:
+            self._enabled = bool(enabled)
+            self._idle_ttl = max(30.0, float(idle_ttl_seconds))
+            if not self._enabled:
+                self._release_locked()
+
+    def _cancel_timer_locked(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _arm_timer_locked(self) -> None:
+        self._cancel_timer_locked()
+        if not self._enabled or self._backend is None:
+            return
+        t = threading.Timer(self._idle_ttl, self.invalidate)
+        t.daemon = True
+        t.start()
+        self._timer = t
+
+    def _release_locked(self) -> None:
+        self._cancel_timer_locked()
+        if self._backend is not None:
+            try:
+                self._backend.close()
+            except Exception:
+                pass
+            self._backend = None
+            self._key = None
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._release_locked()
+
+    def acquire(self, profile: ProfileConfig) -> Tuple[Optional[FontDiffuserBackend], bool]:
+        """若常驻缓存已启用则返回 (shared_backend, True)，否则返回 (None, False)。"""
+        with self._lock:
+            if not self._enabled:
+                return None, False
+            self._cancel_timer_locked()
+            p = profile.paths
+            m = profile.model
+            # 校验个人权重文件 mtime，防止用户外部替换权重后读到旧模型
+            unet_st = p.personal_ckpt_dir / "unet.safetensors"
+            unet_pt = p.personal_ckpt_dir / "unet.pth"
+            ckpt_mtime = (
+                unet_st.stat().st_mtime_ns if unet_st.exists()
+                else (unet_pt.stat().st_mtime_ns if unet_pt.exists() else 0)
+            )
+            key = (
+                str(p.personal_ckpt_dir),
+                str(p.base_ckpt_dir),
+                ckpt_mtime,
+                m.resolution,
+                m.device,
+                m.precision,
+                m.use_bf16,
+            )
+            if self._backend is not None and self._key == key:
+                # 同步可能变化的轻量运行配置（如 steps / split_cfg / batch_size）
+                self._backend.cfg = m
+                return self._backend, True
+            self._release_locked()
+            be = FontDiffuserBackend(p, m)
+            self._backend = be
+            self._key = key
+            return be, True
+
+    def touch(self) -> None:
+        with self._lock:
+            self._arm_timer_locked()
+
+
+_BACKEND_POOL = _PersistentBackendPool()
+
+
+def enable_persistent_backend_cache(enabled: bool = True, idle_ttl_seconds: float = 300.0) -> None:
+    """在常驻服务（hwlab studio / hwlab mcp）启用或关闭热模型缓存。"""
+    _BACKEND_POOL.configure(enabled=enabled, idle_ttl_seconds=idle_ttl_seconds)
+
+
+def invalidate_backend_cache() -> None:
+    """立即卸载常驻热模型并释放显存（微调新权重后自动调用）。"""
+    _BACKEND_POOL.invalidate()
 
 
 def parse_repair_items(raw_items: Sequence[str]) -> List[Tuple[str, int]]:
@@ -67,29 +170,52 @@ def _dir_size_mb(d: Path) -> float:
     return round(sum(f.stat().st_size for f in d.rglob("*") if f.is_file()) / (1024 * 1024), 2)
 
 
+def run_status(profile_path: Optional[str] = None) -> Dict[str, Any]:
+    """读取当前后台渲染/微调任务的实时进度、耗时、ETA 与硬件档位。"""
+    profile = ProfileConfig.load(profile_path)
+    return RuntimeStatusTracker(profile.paths.runtime_status_path).read()
+
+
 def run_doctor(profile_path: Optional[str] = None) -> Dict[str, Any]:
     profile = ProfileConfig.load(profile_path)
     p = profile.paths
 
-    gpu_info: Dict[str, Any] = {"available": False, "name": None, "vram_gb": None}
-    try:
-        import torch
-        if torch.cuda.is_available():
-            props = torch.cuda.get_device_properties(0)
-            gpu_info = {
-                "available": True,
-                "name": torch.cuda.get_device_name(0),
-                "vram_gb": round(props.total_memory / (1024 ** 3), 2),
-                "bf16_supported": bool(torch.cuda.is_bf16_supported()),
-            }
-    except Exception as exc:
-        gpu_info["error"] = str(exc)
+    hw = detect_hardware(profile.model.device, profile.model.power_mode)
+    gpu_info: Dict[str, Any] = {
+        "available": hw.backend in ("cuda", "xpu", "mps"),
+        "backend": hw.backend,
+        "tier": hw.tier,
+        "name": hw.device_name if hw.backend in ("cuda", "xpu", "mps") else None,
+        "vram_gb": hw.vram_total_gb,
+        "vram_free_gb": hw.vram_free_gb,
+        "bf16_supported": hw.bf16_supported,
+        "fp16_supported": hw.fp16_supported,
+        "cpu_bf16_fast": hw.cpu_bf16_fast,
+        "amp_dtype": hw.amp_dtype,
+        "power_mode": hw.power_mode,
+        "safe_cpu_threads": hw.safe_cpu_threads,
+        "recommended_batch": hw.recommended_infer_batch,
+        "recommended_steps": hw.recommended_steps,
+        "recommended_max_variants": hw.recommended_max_variants,
+        "recommended_hanzi_mode": hw.recommended_hanzi_mode,
+        "recommend_zero_finetune": hw.recommend_zero_finetune,
+        "diagnostic_warning": hw.diagnostic_warning,
+        "diagnostic_fix_cmd": hw.diagnostic_fix_cmd,
+    }
 
     has_personal = (
         (p.personal_ckpt_dir / "unet.safetensors").exists()
         or (p.personal_ckpt_dir / "unet.pth").exists()
     )
-    has_base_ce = (p.base_ckpt_dir / "content_encoder.pth").exists()
+    has_base_ce = (
+        (p.base_ckpt_dir / "content_encoder.safetensors").exists()
+        or (p.base_ckpt_dir / "content_encoder.pth").exists()
+    )
+    has_base_all = (
+        has_base_ce
+        and ((p.base_ckpt_dir / "unet.safetensors").exists() or (p.base_ckpt_dir / "unet.pth").exists())
+        and ((p.base_ckpt_dir / "style_encoder.safetensors").exists() or (p.base_ckpt_dir / "style_encoder.pth").exists())
+    )
 
     nat_chars, nat_compounds = 0, 0
     if p.natural_index_path.exists():
@@ -114,12 +240,15 @@ def run_doctor(profile_path: Optional[str] = None) -> Dict[str, Any]:
         "version": __version__,
         "project_root": str(profile.project_root),
         "profile_path": str(profile.profile_path),
+        "hardware": hw.to_dict(),
         "gpu": gpu_info,
         "fonts": {k: find_system_font_path(k) for k in ("song", "sans", "sans_bold", "kai")},
         "models": {
             "fontdiffuser_repo": p.fontdiffuser_dir.exists(),
             "base_content_encoder": has_base_ce,
+            "base_models_ready": bool(p.fontdiffuser_dir.exists() and has_base_all),
             "personal_ckpt_ready": has_personal,
+            "zero_finetune_ready": bool(p.fontdiffuser_dir.exists() and has_base_all and nat_chars >= 1),
             "personal_ckpt_dir": str(p.personal_ckpt_dir),
             "personal_ckpt_mb": _dir_size_mb(p.personal_ckpt_dir),
         },
@@ -244,11 +373,16 @@ def run_train(
     batch_size: int = 8,
     eval_every: int = 150,
     save_all_steps: bool = False,
+    power_mode: Optional[str] = None,
     profile_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     from hwlab.model.trainer import finetune_personal_model
 
     profile = ProfileConfig.load(profile_path)
+    if power_mode:
+        profile.model.power_mode = power_mode
+    # 训练前先释放可能常驻的推理模型，把全部显存让给微调训练
+    invalidate_backend_cache()
     out_ckpt = finetune_personal_model(
         paths=profile.paths,
         model_cfg=profile.model,
@@ -257,6 +391,7 @@ def run_train(
         eval_every=eval_every,
         save_all_steps=save_all_steps,
     )
+    invalidate_backend_cache()
     return {"ckpt_dir": str(out_ckpt), "steps": steps}
 
 
@@ -274,6 +409,7 @@ def run_render_markdown(
     hanzi_mode: Optional[str] = None,
     style_retrieval: Optional[str] = None,
     max_variants: Optional[int] = None,
+    power_mode: Optional[str] = None,
     em_body: Optional[float] = None,
     line_step: Optional[float] = None,
     dpi: Optional[float] = None,
@@ -319,43 +455,49 @@ def run_render_markdown(
         profile.model.style_retrieval = style_retrieval
     if max_variants is not None:
         profile.model.max_variants = max(1, int(max_variants))
+    if power_mode:
+        profile.model.power_mode = power_mode
 
     random.seed(seed if seed is not None else profile.render.seed)
     sw = float(stroke_weight if stroke_weight is not None else profile.render.stroke_weight)
-    pool = GlyphPool(profile.paths, profile.model, stroke_weight=sw)
+    shared_be, is_shared = _BACKEND_POOL.acquire(profile) if not no_gpu else (None, False)
+    pool = GlyphPool(profile.paths, profile.model, stroke_weight=sw, backend=shared_be)
 
     all_chars = collect_document_chars(blocks, header_info)
     gpu_stats: Dict[str, Any] = {"generated_chars": 0, "generated_images": 0, "gpu_seconds": 0.0}
-    if not no_gpu:
-        gpu_stats = pool.pregenerate_missing(all_chars)
+    try:
+        if not no_gpu:
+            gpu_stats = pool.pregenerate_missing(all_chars)
 
-    t_cpu0 = time.perf_counter()
-    engine = HandwrittenReportEngine(
-        pool=pool,
-        paper_cfg=paper_cfg,
-        header_info=header_info,
-        start_page_num=start_page,
-        em_body=em_body,
-        line_step=line_step,
-    )
-    engine.render_blocks(blocks)
-    cpu_layout_sec = round(time.perf_counter() - t_cpu0, 3)
+        t_cpu0 = time.perf_counter()
+        engine = HandwrittenReportEngine(
+            pool=pool,
+            paper_cfg=paper_cfg,
+            header_info=header_info,
+            start_page_num=start_page,
+            em_body=em_body,
+            line_step=line_step,
+        )
+        engine.render_blocks(blocks)
+        cpu_layout_sec = round(time.perf_counter() - t_cpu0, 3)
 
-    out_pdf_p = Path(output_pdf).resolve() if output_pdf else (profile.paths.output_dir / f"{md_path.stem}_手写版.pdf")
-    prev_p = None if no_preview else (Path(preview_dir).resolve() if preview_dir else (out_pdf_p.parent / f"{out_pdf_p.stem}_pages"))
-    eff_dpi = float(dpi if dpi is not None else profile.render.dpi)
-    eff_q = int(jpeg_quality if jpeg_quality is not None else profile.render.jpeg_quality)
+        out_pdf_p = Path(output_pdf).resolve() if output_pdf else (profile.paths.output_dir / f"{md_path.stem}_手写版.pdf")
+        prev_p = None if no_preview else (Path(preview_dir).resolve() if preview_dir else (out_pdf_p.parent / f"{out_pdf_p.stem}_pages"))
+        eff_dpi = float(dpi if dpi is not None else profile.render.dpi)
+        eff_q = int(jpeg_quality if jpeg_quality is not None else profile.render.jpeg_quality)
 
-    save_info = engine.save(out_pdf_p, preview_dir=prev_p, dpi=eff_dpi, jpeg_quality=eff_q)
+        save_info = engine.save(out_pdf_p, preview_dir=prev_p, dpi=eff_dpi, jpeg_quality=eff_q)
 
-    qa_on = profile.render.qa_enabled if qa_enabled is None else bool(qa_enabled)
-    qa_info = None
-    if qa_on:
-        qa_out = Path(qa_dir).resolve() if qa_dir else (out_pdf_p.parent / f"{out_pdf_p.stem}_qa")
-        qa_info = build_qa_sheets(pool, all_chars, out_dir=qa_out)
-
-    if pool.backend is not None:
-        pool.backend.close()
+        qa_on = profile.render.qa_enabled if qa_enabled is None else bool(qa_enabled)
+        qa_info = None
+        if qa_on:
+            qa_out = Path(qa_dir).resolve() if qa_dir else (out_pdf_p.parent / f"{out_pdf_p.stem}_qa")
+            qa_info = build_qa_sheets(pool, all_chars, out_dir=qa_out)
+    finally:
+        if is_shared:
+            _BACKEND_POOL.touch()
+        elif pool.backend is not None:
+            pool.backend.close()
 
     res = {
         **save_info,
@@ -405,19 +547,24 @@ def run_repair_glyphs(
     profile_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     profile = ProfileConfig.load(profile_path)
-    pool = GlyphPool(profile.paths, profile.model, stroke_weight=profile.render.stroke_weight)
+    shared_be, is_shared = _BACKEND_POOL.acquire(profile)
+    pool = GlyphPool(profile.paths, profile.model, stroke_weight=profile.render.stroke_weight, backend=shared_be)
     targets = parse_repair_items(items)
     cmp_p = Path(compare_out).resolve() if compare_out else (profile.paths.output_dir / "qa_sheets" / "repair_before_after.png")
-    res = repair_glyphs(
-        pool,
-        targets,
-        cfg_boost=cfg_boost,
-        num_candidates=num_candidates,
-        warp_strength=warp_strength,
-        out_compare_path=cmp_p,
-    )
-    if pool.backend is not None:
-        pool.backend.close()
+    try:
+        res = repair_glyphs(
+            pool,
+            targets,
+            cfg_boost=cfg_boost,
+            num_candidates=num_candidates,
+            warp_strength=warp_strength,
+            out_compare_path=cmp_p,
+        )
+    finally:
+        if is_shared:
+            _BACKEND_POOL.touch()
+        elif pool.backend is not None:
+            pool.backend.close()
     return res
 
 
@@ -613,7 +760,11 @@ def run_studio_state(
             "stroke_weight": profile.render.stroke_weight,
             "hanzi_mode": profile.model.hanzi_mode,
             "style_retrieval": profile.model.style_retrieval,
-            "max_variants": profile.model.max_variants,
+            "max_variants": (
+                profile.model.max_variants
+                if profile.model.max_variants > 0
+                else int(doctor.get("gpu", {}).get("recommended_max_variants", 3))
+            ),
             "qa_enabled": profile.render.qa_enabled,
         },
         "textbooks": books,
@@ -982,7 +1133,7 @@ def _compute_page_fidelity_map(
     boxes: Sequence[Dict[str, Any]],
     suspect_threshold: float = 0.42,
 ) -> Dict[str, Dict[str, Any]]:
-    """计算本页出现过的唯一 AI 汉字骨架保真分（去重后 < 40 ms）。"""
+    """计算本页出现过的唯一 AI 汉字骨架保真分（命中持久化缓存后翻页 < 2 ms）。"""
     uniq_keys = list(dict.fromkeys((b["ch"], int(b.get("v", 1))) for b in boxes if b.get("src") == "ai" and int(b.get("v", 0)) >= 1))
     if not uniq_keys:
         return {}
@@ -991,6 +1142,7 @@ def _compute_page_fidelity_map(
     except Exception:
         return {}
 
+    fid_cache = FidelityScoreCache(profile.paths.glyph_cache_dir)
     fmap: Dict[str, Dict[str, Any]] = {}
     for ch, v_idx in uniq_keys:
         ai_list = pool.ai_cache.get(ch, [])
@@ -999,8 +1151,7 @@ def _compute_page_fidelity_map(
         it = ai_list[min(v_idx - 1, len(ai_list) - 1)]
         try:
             p = pool._resolve_asset(it["file"], pool.paths.glyph_cache_dir)
-            gray = pool._load_gray(p)
-            fid = compute_skeleton_fidelity(gray, ch)
+            fid = fid_cache.get_or_compute(p, ch, pool._load_gray)
             fmap[f"{ch}:{v_idx}"] = {
                 "score": fid["score"],
                 "recall": fid["recall"],
@@ -1008,6 +1159,7 @@ def _compute_page_fidelity_map(
             }
         except Exception:
             continue
+    fid_cache.save_if_dirty()
     return fmap
 
 

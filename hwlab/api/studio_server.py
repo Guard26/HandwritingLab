@@ -25,9 +25,11 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from hwlab import __version__
 from hwlab.api.mcp_server import dispatch_tool, load_studio_html
 from hwlab.config import ProfileConfig
+from hwlab.service import enable_persistent_backend_cache
 
 
 def create_studio_app(profile_path: Optional[str] = None) -> FastAPI:
+    enable_persistent_backend_cache(True, idle_ttl_seconds=180.0)
     app = FastAPI(title="HandwritingLab Studio", version=__version__)
     app.add_middleware(
         CORSMiddleware,
@@ -56,7 +58,13 @@ def create_studio_app(profile_path: Optional[str] = None) -> FastAPI:
         if profile_path and "profile" not in body:
             body["profile"] = profile_path
 
-        heavy = tool_name in ("hwlab_render_markdown", "hwlab_repair_glyphs", "hwlab_extract_sheets", "hwlab_build_qa_sheet")
+        heavy = tool_name in (
+            "hwlab_render_markdown",
+            "hwlab_repair_glyphs",
+            "hwlab_extract_sheets",
+            "hwlab_build_qa_sheet",
+            "hwlab_app_train",
+        )
 
         def _run() -> Dict[str, Any]:
             if heavy:

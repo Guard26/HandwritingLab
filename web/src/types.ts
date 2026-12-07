@@ -8,9 +8,19 @@ export interface DoctorInfo {
   profile_path: string;
   gpu: {
     available: boolean;
+    backend?: string;
+    tier?: string;
     name?: string | null;
     vram_gb?: number | null;
+    vram_free_gb?: number | null;
     bf16_supported?: boolean;
+    fp16_supported?: boolean;
+    amp_dtype?: string;
+    recommended_batch?: number;
+    recommended_steps?: number;
+    recommended_max_variants?: number;
+    diagnostic_warning?: string | null;
+    diagnostic_fix_cmd?: string | null;
   };
   models: {
     fontdiffuser_repo: boolean;

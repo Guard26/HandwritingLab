@@ -1,12 +1,36 @@
-# HandwritingLab (`v0.3.0-beta.1`)
+# HandwritingLab
 
-> **个人手写笔迹数字化、小样本扩散微调、物理实验全流程自动化与跨平台交互式手写画布（零 TeX Live 依赖）。**
+> **个人手写笔迹数字化、小样本扩散微调、物理实验全流程自动化与跨平台交互式手写画布（零 TeX Live、全硬件自适应）。**
 
-HandwritingLab 让你只需亲笔书写 **150~300 个科学精选汉字**，即可在本地消费级显卡上 1–2 分钟微调出仅 **`189 MB`** 的个人专属手写模型；配合 **AI Agent 插件（MCP / MCP App）** 或 **独立浏览器画布（`hwlab studio`）**，将 Markdown 报告、LaTeX 复杂数学公式与 300 DPI 数据图表，一键排版为逼真自然、同字零重复的多页 A4 手写 PDF（并支持末尾自动附原始实验记录）。
+HandwritingLab 让你只需亲笔书写 **150~300 个科学精选汉字**，即可在本地电脑微调出仅 **`189 MB`** 的个人专属手写模型；配合 **AI Agent 插件（MCP / MCP App / DeepSeek Harness）** 或 **独立浏览器画布（`hwlab studio`）**，将 Markdown 报告、LaTeX 复杂数学公式与 300 DPI 数据图表，一键排版为逼真自然、同字零重复的多页 A4 手写 PDF（并支持末尾自动附原始实验记录）。
+
+### 🤖 一句话发给任意 AI Agent，零配置自动装完开箱即用
+
+直接把本仓库地址发给 **Codex CLI / DeepSeek Harness / Antigravity / Claude Code / Cursor**，说一句：
+> **「帮我克隆并安装配置好 HandwritingLab：`https://github.com/Guard26/HandwritingLab.git`」**
+
+Agent 会自动读取 [AGENTS.md](AGENTS.md) 并运行一键部署脚本，全自动完成：
+1. **硬件全自动匹配**：自动识别 **NVIDIA 显卡**（按驱动匹配 `cu128/124/121/118`）、**Intel Arc / Core Ultra 核显**（原生 PyTorch `xpu`）、**Apple Silicon**（`mps`）或 **AMD/旧核显与纯 CPU 轻薄本**（轻量化 `cpu`）；
+2. **开箱零微调直出**：无独显/核显轻薄本免去漫长训练，写 20~150 个字即可用 **Zero-Finetune Few-Shot + 亲笔高频直出 (`hybrid`)** 秒开箱；
+3. **后台礼让绝不卡日常使用**：默认启用操作系统级 `BELOW_NORMAL` 低优先级 + 55% CPU 线程上限 + 1.5 GB 显存安全垫 + 3 分钟空闲自动释放 100% 显存（还支持 `--power-mode eco` 静音边看网课边渲染）。
+
+### 🖥️ 全机型自适应矩阵（含核显与纯 CPU，无需手动调参）
+
+内置 `hwlab/hardware.py` + `hwlab/runtime.py` + 28 层原生 SDPA + 特征缓存 + `UNet-NHWC` + 区间 CFG (`0.65`) + OOM 自动降批护栏：
+
+| 硬件环境 | 自动加速与精度 | 自动批 / 峰值显存 | 默认模式 / 步数 | 日常使用影响 |
+| :--- | :---: | :---: | :---: | :--- |
+| **NVIDIA 2~4 GB 老卡**（GTX 1650 等） | CUDA `fp16` | `B=4`（仅 **~0.56 GB**） | `ai_only` / 12 步 / 2 变体 | 后台低优先级，零掉帧 |
+| **NVIDIA 6 GB 笔记本**（RTX 3050/4050） | CUDA `bf16/fp16` | `B=12`（仅 **~0.98 GB**） | `ai_only` / 12 步 / 2 变体 | 后台低优先级，微调自动 4×2 梯度累积 |
+| **NVIDIA 8 GB 笔记本**（RTX 4060/5060） | CUDA `bf16` | `B=16`（仅 **~1.17 GB**） | `ai_only` / 12 步 / 3 变体 | 仅占 14% 显存，绝不触碰共享内存换页 |
+| **NVIDIA 12 GB+ 显卡**（RTX 3060 12G / 4070+） | CUDA `bf16` | `B=24`（仅 **~1.21 GB**） | `ai_only` / 12 步 / 4 变体 | 全速且空闲 3 分钟自动归还显存 |
+| **Intel Arc / Core Ultra 核显** | 原生 **XPU** `bf16/fp16` | `B=8~12` | `ai_only` / 10 步 / 2 变体 | 自动桥接缺失算子，免装 CUDA |
+| **Apple Silicon 核显**（M1–M4） | 原生 **MPS** `fp16` | `B=8~12` | `ai_only` / 10 步 / 2 变体 | 自动桥接缺失算子 |
+| **AMD/旧 Intel 核显 & 纯 CPU 轻薄本** | **oneDNN `bf16`**（40ms 实测自适应） | `B=4`（仅占 ~55% 线程） | **`hybrid` 亲笔直出** / 8 步 / 1 变体 + **零微调开箱** | `BELOW_NORMAL` 后台礼让，边刷网页/看网课丝滑不卡 |
 
 ---
 
-## ✨ 核心特性（v0.3.0-beta.1）
+## ✨ 核心特性
 
 - **✍️ 在线压感手写采字板（支持电脑数位板 & 局域网平板直写）**：打开 `hwlab studio --host 0.0.0.0`，用 iPad / 平板浏览器直接拿 Apple Pencil / 触控笔在米字格里写字，实时入库 `chars_96 / chars_natural`，彻底告别 OneNote 中转；也保留传统采字表拍照自动透视切片。
 - **🧠 Unicode IDS 科学采字与结构感知检索**：内置 7,262 字离线部件拆解库，Greedy Set-Cover 最优 300 字表达成 **94.2% 加权部件覆盖 + 12/12 汉字结构**；推理期按共享偏旁自动挑选亲笔参考字，大幅降低冷门字翻车率。
@@ -20,23 +44,30 @@ HandwritingLab 让你只需亲笔书写 **150~300 个科学精选汉字**，即�
 
 ---
 
-## 🚀 快速开始（Windows）
+## 🚀 快速开始（Windows / macOS / Linux）
 
 ### 1. 准备官方底模
-将开源 [FontDiffuser](https://github.com/yeungchenwa/FontDiffuser) 源码及预训练权重放置于项目根目录 `FontDiffuser/`（如使用已预置底模的 Beta 测试包，此步可跳过）。
+将开源 [FontDiffuser](https://github.com/yeungchenwa/FontDiffuser) 源码及预训练权重放置于项目根目录 `FontDiffuser/`（如使用已预置底模的测试包，此步可跳过）。
 
-### 2. 一键安装环境（零 TeX Live、零 Node.js）
-```powershell
-powershell -ExecutionPolicy Bypass -File .\setup_windows.ps1
-```
-脚本会自动创建 `.venv`、安装 PyTorch CUDA 与全套绘图/画布依赖、初始化 `local/profile.yaml`，并在 `local/mcp_ready/` 自动生成已填好本机路径的 **Antigravity / Codex / DeepSeek** MCP 配置文件。
+### 2. 一键安装环境（零 TeX Live、零 Node.js、自动匹配显卡/驱动）
+
+- **Windows（PowerShell）**：
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\setup_windows.ps1
+  ```
+  脚本会自动探测本机 `nvidia-smi` 驱动支持的 CUDA 版本，精准匹配 `cu128 / cu124 / cu121 / cu118`（无 NVIDIA 显卡自动安装轻量化 CPU 版；也可传 `-CpuOnly` 或 `-CudaTag cu124` 手动指定），同时创建 `.venv`、初始化 `local/profile.yaml`，并在 `local/mcp_ready/` 与 `local/dsh_plugin_ready/` 生成已填好本机路径的 **Antigravity / Codex / DeepSeek Harness** 配置与插件。
+
+- **macOS（Apple Silicon MPS / Intel）与 Linux**：
+  ```bash
+  bash ./setup_unix.sh
+  ```
 
 ### 3. 录入你的手写数据并微调（两种方式任选）
 - **方式 A（推荐，在线压感直采）**：
   ```powershell
   .\.venv\Scripts\hwlab.exe studio --host 0.0.0.0 --port 8767
   ```
-  在电脑浏览器打开 `http://127.0.0.1:8767`（或同 Wi-Fi 下用 iPad/平板打开 `http://<电脑IP>:8767`）→ 点左侧 **「✍️ 在线采字」** 写完基础 150 字（或最优 300 字）→ 点右侧 **「启动本地 GPU 个人模型微调」**（RTX 显卡约 1–2 分钟）。
+  在电脑浏览器打开 `http://127.0.0.1:8767`（或同 Wi-Fi 下用 iPad/平板打开 `http://<电脑IP>:8767`）→ 点左侧 **「✍️ 在线采字」** 写完基础 150 字（或最优 300 字）→ 点右侧 **「启动本地个人模型微调」**（按显卡显存自动适配混合精度与梯度累积，主流 GPU 约 1–3 分钟）。
 - **方式 B（传统平板采字表流）**：
   ```powershell
   .\.venv\Scripts\hwlab.exe sheet generate --preset 150
@@ -57,21 +88,24 @@ powershell -ExecutionPolicy Bypass -File .\setup_windows.ps1
 ```text
 HandwritingLab/
 ├── hwlab/                  # 核心无头 Python 包（5 层无环 DAG）
-│   ├── config.py           # 跨平台字体与配置模型
+│   ├── config.py           # 跨平台字体与自适应配置模型
+│   ├── hardware.py         # 跨硬件探测与自适配引擎（NVIDIA 全系/MPS/CPU + 驱动诊断）
 │   ├── data/               # Unicode IDS 引擎、采字表、透视切片、图片版教材切图、资产归档
-│   ├── model/              # FontDiffuser 扩散推理与 bf16 safetensors 微调
-│   ├── glyph/              # 忠实原笔触校准、多变体洗牌池、视觉质检与高 CFG 修字
-│   ├── render/             # LaTeX 公式 AST、手绘符号、Markdown 解析与多页仿真纸排版
-│   ├── service.py          # 统一应用服务层（Single Source of Truth）
+│   ├── model/              # SDPA 加速扩散推理、特征缓存与全硬件梯度累积微调
+│   ├── glyph/              # 忠实原笔触校准、多变体洗牌池、保真度缓存与高 CFG 修字
+│   ├── render/             # LaTeX 公式 AST、手绘符号、Markdown 解析与多线程多页排版
+│   ├── service.py          # 统一应用服务层与常驻热模型缓存（空闲自动归还显存）
 │   ├── api/                # 标准 MCP Server (SEP-1865 MCP App) & FastAPI Studio 服务
 │   └── ui/studio.html      # 预编译单文件双通道交互画布（运行零 Node 依赖）
 ├── web/                    # 画布前端源码（React 19 + TypeScript + Vite Singlefile）
-├── configs/                # 通用纸张模板、示例配置与 MCP 模板（零个人隐私）
+├── plugins/                # 各平台原生图形插件（含 DeepSeek Harness Cordis 侧栏插件）
+├── configs/                # 通用纸张模板、自适应示例配置与 MCP 模板（零个人隐私）
 ├── skills/                 # 跨平台 Agent 技能包（物理实验全链路 & 手写审字）
-├── tests/                  # 自动化核心单元测试（15/15）
-├── setup_windows.ps1       # Windows 一键全链路安装脚本
+├── tests/                  # 自动化核心单元测试
+├── setup_windows.ps1       # Windows 全硬件自动匹配一键安装脚本
+├── setup_unix.sh           # macOS (MPS) / Linux (CUDA/CPU) 一键安装脚本
 ├── AGENTS.md               # 通用 Agent 自动执行规范
-├── TESTER_GUIDE.md         # 室友/内测用户快速上手指南
+├── TESTER_GUIDE.md         # 新手用户快速上手指南
 └── local/                  # [.gitignore 隔离] 个人隐私配置、亲笔字、权重、实验书与输出
 ```
 

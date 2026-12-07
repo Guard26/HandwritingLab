@@ -22,6 +22,13 @@ from PIL import Image, ImageDraw
 
 from hwlab.config import ModelConfig, PathsConfig, load_pil_font
 from hwlab.data.ids_engine import StructureAwareStyleSelector, get_default_ids_engine
+from hwlab.hardware import (
+    HardwareProfile,
+    detect_hardware,
+    resolve_hanzi_mode,
+    resolve_max_variants,
+)
+from hwlab.runtime import RuntimeStatusTracker, yield_for_desktop
 from hwlab.glyph.normalizer import (
     BASE_CORE_DARK,
     is_cjk,
@@ -124,6 +131,7 @@ class GlyphPool:
         self._variant_decks: Dict[str, List[int]] = {}
         self._last_drawn: Dict[str, int] = {}
         self._ids_selector: Optional[StructureAwareStyleSelector] = None
+        self._hw_profile: Optional[HardwareProfile] = getattr(backend, "hw", None) if backend is not None else None
         self.last_glyph_meta: Dict[str, object] = {}
 
     def invalidate_caches(self) -> None:
@@ -150,6 +158,8 @@ class GlyphPool:
     def _load_gray(self, path: Path) -> np.ndarray:
         key = str(path)
         if key not in self._raw_mem:
+            if len(self._raw_mem) > 4000:
+                self._raw_mem.clear()
             im = cv2.imdecode(np.fromfile(key, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
             if im is None:
                 raise IOError(f"OpenCV 无法读取灰度图像: {key}")
@@ -208,23 +218,40 @@ class GlyphPool:
         if sel is not None:
             return sel.select_style(target_ch, variant_idx, fallback_pool)
         return fallback_pool[(ord(target_ch) + variant_idx * 5) % len(fallback_pool)]
+    def _get_hw_profile(self) -> HardwareProfile:
+        if self._hw_profile is None:
+            if self.backend is not None and hasattr(self.backend, "hw"):
+                self._hw_profile = self.backend.hw  # type: ignore[attr-defined]
+            else:
+                self._hw_profile = detect_hardware(self.model_cfg.device, self.model_cfg.power_mode)
+        return self._hw_profile
+
+    def effective_hanzi_mode(self) -> str:
+        return resolve_hanzi_mode(self._get_hw_profile(), self.model_cfg.hanzi_mode)
+
+    def effective_max_variants(self) -> int:
+        min_v = max(1, int(self.model_cfg.min_variants))
+        raw_max = int(self.model_cfg.max_variants)
+        if raw_max <= 0:
+            return max(min_v, resolve_max_variants(self._get_hw_profile(), 0))
+        return max(min_v, raw_max)
+
     def _ensure_backend(self) -> FontGeneratorBackend:
         if self.backend is None:
-            self.backend = FontDiffuserBackend(self.paths, self.model_cfg)
+            self.backend = FontDiffuserBackend(self.paths, self.model_cfg, hw_profile=self._hw_profile)
         return self.backend
 
     def compute_variant_tasks(self, text_chars: Iterable[str]) -> Tuple[Counter, List[Tuple[str, int]]]:
         """
-        按需动态变体预算规划（兼顾零重复与极高 GPU 效率）：
-        - ai_only 模式：全部中文汉字走 AI 多变体生成，出现 cnt 次则目标变体数 = clamp(cnt, min_variants, max_variants)；
-          仅出现 1 次的字只算 1 变体（零算力浪费），出现 3 次的「雪」增量补齐至 3 变体（零重复）！
-        - hybrid 模式：亲笔汉字保留直出，仅缺失字与重复单一亲笔字按需补 AI 变体。
+        按需动态变体预算规划（兼顾零重复与全机型算力平衡）：
+        - ai_only 模式（GPU/XPU/MPS 默认）：全部中文汉字走 AI 多变体生成，出现 cnt 次则目标变体数 = clamp(cnt, min_variants, max_variants)；
+        - hybrid 模式（纯 CPU/未加速核显自动默认）：亲笔已写高频汉字零 AI 耗时直出，仅缺失长尾汉字按需补全，首篇算力锐减 ~65%！
         返回: (cjk_counts, [(ch, new_v_idx), ...])
         """
         counts = Counter(ch for ch in text_chars if is_cjk(ch))
-        mode = self.model_cfg.hanzi_mode
+        mode = self.effective_hanzi_mode()
         min_v = max(1, int(self.model_cfg.min_variants))
-        max_v = max(min_v, int(self.model_cfg.max_variants))
+        max_v = self.effective_max_variants()
         aug = bool(self.model_cfg.augment_repeated_natural)
 
         tasks: List[Tuple[str, int]] = []
@@ -252,83 +279,106 @@ class GlyphPool:
         augment_repeated_natural: Optional[bool] = None,
     ) -> Dict[str, object]:
         """
-        扁平化满载批量增量补字：
-        只对缓存变体数不足文档频次的汉字增量补全缺口变体，并打包成完整 batch_size=48 送入 GPU bf16，
-        同一汉字的不同变体强制分配不同风格参考字，从根源消灭同字雷同！
+        跨硬件安全分批增量补字：
+        只对缓存变体数不足文档频次的汉字增量补全缺口变体，按当前硬件实时可用显存自动决定安全批大小，
+        每批即时落盘支持断点续传，同一汉字的不同变体强制分配不同风格参考字！
         """
         if augment_repeated_natural is not None:
             self.model_cfg.augment_repeated_natural = augment_repeated_natural
 
         counts, tasks = self.compute_variant_tasks(text_chars)
         unique_gen_chars = len({ch for ch, _ in tasks})
+        eff_mode = self.effective_hanzi_mode()
+        eff_max_v = self.effective_max_variants()
         stats: Dict[str, object] = {
-            "hanzi_mode": self.model_cfg.hanzi_mode,
+            "hanzi_mode": eff_mode,
             "unique_cjk": len(counts),
             "generated_chars": unique_gen_chars,
             "generated_images": len(tasks),
+            "effective_max_variants": eff_max_v,
             "gpu_seconds": 0.0,
         }
         if not tasks:
-            print(f"[GlyphPool] ({self.model_cfg.hanzi_mode}) 全部 {len(counts)} 个汉字的防重变体均已命中本地缓存，跳过 GPU 补字！")
+            print(f"[GlyphPool] ({eff_mode}) 全部 {len(counts)} 个汉字的防重变体均已命中本地缓存，跳过补字！", flush=True)
             return stats
 
         backend = self._ensure_backend()
         style_refs = self._collect_style_refs()
-        n_refs = len(style_refs)
+        tracker = RuntimeStatusTracker(self.paths.runtime_status_path)
         print(
-            f"[GlyphPool] ({self.model_cfg.hanzi_mode}) 增量补全 {unique_gen_chars} 个汉字共 {len(tasks)} 张新变体 "
-            f"(上限 {self.model_cfg.max_variants} 变体/字)..."
+            f"[GlyphPool] ({eff_mode}) 增量补全 {unique_gen_chars} 个汉字共 {len(tasks)} 张新变体 "
+            f"(当前硬件档位上限 {eff_max_v} 变体/字, power={self.model_cfg.power_mode})...",
+            flush=True,
         )
         t0 = time.time()
 
-        # 分批增量生成 + 实时进度打印 + 每批即时落盘（支持中途打断断点续传，绝不白跑！）
+        # 分批增量生成 + 实时进度打印/落盘（支持中途打断断点续传与 hwlab status 查进度！）
         batch_chars = [ch for ch, _ in tasks]
         batch_styles = [self.pick_style_ref(ch, v_idx, style_refs) for ch, v_idx in tasks]
         batch_vseeds = [None if v_idx == 1 else (ord(ch) * 997 + v_idx * 7919) for ch, v_idx in tasks]
 
-        # 按后端安全显存批次切块，每算完一块立刻保存 PNG 与 cache_index.json
-        chunk_sz = max(1, int(getattr(backend, "_effective_batch_size", lambda: self.model_cfg.batch_size)()))
-        # 若后端尚未初始化，先触发加载以拿到真实显卡适配后的 chunk_sz
         if hasattr(backend, "_ensure_loaded"):
             backend._ensure_loaded()
-            chunk_sz = max(1, int(getattr(backend, "_effective_batch_size", lambda: self.model_cfg.batch_size)()))
+        chunk_sz = max(1, int(getattr(backend, "_effective_batch_size", lambda: max(1, self.model_cfg.batch_size or 8))()))
+        hw_now = self._get_hw_profile()
 
         total_n = len(tasks)
         base_seed = 2026 + len(self.ai_cache) * 13
-        for start in range(0, total_n, chunk_sz):
-            end = min(total_n, start + chunk_sz)
-            gen_imgs = backend.generate_batch(
-                chars=batch_chars[start:end],
-                style_image_paths=batch_styles[start:end],
-                seed=base_seed + start,
-                variant_seeds=batch_vseeds[start:end],
-            )
-            for (ch, v_idx), pil_im in zip(tasks[start:end], gen_imgs):
-                g = np.array(pil_im.convert("L"))
-                cropped = calibrate_ai_ink(g, target_dark=self.target_ink_dark)
-                fname = f"AI_U{ord(ch):04X}_v{v_idx}.png"
-                fpath = self.paths.glyph_cache_dir / fname
-                Image.fromarray(cropped).save(fpath)
-                self.ai_cache.setdefault(ch, []).append({
-                    "file": fname,
-                    "w": int(cropped.shape[1]),
-                    "h": int(cropped.shape[0]),
+        tracker.write({
+            "state": "running", "task": "generate_glyphs", "done": 0, "total": total_n, "pct": 0.0,
+            "device": hw_now.device, "tier": hw_now.tier, "power_mode": self.model_cfg.power_mode,
+        })
+        cursor = 0
+        try:
+            while cursor < total_n:
+                cur_chunk = max(1, int(getattr(backend, "_effective_batch_size", lambda: chunk_sz)()))
+                end = min(total_n, cursor + cur_chunk)
+                gen_imgs = backend.generate_batch(
+                    chars=batch_chars[cursor:end],
+                    style_image_paths=batch_styles[cursor:end],
+                    seed=base_seed + cursor,
+                    variant_seeds=batch_vseeds[cursor:end],
+                )
+                for (ch, v_idx), pil_im in zip(tasks[cursor:end], gen_imgs):
+                    g = np.array(pil_im.convert("L"))
+                    cropped = calibrate_ai_ink(g, target_dark=self.target_ink_dark)
+                    fname = f"AI_U{ord(ch):04X}_v{v_idx}.png"
+                    fpath = self.paths.glyph_cache_dir / fname
+                    Image.fromarray(cropped).save(fpath)
+                    self.ai_cache.setdefault(ch, []).append({
+                        "file": fname,
+                        "w": int(cropped.shape[1]),
+                        "h": int(cropped.shape[0]),
+                    })
+
+                for items in self.ai_cache.values():
+                    for it in items:
+                        it["file"] = Path(it["file"]).name
+                with open(self.cache_meta_path, "w", encoding="utf-8") as f:
+                    json.dump(self.ai_cache, f, ensure_ascii=False, indent=2)
+
+                cursor = end
+                elapsed = time.time() - t0
+                speed = elapsed / max(1, cursor)
+                eta = speed * (total_n - cursor)
+                tracker.write({
+                    "state": "running", "task": "generate_glyphs", "done": cursor, "total": total_n,
+                    "pct": round(cursor * 100.0 / total_n, 1),
+                    "speed_sec_per_item": round(speed, 3),
+                    "elapsed_seconds": round(elapsed, 1),
+                    "eta_seconds": round(eta, 0),
+                    "device": hw_now.device, "tier": hw_now.tier, "power_mode": self.model_cfg.power_mode,
                 })
-
-            for items in self.ai_cache.values():
-                for it in items:
-                    it["file"] = Path(it["file"]).name
-            with open(self.cache_meta_path, "w", encoding="utf-8") as f:
-                json.dump(self.ai_cache, f, ensure_ascii=False, indent=2)
-
-            elapsed = time.time() - t0
-            speed = elapsed / max(1, end)
-            eta = speed * (total_n - end)
-            print(
-                f"[GlyphPool] 补字进度 {end}/{total_n} ({end * 100.0 / total_n:.1f}%) · "
-                f"已耗时 {elapsed:.1f}s ({speed:.2f}s/张) · 预计剩余 {eta:.0f}s",
-                flush=True,
-            )
+                print(
+                    f"[GlyphPool] 补字进度 {cursor}/{total_n} ({cursor * 100.0 / total_n:.1f}%) · "
+                    f"已耗时 {elapsed:.1f}s ({speed:.2f}s/张) · 预计剩余 {eta:.0f}s",
+                    flush=True,
+                )
+                if cursor < total_n:
+                    yield_for_desktop(self.model_cfg.power_mode)
+        finally:
+            dt_end = round(time.time() - t0, 2)
+            tracker.mark_idle(f"已补全 {cursor}/{total_n} 张变体 ({dt_end}s)")
 
         self.invalidate_caches()
 
@@ -371,7 +421,8 @@ class GlyphPool:
 
         pool: List[Tuple[Path, bool]] = []
         # 汉字在 ai_only 模式下 100% 走 AI 多变体生成池（若尚未跑 GPU 则回退亲笔以防崩溃）
-        if is_cjk(mapped) and self.model_cfg.hanzi_mode == "ai_only":
+        eff_mode = self.effective_hanzi_mode()
+        if is_cjk(mapped) and eff_mode == "ai_only":
             if mapped in self.ai_cache:
                 for item in self.ai_cache[mapped]:
                     pool.append((self._resolve_asset(item["file"], self.paths.glyph_cache_dir), True))
@@ -470,14 +521,14 @@ class GlyphPool:
             if not advance_variant or len(pool) == 1:
                 idx = 0
             else:
-                prefer_nat = (not is_cjk(mapped) or self.model_cfg.hanzi_mode != "ai_only") and (mapped in self.natural_chars)
+                prefer_nat = (not is_cjk(mapped) or self.effective_hanzi_mode() != "ai_only") and (mapped in self.natural_chars)
                 idx = self._draw_variant_index(mapped, len(pool), prefer_first=prefer_nat)
 
             fpath, is_ai_flag = pool[idx]
             if advance_variant:
                 ai_v = 0
                 if is_ai_flag:
-                    nat_cnt = 0 if (is_cjk(mapped) and self.model_cfg.hanzi_mode == "ai_only") else len(self.natural_chars.get(mapped, []))
+                    nat_cnt = 0 if (is_cjk(mapped) and self.effective_hanzi_mode() == "ai_only") else len(self.natural_chars.get(mapped, []))
                     ai_v = max(1, idx - nat_cnt + 1)
                 self.last_glyph_meta = {
                     "char": ch,

@@ -472,7 +472,7 @@ export const RenderTab: React.FC<Props> = ({
           }}
         >
           <span>
-            💡 检测到本页有 <strong>{fallbackCount}</strong> 处新字（此前用了免 GPU 快速预览，暂以楷体占位）——不是你的字库不全，点右侧按钮用 RTX 5070 补齐即可全部转为你的手写！
+            💡 检测到本页有 <strong>{fallbackCount}</strong> 处新字（此前用了免补字快速预览，暂以楷体占位）——不是你的字库不全，点右侧按钮用本机 AI 引擎补齐即可全部转为你的手写！
           </span>
           <button className="btn sm primary" onClick={() => triggerRender(false)}>
             <Sparkles size={12} /> 立即 GPU 补齐全部新字

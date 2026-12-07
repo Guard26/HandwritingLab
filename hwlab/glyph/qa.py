@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -48,24 +49,31 @@ def _prepare_norm_mask(gray: np.ndarray, size: int = 96) -> np.ndarray:
     return canvas
 
 
+_FIDELITY_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+
+
+@lru_cache(maxsize=2048)
+def _cached_ref_mask_and_band(ch: str) -> Tuple[np.ndarray, np.ndarray, float]:
+    """缓存标准宋体二值掩码及膨胀容差带，避免对同一汉字重复渲染与形态学运算。"""
+    ref_gray = np.array(render_content_char(ch, size=96, variant_seed=None).convert("L"), dtype=np.uint8)
+    ref_m = _prepare_norm_mask(ref_gray, 96)
+    ref_band = cv2.dilate(ref_m, _FIDELITY_KERNEL, iterations=1)
+    return ref_m, ref_band, float(ref_m.sum())
+
+
 def compute_skeleton_fidelity(gen_gray: np.ndarray, ch: str) -> Dict[str, float]:
     """
     计算 AI 生成字相对于标准宋体参照字的软容忍骨架保真度（Chamfer-like 软重叠分）。
     允许手写自然的笔画微偏移（膨胀 3px 容差带），专门抓「缺偏旁 / 少笔画 / 粘成黑坨 / 空白」。
     返回: {"score": 0~1(越高越好), "recall": 参照覆盖率, "precision": 多余墨水率, "ink_ratio": 墨量比}
     """
-    ref_gray = np.array(render_content_char(ch, size=96, variant_seed=None).convert("L"), dtype=np.uint8)
-    ref_m = _prepare_norm_mask(ref_gray, 96)
+    ref_m, ref_band, ref_sum = _cached_ref_mask_and_band(ch)
     gen_m = _prepare_norm_mask(gen_gray, 96)
-
-    ref_sum = float(ref_m.sum())
     gen_sum = float(gen_m.sum())
     if ref_sum < 10 or gen_sum < 10:
         return {"score": 0.0, "recall": 0.0, "precision": 0.0, "ink_ratio": 0.0}
 
-    k_tol = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    ref_band = cv2.dilate(ref_m, k_tol, iterations=1)
-    gen_band = cv2.dilate(gen_m, k_tol, iterations=1)
+    gen_band = cv2.dilate(gen_m, _FIDELITY_KERNEL, iterations=1)
 
     # recall: 标准字骨架有多少被手写字覆盖到了（缺笔画/风→凡会掉分！）
     recall = float((ref_m & gen_band).sum()) / ref_sum
@@ -85,6 +93,54 @@ def compute_skeleton_fidelity(gen_gray: np.ndarray, ch: str) -> Dict[str, float]
         "precision": round(precision, 4),
         "ink_ratio": round(ink_ratio, 3),
     }
+
+
+class FidelityScoreCache:
+    """持久化骨架保真度缓存（glyph_cache/fidelity_cache.json），按 mtime_ns+size 自动校验失效，翻页 < 2ms。"""
+
+    def __init__(self, cache_dir: Path):
+        self.path = Path(cache_dir) / "fidelity_cache.json"
+        self._data: Dict[str, Dict[str, Any]] = {}
+        self._dirty = False
+        if self.path.exists():
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self._data = raw
+            except Exception:
+                self._data = {}
+
+    def get_or_compute(self, file_path: Path, ch: str, loader) -> Dict[str, float]:
+        try:
+            st = file_path.stat()
+            sig = f"{st.st_mtime_ns}:{st.st_size}:{ch}"
+        except OSError:
+            sig = ""
+        key = file_path.name
+        cached = self._data.get(key)
+        if sig and isinstance(cached, dict) and cached.get("sig") == sig:
+            return {
+                "score": float(cached["score"]),
+                "recall": float(cached["recall"]),
+                "precision": float(cached["precision"]),
+                "ink_ratio": float(cached.get("ink_ratio", 1.0)),
+            }
+        gray = loader(file_path)
+        fid = compute_skeleton_fidelity(gray, ch)
+        if sig:
+            self._data[key] = {"sig": sig, **fid}
+            self._dirty = True
+        return fid
+
+    def save_if_dirty(self) -> None:
+        if not self._dirty:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps(self._data, ensure_ascii=False), encoding="utf-8")
+            self._dirty = False
+        except Exception:
+            pass
 
 
 def _fit_tile(gray: np.ndarray, tile_sz: int = 92) -> Image.Image:
@@ -111,6 +167,7 @@ def build_qa_sheets(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     unique_cjk = list(dict.fromkeys(c for c in chars if is_cjk(c)))
+    fid_cache = FidelityScoreCache(pool.paths.glyph_cache_dir)
     entries: List[Dict[str, Any]] = []
     for ch in unique_cjk:
         ai_list = pool.ai_cache.get(ch, [])
@@ -118,8 +175,8 @@ def build_qa_sheets(
             continue
         for v_idx, it in enumerate(ai_list, 1):
             p = pool._resolve_asset(it["file"], pool.paths.glyph_cache_dir)
+            fid = fid_cache.get_or_compute(p, ch, pool._load_gray)
             gray = pool._load_gray(p)
-            fid = compute_skeleton_fidelity(gray, ch)
             entries.append({
                 "char": ch,
                 "variant": v_idx,
@@ -128,6 +185,7 @@ def build_qa_sheets(
                 **fid,
                 "flagged": fid["score"] < suspect_threshold,
             })
+    fid_cache.save_if_dirty()
 
     # 把程序初筛低分（最可疑）的排在最前面，方便 Agent 第一眼优先抓出坏字！
     entries.sort(key=lambda e: (not e["flagged"], e["score"]))
@@ -262,6 +320,7 @@ def repair_glyphs(
         variant_seeds=batch_vseeds,
         guidance_scale=cfg_boost,
         warp_strength=warp_strength,
+        cfg_cutoff_ratio=1.0,  # 外科手术修字全程满 CFG 死锁骨架
     )
     dt = round(time.time() - t0, 2)
 

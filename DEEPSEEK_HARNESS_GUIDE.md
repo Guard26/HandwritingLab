@@ -9,12 +9,12 @@
 
 ## 第一步：一键安装本地 Python 引擎（约 3–5 分钟，仅做一次）
 
-1. 把整个文件夹拷到 `D:` 盘（例如 `D:\HandwritingLab`）。
-2. 在文件夹内打开 PowerShell，执行：
+1. 将项目文件夹放到空间充足的目录（避免过深中文路径），在目录内打开 PowerShell 执行：
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\setup_windows.ps1
    ```
-3. 脚本会自动装好全部依赖，并在 `local/dsh_plugin_ready/` 生成**已自动填好你电脑真实路径**的 DeepSeek Harness 原生插件！
+   （macOS / Linux 运行 `bash ./setup_unix.sh`）
+2. 脚本会自动检测本机显卡与驱动 CUDA 版本并安装最匹配的 PyTorch（无独显自动走轻量化 CPU 档位，4~24 GB+ 显卡自动适配显存与精度），同时在 `local/dsh_plugin_ready/` 生成**已自动填好你电脑真实路径**的 DeepSeek Harness 原生插件！
 
 ---
 

@@ -1,11 +1,24 @@
-# HandwritingLab 物理实验全链路与个人手写自动执行规范（v0.3.0-beta.1）
+# HandwritingLab 物理实验全链路与个人手写自动执行规范
 
-> 本文件供接入本项目的任意 AI Agent（Codex CLI / DeepSeek Harness / Antigravity / Claude Code / Cursor）自动读取执行。用户无需重复编写提示词，丢入实验书/讲义与原始测量数据即可按以下标准端到端自动完成。
+> 本文件供接入本项目的任意 AI Agent（Codex CLI / DeepSeek Harness / Antigravity / Claude Code / Cursor）自动读取执行。
+
+## 0. Agent 收到项目地址后的零配置一键自动部署协议
+当用户把本仓库地址发给你要求“帮我安装/配置好 HandwritingLab”时，**全程自动完成，无需向用户询问显卡型号或显存参数**：
+1. 若尚未克隆则先 `git clone` 到空间充足的目录；
+2. Windows 运行 `powershell -ExecutionPolicy Bypass -File .\setup_windows.ps1`（macOS/Linux 运行 `bash ./setup_unix.sh`）：
+   - 自动识别 NVIDIA CUDA (`cu128/124/121/118`)、Intel Arc/Core Ultra 核显 (`xpu`)、Apple Silicon (`mps`) 或核显/CPU 轻量化档位；
+   - 自动执行 `hwlab bootstrap --apply-host` 完成 `local/` 初始化、底模检测补齐与本机已装 AI 宿主（Codex / Claude / Cursor / DeepSeek Harness）安全接入；
+3. 读取 `hwlab doctor --json`：
+   - 若底模未自动拉取成功（离线环境），告知用户用 `hwlab setup-models --link-ckpt <本地路径>` 导入；
+   - **全机型极速开箱策略**：
+     - 独立显卡 / Intel XPU / Apple MPS：录入 150~300 字后可微调 1~3 分钟（或直接先用零微调模式试用）；
+     - **核显/纯 CPU 轻薄本（`recommend_zero_finetune == true`）**：**严禁强迫用户在 CPU 上跑 600 步漫长训练！**直接引导用户录入 20~150 个亲笔字后启用**零微调 Few-Shot + `hybrid` 亲笔直出模式**立即出稿！
+4. 所有渲染与微调默认运行在 `power_mode="balanced"`（操作系统后台低优先级 + 安全 CPU 线程上限 + 显存安全垫），不会卡顿用户日常浏览器/视频/办公软件；若用户正在看网课或会议可传 `--power-mode eco`；长任务期间随时可调用 `hwlab_status` / `hwlab status` 汇报真实进度与 ETA。
 
 ## 1. 运行环境与零 TeX Live 铁律
 - **严禁依赖 TeX Live**：全流程 100% 纯 Python 实现，禁止调用 `xelatex` / `pdflatex`。
-- **优先复用项目虚拟环境**：统一使用项目根目录 `.venv/Scripts/python.exe` 与 `.venv/Scripts/hwlab.exe`（已集成 PyTorch CUDA、PyMuPDF、FastAPI、numpy/scipy/matplotlib/pandas/pypdf/python-pptx）。缺包时使用 `uv pip install` 自动安装。
-- **手写数据前置硬性检查**：渲染最终手写 PDF 前，必须先运行 `hwlab_doctor` / `hwlab doctor` 检查：若 `natural_unique_chars == 0` 或 `personal_ckpt_ready == false`，**必须硬性提醒用户先通过 `hwlab studio` 的「✍️ 在线采字」或采字表录入亲笔字并微调个人模型**，严禁静默输出全楷体假手写报告！
+- **优先复用项目虚拟环境**：统一使用项目根目录 `.venv` 中的 `python` 与 `hwlab`（Windows 为 `.venv/Scripts/`，macOS/Linux 为 `.venv/bin/`；自动适配本机 CUDA / Intel XPU / Apple MPS / CPU 硬件档位）。缺包时使用 `uv pip install` 自动安装。
+- **手写数据前置硬性检查**：渲染最终手写 PDF 前，必须先运行 `hwlab_doctor` / `hwlab doctor` 检查：若 `natural_unique_chars == 0`，**必须硬性提醒用户先通过 `hwlab studio` 的「✍️ 在线采字」或采字表录入亲笔字**，严禁静默输出全楷体假手写报告！若已有亲笔字且处于核显/CPU 轻薄本档位（`zero_finetune_ready == true`），可直接用零微调 Few-Shot 模式渲染个人风格报告。
 
 ## 2. 实验教材与混丢材料自动分拣
 - 若用户报出实验名但未给 PPT，优先调 `hwlab_textbook_search` 与 `hwlab_textbook_extract`（0.4s 切出图片版实验书原页 PNG）直接多模态视觉读取公式、电路图与思考题（零 OCR 乱码）；

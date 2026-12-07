@@ -1,20 +1,20 @@
-# HandwritingLab v0.3.0-beta.1 内测上手指南（舍友专享即拷版）
+# HandwritingLab 快速上手指南（全硬件开箱版）
 
-> **零 TeX Live · 零 Node.js · 零额外 API 账单（兼容 Codex / DeepSeek Harness / Antigravity / 网页 AI）**
+> **零 TeX Live · 零 Node.js · 零额外 API 账单 · 全硬件自动适配（2~24 GB+ NVIDIA / Apple Silicon MPS / 纯 CPU 笔记本）**
 > 后续版本升级均 100% 向下兼容 `local/` 目录，你今天写的手写数据**永远不需要重写**！
 
 ---
 
 ## 第一步：一键装环境（只需做一次，约 3–5 分钟）
 
-1. 把整份文件夹拷到你电脑的 `D:` 盘（例如 `D:\HandwritingLab`），避免放桌面或中文过深路径。
-2. 在文件夹内打开 PowerShell，执行一键安装脚本：
+1. 将项目文件夹放在任意空间充足、无过深中文路径的目录（例如 `HandwritingLab`）。
+2. 在文件夹内打开 PowerShell，执行一键安装脚本（macOS/Linux 运行 `bash ./setup_unix.sh`）：
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\setup_windows.ps1
    ```
-   - 有 NVIDIA 显卡（推荐）：直接运行上面命令即可自动装 CUDA 版 PyTorch；
-   - 无独立显卡（仅 CPU 体验排版）：加 `-CpuOnly` 参数。
-3. 看到末尾输出 `hwlab doctor` 体检绿灯且提示 `local/mcp_ready/` 已生成，即安装成功！
+   - 脚本会自动检测你的显卡型号与驱动 CUDA 版本，精准安装最匹配的 PyTorch（`cu128/cu124/cu121/cu118`）；
+   - 无 NVIDIA 独显会自动装轻量化 CPU 版（也可加 `-CpuOnly` 强制指定），且推理/微调参数全部自动适配你的显存，绝不卡爆内存。
+3. 看到末尾输出 `hwlab doctor` 体检报告且提示 `local/mcp_ready/` 已生成，即安装成功！
 
 ---
 

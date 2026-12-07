@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -648,10 +650,15 @@ class HandwrittenReportEngine:
         if preview_dir is not None:
             preview_dir = Path(preview_dir)
             preview_dir.mkdir(parents=True, exist_ok=True)
-            for idx, im in enumerate(pil_pages, 1):
-                p = preview_dir / f"page_{idx:02d}.png"
-                im.save(str(p))
-                preview_paths.append(str(p))
+            tasks_save = [(preview_dir / f"page_{idx:02d}.png", im) for idx, im in enumerate(pil_pages, 1)]
+            if len(tasks_save) > 1:
+                workers = min(len(tasks_save), max(2, min(6, os.cpu_count() or 4)))
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    list(ex.map(lambda pair: pair[1].save(str(pair[0]), compress_level=4), tasks_save))
+            else:
+                for p, im in tasks_save:
+                    im.save(str(p), compress_level=4)
+            preview_paths = [str(p) for p, _ in tasks_save]
             lb_path = preview_dir / "layout_boxes.json"
             lb_payload = {
                 "page_size": [int(self.page_w), int(self.page_h)],

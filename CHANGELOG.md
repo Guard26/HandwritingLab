@@ -2,6 +2,23 @@
 
 All notable changes to **HandwritingLab** are documented in this file.
 
+## [0.3.1] - 2026-12-06
+
+面向全机型（NVIDIA 全系 / Intel Arc & Core Ultra 核显 XPU / Apple Silicon MPS / AMD 与旧核显纯 CPU）的系统级性能大优化、后台零卡顿调度与 Agent 零配置开箱引导。
+
+### Added
+- **跨平台全硬件自适配引擎 (`hwlab/hardware.py`)**：自动识别 NVIDIA（2–24 GB+，按算力区分 `bf16/fp16`）、Intel 核显 `XPU`、Apple `MPS` 与纯 CPU；按实时剩余空闲显存动态计算安全 batch 与微调梯度累积，并内置 35ms CPU `oneDNN bf16` 实测开关与驱动/CUDA 失配一键修复诊断。
+- **操作系统级后台防卡顿调度器 (`hwlab/runtime.py`)**：默认 `power_mode="balanced"` 自动切入 Windows `BELOW_NORMAL` / Unix `nice(+10)`、限制 CPU 线程 ~55%、为桌面预留显存安全垫并在 chunk 间隙极轻让步，新增 `eco / balanced / turbo` 三档及 `hwlab status` / MCP `hwlab_status` 实时进度查询。
+- **Agent 零配置一键开箱引导 (`hwlab/bootstrap.py`)**：新增 `hwlab bootstrap --apply-host`、`hwlab setup-models` 与 `hwlab export-base-ckpt`（将 384 MB 底模无损压缩为 ~192 MB `bf16 safetensors` 单包），支持自动检测并接入本机已装的 Codex / Claude / Cursor / DeepSeek Harness；核显/CPU 轻薄本支持免训练 **Zero-Finetune Few-Shot + `hybrid` 亲笔直出** 直接开箱。
+- **跨平台三路安装脚本**：重写 `setup_windows.ps1`（自动识别 NVIDIA 驱动真实 CUDA 版本 / Intel XPU / 轻量 CPU）并新增 macOS/Linux 一键脚本 `setup_unix.sh`。
+
+### Performance
+- **显存暴降 65%~80% & 推理提速 2.1×+**：无侵入升级 28 层 `CrossAttention` 为原生 SDPA FlashAttention + 预计算条件特征缓存（砍掉 94%+ 重复编码器计算）+ `split_cfg` 拆分 CFG + `UNet-NHWC` + 区间 CFG (`0.65`) + 禁用 `cudnn.benchmark` 消除尾批重搜卡顿。8 GB 主流笔记本峰值显存压至 ~1.18 GB（单字 `0.136 s/张`），4 GB 老卡仅占 ~0.56 GB。
+- **纯 CPU / 核显轻薄本提速 ~3×**：`DeformConv2d` 安全边界解锁现代 CPU `oneDNN bf16`，叠加 `8 步区间 CFG` + `hybrid` 自动降载，后台礼让模式下单字降至 `3.43 s/张` 且不卡日常使用。
+- **微调低显存化与常驻热加速**：微调接入 SDPA 反向加速与自动 `micro_batch × grad_accum`（4/6/8 GB 卡分别稳控在 `2.45 / 3.48 / 5.28 GB`）；常驻服务启用 3 分钟空闲自动归还热模型池、持久化 `fidelity_cache.json`（翻页提速 `14.3×`）与多线程 PNG 写盘。
+
+---
+
 ## [0.3.0-beta.1] - 2026-12-06
 
 首个可分发公测 Beta 版：落地跨平台双通道交互画布、SEP-1865 MCP App 插件生态、在线压感手写采字板与图片版物理实验书按章切图。

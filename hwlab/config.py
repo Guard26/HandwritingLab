@@ -136,6 +136,10 @@ class PathsConfig:
         return self.templates_dir / "template_manifest.json"
 
     @property
+    def runtime_status_path(self) -> Path:
+        return self.output_dir.parent / "runtime_status.json"
+
+    @property
     def textbooks_dir(self) -> Path:
         return self.output_dir.parent / "textbooks"
 
@@ -144,13 +148,18 @@ class PathsConfig:
 class ModelConfig:
     resolution: int = 96
     guidance_scale: float = 6.0
-    num_inference_steps: int = 16
-    batch_size: int = 48
-    use_bf16: bool = True
-    hanzi_mode: str = "ai_only"      # "ai_only"(全部汉字AI多变体，零重复+质感统一) | "hybrid"(亲笔优先混排)
+    num_inference_steps: int = 0     # 0/"auto" 自动适配（CUDA=12步, XPU/MPS=10步, CPU=8步）
+    batch_size: int = 0              # 0/"auto" 按实时可用显存与功耗模式自动适配，强制受安全上限保护
+    precision: str = "auto"          # "auto"(新N卡/XPU/新CPU用bf16，老N卡/MPS用fp16，老CPU用fp32)
+    device: str = "auto"             # "auto"(cuda->xpu->mps->cpu) | "cuda" | "xpu" | "mps" | "cpu"
+    power_mode: str = "balanced"     # "eco"(静音不卡网课) | "balanced"(默认后台礼让不卡日常) | "turbo"(全速)
+    split_cfg: bool = True           # 拆分 CFG 前向：显存省 ~42% 且吞吐不降反增
+    cfg_cutoff_ratio: float = 0.65   # 区间 CFG：前 65% 步锁骨架，后 35% 低噪精细步免 uncond 提速 ~19%
+    use_bf16: bool = True            # 兼容旧版配置文件字段（新版优先读取 precision）
+    hanzi_mode: str = "auto"         # "auto"(GPU走ai_only, CPU走hybrid亲笔直出) | "ai_only" | "hybrid"
     style_retrieval: str = "ids"     # "ids"(推理期IDS结构感知风格检索，推荐) | "aspect"(跨体态轮换)
-    min_variants: int = 1            # 全文仅出现1次的生僻字只算1个变体，极速省GPU算力
-    max_variants: int = 5            # 同一汉字最多生成变体上限（配合洗牌队列，<=5次100%零重复）
+    min_variants: int = 1            # 全文仅出现1次的生僻字只算1个变体，极速省算力
+    max_variants: int = 0            # 0/"auto" 按硬件档位自动选择 (CPU:1, 低显存/XPU/MPS:2, 8G:3, 12G+:4)
     augment_repeated_natural: bool = True
 
 
@@ -294,18 +303,31 @@ class ProfileConfig:
             output_dir=resolve_path(pr.get("output_dir", "local/output"), root),
         )
 
+        def _parse_auto_int(val: Any, default: int = 0) -> int:
+            if val is None:
+                return default
+            if isinstance(val, str) and val.strip().lower() in ("", "auto"):
+                return 0
+            return int(val)
+
         mr = raw.get("model", {})
-        legacy_var = int(mr.get("variants_per_ai_char", 2))
+        legacy_var = mr.get("variants_per_ai_char")
+        raw_max_v = mr.get("max_variants", legacy_var if legacy_var is not None else 0)
         model = ModelConfig(
             resolution=int(mr.get("resolution", 96)),
             guidance_scale=float(mr.get("guidance_scale", 6.0)),
-            num_inference_steps=int(mr.get("num_inference_steps", 16)),
-            batch_size=int(mr.get("batch_size", 48)),
+            num_inference_steps=_parse_auto_int(mr.get("num_inference_steps", 0), 0),
+            batch_size=_parse_auto_int(mr.get("batch_size", 0), 0),
+            precision=str(mr.get("precision", "auto")),
+            device=str(mr.get("device", "auto")),
+            power_mode=str(mr.get("power_mode", "balanced")),
+            split_cfg=bool(mr.get("split_cfg", True)),
+            cfg_cutoff_ratio=float(mr.get("cfg_cutoff_ratio", 0.65)),
             use_bf16=bool(mr.get("use_bf16", True)),
-            hanzi_mode=str(mr.get("hanzi_mode", "ai_only")),
+            hanzi_mode=str(mr.get("hanzi_mode", "auto")),
             style_retrieval=str(mr.get("style_retrieval", "ids")),
             min_variants=int(mr.get("min_variants", 1)),
-            max_variants=int(mr.get("max_variants", max(5, legacy_var))),
+            max_variants=_parse_auto_int(raw_max_v, 0),
             augment_repeated_natural=bool(mr.get("augment_repeated_natural", True)),
         )
 

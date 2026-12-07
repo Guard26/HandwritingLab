@@ -283,9 +283,20 @@ export const App: React.FC = () => {
             规则
           </button>
 
-          <span className={`pill ${doc.gpu.available ? 'accent' : ''}`}>
+          <span
+            className={`pill ${doc.gpu.available ? 'accent' : doc.gpu.diagnostic_warning ? 'warn' : ''}`}
+            title={
+              doc.gpu.available
+                ? `后端: ${doc.gpu.backend?.toUpperCase() || 'GPU'} · 精度: ${doc.gpu.amp_dtype || 'auto'} · 自动批大小: ${doc.gpu.recommended_batch ?? '-'} · 步数: ${doc.gpu.recommended_steps ?? 12}`
+                : doc.gpu.diagnostic_warning || 'CPU 轻量化模式（已自动精简步数与变体上限）'
+            }
+          >
             <Cpu size={13} />
-            {doc.gpu.available ? `${doc.gpu.name?.replace('NVIDIA GeForce ', '')}` : 'CPU'}
+            {doc.gpu.available
+              ? `${(doc.gpu.name || 'GPU').replace('NVIDIA GeForce ', '').replace(' Laptop GPU', ' Laptop')}${doc.gpu.amp_dtype ? ` · ${doc.gpu.amp_dtype}` : ''}`
+              : doc.gpu.diagnostic_warning
+              ? 'CPU (需修复CUDA)'
+              : 'CPU 轻量模式'}
           </span>
 
           <div style={{ flex: 1 }} />
@@ -302,6 +313,43 @@ export const App: React.FC = () => {
             <RefreshCw size={13} />
           </button>
         </header>
+
+        {/* NVIDIA 显卡驱动/PyTorch 失配诊断条：防止有独显用户静默回退 CPU 龟速运行 */}
+        {doc.gpu.diagnostic_warning && (
+          <div
+            style={{
+              padding: '8px 14px',
+              background: 'var(--warn-soft)',
+              borderBottom: '1px solid rgba(245,158,11,0.32)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              fontSize: 12.2,
+              color: 'var(--text)',
+            }}
+          >
+            <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+              <AlertTriangle size={14} color="var(--warn)" />
+              {doc.gpu.diagnostic_warning}
+            </span>
+            {doc.gpu.diagnostic_fix_cmd && (
+              <button
+                className="btn sm"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(doc.gpu.diagnostic_fix_cmd || '');
+                    notify('已复制 CUDA 修复命令，请在终端粘贴执行', 'ok');
+                  } catch {
+                    notify(doc.gpu.diagnostic_fix_cmd || '', 'info');
+                  }
+                }}
+              >
+                复制一键修复命令
+              </button>
+            )}
+          </div>
+        )}
 
         {/* 硬性手写数据缺失强提示横幅（只要没录字或没微调，全页面顶部强制可见并直达在线手写板！） */}
         {(missingHandwriting || missingPersonalModel) && tab !== 'capture' && (

@@ -9,7 +9,7 @@
 - [x] **标准包架构与隐私隔离**：拆分为无头内核 `hwlab/`（`config / data / model / glyph / render`）、`pyproject.toml`、`.gitignore`、`configs/papers/`，个人数据隔离于 `local/`，旧脚本归档至 `scripts/legacy/`
 - [x] **权重瘦身 87.7%**：清理 `step_150/300/450` 冗余检查点，黄金模型转为半精度 `bf16 safetensors` 增量权重（仅 `unet + style_encoder`，`1,534.6 MB → 189.5 MB`）
 - [x] **采字切片断链修复 + 动态带角标采字表**：`hwlab sheet extract` 一次同步导出 `chars_96 / chars_128 / chars_natural / natural_index.json`（相对路径）；`hwlab sheet generate --from-md` 自动扫描报告生成 Top 25 高频带角标补充页（如 $f_{c0}, U_R, U_{\max}, R^2, \tau_{\text{RLC}}$）
-- [x] **GPU `bf16` + CPU LUT/LRU 双提速**：RTX 5070 `bf16 + batch=48 + 16步` 补字 `0.30 s/张`（提速 ~3.1×）；内存缓存 + 256 项 LUT 压黑，单页排版 `0.15 s`（提速 ~10×），10 页含 7 张 300 DPI 图表完整 RLC 报告重渲仅 `1.68 s`
+- [x] **全硬件 SDPA + 特征缓存 + CPU LUT/LRU 双端极限提速**：无侵入替换 28 层原生 SDPA FlashAttention + 预计算条件特征缓存 + `split_cfg` 拆分前向 + 全硬件自适配引擎（`hwlab/hardware.py`，覆盖 2–24 GB+ NVIDIA / Apple MPS / 纯 CPU），峰值显存暴降 68%~80%（`B=16` 仅占 `~1.07 GB`，`B=4` 仅 `~0.56 GB`），`12 步` 单字提速 2×+；常驻热模型缓存（空闲 5 分钟自动归还显存）+ 持久化保真度缓存 + 多线程页面写盘，翻页 `< 2 ms`、完整长报告重渲 `~1 s`
 - [x] **完整科学公式与 Markdown 排版引擎**：自适应高度手绘大括号 `\left(...\right)`、超宽独立公式按 `\quad` 自动折行/缩放、Multiply 高清图表/三线表自然融合、修复间隔号 `·` / Windows BOM / 跨公式 `**`、内置零素材 `blank_a4` 通用稿纸
 - [x] **汉字全 AI 按需动态多变体防重**：
   - 默认 `hanzi_mode="ai_only"`（汉字全 AI 动态多变体，数符/字母/希腊符号/动态角标亲笔直出）；

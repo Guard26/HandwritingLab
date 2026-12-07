@@ -23,6 +23,8 @@ from typing import Any, Dict, List, Optional
 from hwlab import __version__
 from hwlab.data.ingest import VALID_CATEGORIES
 from hwlab.service import (
+    enable_persistent_backend_cache,
+    invalidate_backend_cache,
     run_build_qa_sheet,
     run_create_workspace,
     run_doctor,
@@ -48,6 +50,7 @@ from hwlab.service import (
     run_save_markdown,
     run_search_textbook,
     run_sheet_coverage,
+    run_status,
     run_studio_state,
     run_sync_check,
     run_train,
@@ -103,7 +106,12 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
     },
     {
         "name": "hwlab_doctor",
-        "description": "检测 GPU、FontDiffuser 底模、个人 safetensors 权重、亲笔字库、AI 缓存库与纸张模板状态。",
+        "description": "检测全硬件(CUDA/Intel XPU核显/Apple MPS/CPU)、FontDiffuser 底模、个人权重、亲笔字库、AI 缓存库与纸张模板状态。",
+        "inputSchema": {"type": "object", "properties": {"profile": {"type": "string"}}},
+    },
+    {
+        "name": "hwlab_status",
+        "description": "实时读取后台补字或微调任务的进度百分比、当前速度与预计剩余时间（ETA）。",
         "inputSchema": {"type": "object", "properties": {"profile": {"type": "string"}}},
     },
     {
@@ -497,6 +505,8 @@ def dispatch_tool(name: str, a: Dict[str, Any]) -> Dict[str, Any]:
         return run_studio_state(md_path=a.get("md_path"), profile_path=a.get("profile"))
     if name == "hwlab_doctor":
         return run_doctor(a.get("profile"))
+    if name == "hwlab_status":
+        return run_status(a.get("profile"))
     if name == "hwlab_textbook_search":
         return run_search_textbook(
             query=str(a.get("query", "")),
@@ -764,19 +774,23 @@ def run_stdio_server() -> int:
     except Exception:
         pass
     sys.stdout = sys.stderr
+    enable_persistent_backend_cache(True, idle_ttl_seconds=180.0)
 
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError as exc:
-            proto_out.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}, ensure_ascii=False) + "\n")
-            proto_out.flush()
-            continue
-        resp = handle_jsonrpc_message(msg)
-        if resp is not None:
-            proto_out.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            proto_out.flush()
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError as exc:
+                proto_out.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}, ensure_ascii=False) + "\n")
+                proto_out.flush()
+                continue
+            resp = handle_jsonrpc_message(msg)
+            if resp is not None:
+                proto_out.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                proto_out.flush()
+    finally:
+        invalidate_backend_cache()
     return 0

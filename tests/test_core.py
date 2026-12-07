@@ -304,6 +304,244 @@ def test_export_pdf_append_raw_attachments():
         chk.close()
 
 
+def test_hardware_auto_adaptation_all_tiers():
+    from hwlab.hardware import (
+        build_profile_from_specs,
+        recommend_torch_wheel_for_cuda,
+        resolve_infer_batch_size,
+        resolve_inference_steps,
+        resolve_max_variants,
+    )
+
+    # 1. 驱动版本 -> PyTorch wheel 精准匹配
+    assert recommend_torch_wheel_for_cuda("12.9") == "cu128"
+    assert recommend_torch_wheel_for_cuda("12.6") == "cu124"
+    assert recommend_torch_wheel_for_cuda("12.2") == "cu121"
+    assert recommend_torch_wheel_for_cuda("11.8") == "cu118"
+    assert recommend_torch_wheel_for_cuda("11.2") == "cpu"
+
+    # 2. 老架构 4 GB 显卡（无 bf16 -> 自动 fp16，小 batch=4，2x4 梯度累积）
+    p4 = build_profile_from_specs("cuda", "GTX 1650", vram_total_gb=4.0, vram_free_gb=3.2, bf16_supported=False, fp16_supported=True)
+    assert p4.tier == "cuda_ultra_low" and p4.amp_dtype == "fp16" and p4.recommended_infer_batch == 4
+    assert p4.recommended_train_micro_batch == 2 and p4.recommended_train_grad_accum == 4
+    # 旧配置写死 batch_size=48 时必须被安全护栏截断！
+    assert resolve_infer_batch_size(p4, 48) <= 8
+
+    # 3. 6 GB 笔记本显卡
+    p6 = build_profile_from_specs("cuda", "RTX 4050 Laptop", vram_total_gb=6.0, vram_free_gb=4.8, bf16_supported=True, fp16_supported=True)
+    assert p6.tier == "cuda_low" and p6.amp_dtype == "bf16" and p6.recommended_infer_batch == 12
+    assert p6.recommended_train_micro_batch == 4 and p6.recommended_train_grad_accum == 2
+
+    # 4. 8 GB 主流笔记本（正常空闲 vs 后台被游戏占满仅剩 1.4 GB 空闲）
+    p8 = build_profile_from_specs("cuda", "RTX 5060 Laptop", vram_total_gb=8.0, vram_free_gb=6.4, bf16_supported=True, fp16_supported=True)
+    assert p8.tier == "cuda_mid" and p8.recommended_infer_batch == 16 and p8.recommended_max_variants == 3
+    assert resolve_infer_batch_size(p8, 48) <= 20
+    p8_busy = build_profile_from_specs("cuda", "RTX 5060 Laptop", vram_total_gb=8.0, vram_free_gb=1.4, bf16_supported=True, fp16_supported=True)
+    assert p8_busy.recommended_infer_batch == 4 and p8_busy.recommended_train_micro_batch == 2
+
+    # 5. Apple Silicon MPS
+    pmps = build_profile_from_specs("mps", "Apple M3", system_ram_gb=16.0)
+    assert pmps.tier == "mps" and pmps.amp_dtype == "fp16" and pmps.recommended_infer_batch == 8
+
+    # 6. 纯 CPU 轻薄本 + 有 NVIDIA 显卡却误装 CPU 版 PyTorch 的精准诊断
+    pcpu = build_profile_from_specs("cpu", "Intel i7", cpu_cores=16, system_ram_gb=16.0)
+    assert pcpu.tier == "cpu" and resolve_max_variants(pcpu, 0) == 1 and resolve_inference_steps(pcpu, 0) == 8
+    assert pcpu.diagnostic_warning is None
+
+    pmismatch = build_profile_from_specs(
+        "cpu", "Intel i7", cpu_cores=16, system_ram_gb=32.0,
+        nvidia_smi_gpu="RTX 4060 Laptop", nvidia_driver_cuda="12.6",
+    )
+    assert pmismatch.diagnostic_warning and "未激活 CUDA" in pmismatch.diagnostic_warning
+    assert pmismatch.diagnostic_fix_cmd and "cu124" in pmismatch.diagnostic_fix_cmd
+
+
+def test_oom_backoff_retry_recovers_gracefully():
+    from PIL import Image
+    from hwlab.config import ModelConfig, ProfileConfig
+    from hwlab.hardware import build_profile_from_specs
+    from hwlab.model.fontdiffuser_backend import FontDiffuserBackend
+
+    profile = ProfileConfig.load()
+    hw = build_profile_from_specs("cuda", "MockGPU", vram_total_gb=8.0, vram_free_gb=6.0, bf16_supported=True, fp16_supported=True)
+    be = FontDiffuserBackend(profile.paths, ModelConfig(batch_size=16), hw_profile=hw)
+    be._unet = object()
+    be._device = "cpu"
+    be._ensure_loaded = lambda: None  # type: ignore[method-assign]
+
+    attempted_sizes = []
+
+    def fake_run_chunk(chunk, **kwargs):
+        attempted_sizes.append(len(chunk))
+        if len(chunk) > 4:
+            raise RuntimeError("CUDA out of memory. Tried to allocate 512 MiB")
+        return [Image.new("RGB", (96, 96), (255, 255, 255)) for _ in chunk]
+
+    be._run_chunk = fake_run_chunk  # type: ignore[method-assign]
+    out = be.generate_batch(list("测试自动显存退避机制"), [Path("dummy.png")], seed=1)
+    assert len(out) == 10
+    # 10 -> OOM -> 5 -> OOM -> 2(ok), 2(ok), 2(ok), 2(ok), 2(ok)
+    assert attempted_sizes[0] == 10 and attempted_sizes[1] == 5 and attempted_sizes[2] == 2
+    assert be._runtime_batch_cap == 2
+
+
+def test_trainer_grad_accum_equivalence():
+    from hwlab.model.trainer import compute_train_micro_batch_and_accum
+
+    assert compute_train_micro_batch_and_accum(8, 8) == (8, 1)
+    assert compute_train_micro_batch_and_accum(8, 4) == (4, 2)
+    assert compute_train_micro_batch_and_accum(8, 2) == (2, 4)
+    micro, acc = compute_train_micro_batch_and_accum(8, 3)
+    assert micro <= 3 and micro * acc >= 8
+
+
+def test_fidelity_score_cache_hit_and_invalidation():
+    import tempfile
+    from PIL import Image
+    from hwlab.glyph.qa import FidelityScoreCache
+    from hwlab.model.fontdiffuser_backend import render_content_char
+
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        img_p = t / "AI_U98CE_v1.png"
+        ref = np.array(render_content_char("风", 96).convert("L"), dtype=np.uint8)
+        Image.fromarray(ref).save(img_p)
+
+        calls = {"n": 0}
+
+        def loader(p: Path) -> np.ndarray:
+            calls["n"] += 1
+            return np.array(Image.open(p).convert("L"), dtype=np.uint8)
+
+        c1 = FidelityScoreCache(t)
+        s1 = c1.get_or_compute(img_p, "风", loader)
+        c1.save_if_dirty()
+        assert calls["n"] == 1 and s1["score"] > 0.95
+
+        # 第二次重新加载持久化 JSON 应 100% 命中缓存、不再调用 loader
+        c2 = FidelityScoreCache(t)
+        s2 = c2.get_or_compute(img_p, "风", loader)
+        assert calls["n"] == 1 and s2["score"] == s1["score"]
+
+        # 覆盖文件（模拟修字替换）后自动失效并重算
+        Image.fromarray(np.full((96, 96), 255, dtype=np.uint8)).save(img_p)
+        c3 = FidelityScoreCache(t)
+        s3 = c3.get_or_compute(img_p, "风", loader)
+        assert calls["n"] == 2 and s3["score"] == 0.0
+
+
+def test_intel_xpu_and_cpu_hybrid_zero_finetune_profile():
+    from hwlab.hardware import (
+        build_profile_from_specs,
+        is_intel_xpu_capable_gpu,
+        resolve_hanzi_mode,
+        resolve_inference_steps,
+    )
+
+    assert is_intel_xpu_capable_gpu(("Intel(R) Arc(TM) Graphics",)) is not None
+    assert is_intel_xpu_capable_gpu(("AMD Radeon(TM) 780M Graphics",)) is None
+
+    # Intel Core Ultra / Arc 核显 XPU 档位
+    pxpu = build_profile_from_specs("xpu", "Intel Arc Graphics", vram_total_gb=8.0, bf16_supported=True, power_mode="balanced")
+    assert pxpu.tier == "xpu" and pxpu.device == "xpu:0" and pxpu.amp_dtype == "bf16"
+    assert resolve_hanzi_mode(pxpu, "auto") == "ai_only" and resolve_inference_steps(pxpu, 0) == 10
+
+    # 纯 CPU / AMD 核显轻薄本（支持 oneDNN bf16 vs 老 CPU fp32）
+    pcpu_new = build_profile_from_specs(
+        "cpu", "AMD Ryzen 7", cpu_cores=16, system_ram_gb=16.0,
+        detected_gpus=("AMD Radeon 780M Graphics",), cpu_bf16_fast=True, power_mode="balanced",
+    )
+    assert pcpu_new.amp_dtype == "bf16" and pcpu_new.recommended_steps == 8
+    assert pcpu_new.recommended_hanzi_mode == "hybrid" and pcpu_new.recommend_zero_finetune is True
+    assert pcpu_new.safe_cpu_threads <= 12  # 绝不拉满 16 核影响前台日常使用
+
+    # 若机器有 Intel Arc 核显却装了 CPU 版 PyTorch，必须给出原生 xpu 一键升级指引
+    pcpu_intel = build_profile_from_specs(
+        "cpu", "Intel Core Ultra 7", cpu_cores=16,
+        detected_gpus=("Intel(R) Arc(TM) Graphics",), cpu_bf16_fast=True,
+    )
+    assert pcpu_intel.diagnostic_warning and "XPU" in pcpu_intel.diagnostic_warning
+    assert pcpu_intel.diagnostic_fix_cmd and "/whl/xpu" in pcpu_intel.diagnostic_fix_cmd
+
+    # eco 静音模式 batch 减半、线程收紧至 <= 35%
+    peco = build_profile_from_specs("cuda", "RTX 4060 Laptop", 8.0, 6.5, True, True, cpu_cores=16, power_mode="eco")
+    assert peco.recommended_infer_batch == 8 and peco.safe_cpu_threads <= 6
+
+
+def test_background_friendly_guard_and_runtime_status():
+    import platform
+    import tempfile
+    from hwlab.runtime import BackgroundFriendlyGuard, RuntimeStatusTracker
+
+    with BackgroundFriendlyGuard("balanced") as g:
+        if platform.system() == "Windows":
+            assert g.applied_level == "below_normal"
+        else:
+            assert g.applied_level in ("nice+10", "unsupported")
+
+    with tempfile.TemporaryDirectory() as td:
+        tr = RuntimeStatusTracker(Path(td) / "runtime_status.json")
+        assert tr.read()["state"] == "idle"
+        tr.write({"state": "running", "task": "generate_glyphs", "done": 12, "total": 40, "pct": 30.0})
+        cur = tr.read()
+        assert cur["state"] == "running" and cur["done"] == 12 and cur["pct"] == 30.0
+        tr.mark_idle("done")
+        assert tr.read()["state"] == "idle"
+
+
+def test_deform_conv_bf16_safe_guard():
+    import torch
+    import torchvision.ops as tv_ops
+    from hwlab.model.fontdiffuser_backend import patch_deform_conv_safe
+
+    dcn = tv_ops.DeformConv2d(4, 4, kernel_size=3, padding=1).eval()
+    assert patch_deform_conv_safe(dcn, "cpu") == 1
+    x = torch.randn(1, 4, 8, 8)
+    off = torch.randn(1, 18, 8, 8) * 0.1
+    with torch.inference_mode():
+        y_fp32 = dcn(x, off)
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            y_bf16 = dcn(x.to(torch.bfloat16), off.to(torch.bfloat16))
+    assert y_bf16.dtype == torch.bfloat16
+    assert torch.allclose(y_fp32, y_bf16.float(), atol=5e-2)
+
+
+def test_cpu_hybrid_auto_cuts_ai_tasks():
+    from hwlab.config import ModelConfig, ProfileConfig
+    from hwlab.glyph.pool import GlyphPool
+    from hwlab.hardware import build_profile_from_specs
+
+    profile = ProfileConfig.load()
+    sample_text = list("实验测量电流电压磁场光学干涉衍射偏振的是一了在有")
+    # 同一文档在 CPU 档 (auto -> hybrid) 需生成的 AI 变体数应远少于 GPU 档 (auto -> ai_only)
+    cfg_auto = ModelConfig(hanzi_mode="auto", max_variants=0)
+
+    pool_gpu = GlyphPool(profile.paths, cfg_auto)
+    pool_gpu._hw_profile = build_profile_from_specs("cuda", "Mock8G", 8.0, 6.4, True, True)
+    pool_gpu.ai_cache = {}
+    _, tasks_gpu = pool_gpu.compute_variant_tasks(sample_text)
+
+    pool_cpu = GlyphPool(profile.paths, cfg_auto)
+    pool_cpu._hw_profile = build_profile_from_specs("cpu", "MockCPU", cpu_cores=8, cpu_bf16_fast=True)
+    pool_cpu.ai_cache = {}
+    _, tasks_cpu = pool_cpu.compute_variant_tasks(sample_text)
+
+    assert pool_gpu.effective_hanzi_mode() == "ai_only"
+    assert pool_cpu.effective_hanzi_mode() == "hybrid"
+    assert len(tasks_cpu) < len(tasks_gpu)
+
+
+def test_bootstrap_check_and_host_detection():
+    from hwlab.bootstrap import check_base_models, detect_and_configure_hosts
+
+    st = check_base_models()
+    assert "ready" in st and "modules" in st
+    h = detect_and_configure_hosts(apply=False)
+    assert "hosts" in h and "codex" in h["hosts"] and "deepseek_harness" in h["hosts"]
+
+
+
+
 
 
 
