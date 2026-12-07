@@ -236,8 +236,25 @@ def run_doctor(profile_path: Optional[str] = None) -> Dict[str, Any]:
     except Exception as exc:
         paper_info = {"error": str(exc)}
 
+    from hwlab.bootstrap import PINNED_FONTDIFFUSER_COMMIT, get_fontdiffuser_commit
+
+    fd_commit = get_fontdiffuser_commit(p.fontdiffuser_dir)
+    torch_ver = None
+    try:
+        import torch
+
+        torch_ver = str(torch.__version__)
+    except Exception:
+        pass
+
     return {
         "version": __version__,
+        "versions": {
+            "core": __version__,
+            "torch": torch_ver,
+            "fontdiffuser_commit": fd_commit,
+            "pinned_fontdiffuser_commit": PINNED_FONTDIFFUSER_COMMIT,
+        },
         "project_root": str(profile.project_root),
         "profile_path": str(profile.profile_path),
         "hardware": hw.to_dict(),

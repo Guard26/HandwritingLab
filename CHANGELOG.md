@@ -2,6 +2,25 @@
 
 All notable changes to **HandwritingLab** are documented in this file.
 
+## [0.3.2] - 2026-12-06
+
+安全、供应链可复现性与多组件版本统一加固版。
+
+### Security
+- **Studio 本地 HTTP 服务全面加固 (`hwlab/api/studio_server.py`)**：
+  - 默认严格仅绑定回环 `127.0.0.1`；跨设备平板采字改为显式传入 `--lan` 开启；
+  - 新增高熵随机会话 Token 认证（`X-HWLAB-Token` / SSE `?token=`，`secrets.compare_digest` 校验），非回环未授权访问 `/` 绝不泄露 Token；
+  - 删除 `allow_origins=["*"]`，收紧 CORS 至本机 `127.0.0.1` / `localhost` 来源；
+  - 工具调用按「只读 / 采字写入 / 全功能写入」分级白名单控制，局域网默认 `lan_scope="capture"` 仅允许只读与采字；
+  - 上传接口改为 256 KB 全流式写盘，强制单文件大小上限（教材 200 MB / 材料 50 MB）、扩展名 + 文件头魔数（Magic Bytes）双重校验、唯一安全文件名与失败自动清理 `.part` 临时文件。
+
+### Fixed & Changed
+- **供应链锁定与完整性校验**：`hwlab/bootstrap.py` 锁定 `FontDiffuser` 验证通过的 commit (`7b28ce9c`)，为 `assets-base-v1` 底模包增加强制 `SHA256` 校验并生成 `ckpt_manifest.json`；新增 `requirements.lock.txt` 固定核心依赖版本上界。
+- **安装脚本最小授权默认**：`setup_windows.ps1` / `setup_unix.sh` 默认仅生成模板至 `local/mcp_ready/`，需显式传 `-ApplyHost` / `--apply-host` 才修改用户全局宿主配置。
+- **全组件版本统一**：统一 `hwlab` Core、`pyproject.toml`、`web` 前端包与 `plugins/deepseek-harness` 插件版本号为 `0.3.2`，并在 `hwlab doctor` 输出各组件环境版本快照。
+
+---
+
 ## [0.3.1] - 2026-12-06
 
 面向全机型（NVIDIA 全系 / Intel Arc & Core Ultra 核显 XPU / Apple Silicon MPS / AMD 与旧核显纯 CPU）的系统级性能大优化、后台零卡顿调度与 Agent 零配置开箱引导。

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# HandwritingLab macOS (Apple Silicon MPS / Intel) & Linux (CUDA / Intel XPU / CPU) 零配置一键部署脚本
+# HandwritingLab v0.3.2 macOS / Linux 全机型安全一键部署脚本
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -7,7 +7,7 @@ cd "$ROOT"
 
 CPU_ONLY=0
 WHEEL_TAG="auto"
-AUTO_HOST=1
+APPLY_HOST=0
 SKIP_MODELS=0
 CKPT_URL=""
 LINK_CKPT=""
@@ -16,14 +16,14 @@ for arg in "$@"; do
   case "$arg" in
     --cpu-only) CPU_ONLY=1 ;;
     --wheel=*) WHEEL_TAG="${arg#*=}" ;;
-    --no-auto-host) AUTO_HOST=0 ;;
+    --apply-host) APPLY_HOST=1 ;;
     --skip-models) SKIP_MODELS=1 ;;
     --ckpt-url=*) CKPT_URL="${arg#*=}" ;;
     --link-ckpt=*) LINK_CKPT="${arg#*=}" ;;
   esac
 done
 
-echo "=== HandwritingLab 跨平台零配置一键部署 ($ROOT) ==="
+echo "=== HandwritingLab v0.3.2 跨平台安全一键部署 ($ROOT) ==="
 
 OS_NAME="$(uname -s)"
 TORCH_INDEX=""
@@ -71,22 +71,16 @@ fi
 
 PY="$ROOT/.venv/bin/python"
 HWLAB="$ROOT/.venv/bin/hwlab"
+LOCK_FILE="$ROOT/requirements.lock.txt"
 
-DEPS=(
-  "diffusers==0.22.0" "accelerate>=1.0" "huggingface-hub==0.23.5" "transformers>=4.44"
-  "pyyaml" "opencv-python" "pillow" "scipy" "kornia" "info-nce-pytorch" "safetensors"
-  "matplotlib" "pandas" "openpyxl" "pypdf" "python-pptx"
-  "pymupdf" "fastapi" "uvicorn" "python-multipart"
-)
-
-echo "[2/4] 正在安装依赖（零 TeX Live、零 Node.js 运行依赖）..."
+echo "[2/4] 正在按锁文件安装版本受控依赖..."
 if [[ "$INSTALLER" == "uv" ]]; then
   if [[ -n "$TORCH_INDEX" ]]; then
     uv pip install --python "$PY" torch torchvision --index-url "$TORCH_INDEX"
   else
     uv pip install --python "$PY" torch torchvision
   fi
-  uv pip install --python "$PY" "${DEPS[@]}"
+  uv pip install --python "$PY" -r "$LOCK_FILE"
   uv pip install --python "$PY" --no-deps -e "$ROOT"
 else
   if [[ -n "$TORCH_INDEX" ]]; then
@@ -94,13 +88,13 @@ else
   else
     "$PY" -m pip install torch torchvision
   fi
-  "$PY" -m pip install "${DEPS[@]}"
+  "$PY" -m pip install -r "$LOCK_FILE"
   "$PY" -m pip install --no-deps -e "$ROOT"
 fi
 
-echo "[3/4] 正在运行 hwlab bootstrap 零配置开箱引导..."
+echo "[3/4] 正在运行 hwlab bootstrap（校验底模 SHA256 并生成宿主模板）..."
 BS_ARGS=("bootstrap")
-[[ "$AUTO_HOST" -eq 1 ]] && BS_ARGS+=("--apply-host")
+[[ "$APPLY_HOST" -eq 1 ]] && BS_ARGS+=("--apply-host")
 [[ "$SKIP_MODELS" -eq 1 ]] && BS_ARGS+=("--skip-models")
 [[ -n "$CKPT_URL" ]] && BS_ARGS+=("--ckpt-url" "$CKPT_URL")
 [[ -n "$LINK_CKPT" ]] && BS_ARGS+=("--link-ckpt" "$LINK_CKPT")
@@ -110,4 +104,5 @@ echo "[4/4] 正在运行 hwlab doctor 全硬件体检..."
 "$HWLAB" doctor
 
 echo ""
-echo "部署完成！（默认后台礼让不卡日常使用）启动画布：./.venv/bin/hwlab studio --host 0.0.0.0 --port 8767"
+echo "部署完成！本机安全启动画布：./.venv/bin/hwlab studio --port 8767"
+echo "跨设备平板采字（含一次性 Token）：./.venv/bin/hwlab studio --lan --port 8767"

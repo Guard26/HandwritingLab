@@ -354,6 +354,8 @@ def cmd_studio(args: argparse.Namespace) -> int:
         port=args.port,
         profile_path=args.profile,
         open_browser=not args.no_open,
+        lan=args.lan,
+        lan_scope=args.lan_scope,
     )
 
 
@@ -550,9 +552,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp = sub.add_parser("mcp", help="启动标准 JSON-RPC 2.0 over stdio MCP Server（含 SEP-1865 MCP App）")
     p_mcp.set_defaults(func=cmd_mcp)
 
-    p_st = sub.add_parser("studio", help="启动跨平台浏览器手写画布（供 Codex/DeepSeek/网页AI 用户使用）")
+    p_st = sub.add_parser("studio", help="启动跨平台浏览器手写画布（默认仅限本机 127.0.0.1；局域网平板采字加 --lan）")
     p_st.add_argument("--host", type=str, default="127.0.0.1")
     p_st.add_argument("--port", type=int, default=8765)
+    p_st.add_argument("--lan", action="store_true", help="显式开启局域网模式（自动生成一次性会话 Token）")
+    p_st.add_argument("--lan-scope", choices=["capture", "full"], default="capture", help="局域网权限：capture(默认仅采字+只读) | full(完整读写)")
     p_st.add_argument("--profile", type=str, default=None)
     p_st.add_argument("--no-open", action="store_true")
     p_st.set_defaults(func=cmd_studio)

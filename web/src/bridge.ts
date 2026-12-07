@@ -24,6 +24,7 @@ type ThemeListener = (theme: 'light' | 'dark') => void;
 export class HwlabBridge {
   private mcpApp: App | null = null;
   private sse: EventSource | null = null;
+  private authToken: string = '';
   private toolListeners = new Set<ToolPushListener>();
   private themeListeners = new Set<ThemeListener>();
 
@@ -33,6 +34,47 @@ export class HwlabBridge {
     canUpdateContext: false,
     canUploadFiles: true,
   };
+
+  private resolveSessionToken(): string {
+    if (this.authToken) return this.authToken;
+    if (typeof window === 'undefined' || typeof document === 'undefined') return '';
+    // 1) 优先从后端为本机/鉴权访问注入的 <meta name="hwlab-token"> 读取
+    const meta = document.querySelector('meta[name="hwlab-token"]') as HTMLMetaElement | null;
+    if (meta?.content) {
+      this.authToken = meta.content.trim();
+      try {
+        window.sessionStorage.setItem('hwlab_studio_token', this.authToken);
+      } catch {
+        // ignore
+      }
+      return this.authToken;
+    }
+    // 2) 局域网首次凭 ?token=... 打开后存入 sessionStorage 并清洗地址栏
+    try {
+      const url = new URL(window.location.href);
+      const qTok = (url.searchParams.get('token') || '').trim();
+      if (qTok) {
+        this.authToken = qTok;
+        window.sessionStorage.setItem('hwlab_studio_token', qTok);
+        url.searchParams.delete('token');
+        window.history.replaceState({}, '', url.toString());
+        return this.authToken;
+      }
+      const saved = window.sessionStorage.getItem('hwlab_studio_token') || '';
+      if (saved) {
+        this.authToken = saved;
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return '';
+  }
+
+  private authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    const tok = this.resolveSessionToken();
+    return tok ? { ...extra, 'X-HWLAB-Token': tok } : { ...extra };
+  }
 
   async init(): Promise<BridgeCapabilities> {
     const inIframe = typeof window !== 'undefined' && window.parent !== window;
@@ -45,7 +87,7 @@ export class HwlabBridge {
     // 当作为 DeepSeek Harness 侧栏 iframe (http://127.0.0.1:8767) 或独立浏览器打开时，0ms 瞬连本地 HTTP + SSE
     if (inIframe && !isHttpHosted) {
       try {
-        const app = new App({ name: 'HandwritingLab Studio', version: '0.3.0-beta.1' }, {});
+        const app = new App({ name: 'HandwritingLab Studio', version: '0.3.2' }, {});
         app.ontoolresult = (result: any) => {
           const sc = result?.structuredContent;
           if (sc && typeof sc === 'object') {
@@ -92,7 +134,8 @@ export class HwlabBridge {
       }
     }
 
-    // 独立浏览器模式（hwlab studio）：订阅 SSE 工作区热更新
+    // 独立浏览器模式（hwlab studio）：先提取会话 Token，再订阅 SSE 工作区热更新
+    this.resolveSessionToken();
     this.caps = {
       mode: 'local_http',
       canSendMessage: false,
@@ -105,7 +148,9 @@ export class HwlabBridge {
 
   private startLocalSSE(): void {
     try {
-      this.sse = new EventSource('/api/events');
+      const tok = this.resolveSessionToken();
+      const url = tok ? `/api/events?token=${encodeURIComponent(tok)}` : '/api/events';
+      this.sse = new EventSource(url);
       this.sse.onmessage = (ev) => {
         try {
           const data = JSON.parse(ev.data);
@@ -154,7 +199,7 @@ export class HwlabBridge {
 
     const resp = await fetch(`/api/tool/${encodeURIComponent(name)}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(args),
     });
     const body = await resp.json().catch(() => ({}));
@@ -168,7 +213,11 @@ export class HwlabBridge {
     const fd = new FormData();
     fd.append('file', file);
     if (title) fd.append('title', title);
-    const resp = await fetch('/api/upload/textbook', { method: 'POST', body: fd });
+    const resp = await fetch('/api/upload/textbook', {
+      method: 'POST',
+      headers: this.authHeaders(),
+      body: fd,
+    });
     const body = await resp.json().catch(() => ({}));
     if (!resp.ok || !body?.ok) {
       throw new Error(body?.detail || '上传实验书 PDF 失败');
@@ -180,7 +229,11 @@ export class HwlabBridge {
     const fd = new FormData();
     fd.append('file', file);
     fd.append('kind', kind);
-    const resp = await fetch('/api/upload/material', { method: 'POST', body: fd });
+    const resp = await fetch('/api/upload/material', {
+      method: 'POST',
+      headers: this.authHeaders(),
+      body: fd,
+    });
     const body = await resp.json().catch(() => ({}));
     if (!resp.ok || !body?.ok) {
       throw new Error(body?.detail || '上传实验材料失败');

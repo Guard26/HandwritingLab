@@ -1,0 +1,22 @@
+# HandwritingLab v0.3.2 核心依赖版本约束（PyTorch/torchvision 由安装脚本按本机硬件自动匹配）
+diffusers==0.22.0
+huggingface-hub==0.23.5
+transformers==4.44.2
+accelerate>=1.0.0,<2.0.0
+safetensors>=0.4.5,<1.0.0
+pyyaml>=6.0.0,<7.0.0
+numpy>=1.26.0,<3.0.0
+scipy>=1.12.0,<2.0.0
+pillow>=10.0.0,<14.0.0
+opencv-python>=4.9.0,<6.0.0
+kornia>=0.7.0,<1.0.0
+info-nce-pytorch==0.1.4
+matplotlib>=3.8.0,<4.0.0
+pandas>=2.1.0,<3.0.0
+openpyxl>=3.1.0,<4.0.0
+pypdf>=4.0.0,<7.0.0
+python-pptx>=0.6.23,<2.0.0
+pymupdf>=1.24.0,<3.0.0
+fastapi>=0.115.0,<1.0.0
+uvicorn>=0.30.0,<1.0.0
+python-multipart>=0.0.9,<1.0.0

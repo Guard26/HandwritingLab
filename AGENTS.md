@@ -7,7 +7,8 @@
 1. 若尚未克隆则先 `git clone` 到空间充足的目录；
 2. Windows 运行 `powershell -ExecutionPolicy Bypass -File .\setup_windows.ps1`（macOS/Linux 运行 `bash ./setup_unix.sh`）：
    - 自动识别 NVIDIA CUDA (`cu128/124/121/118`)、Intel Arc/Core Ultra 核显 (`xpu`)、Apple Silicon (`mps`) 或核显/CPU 轻量化档位；
-   - 自动执行 `hwlab bootstrap --apply-host` 完成 `local/` 初始化、底模检测补齐与本机已装 AI 宿主（Codex / Claude / Cursor / DeepSeek Harness）安全接入；
+   - 自动执行 `hwlab bootstrap` 完成 `local/` 初始化、固定 commit 与 SHA256 校验底模，并在 `local/mcp_ready/` 生成宿主配置模板；**仅在用户明确同意写入本机宿主全局配置时再传 `--apply-host`**；
+   - 启动本地浏览器画布默认仅监听 `127.0.0.1` 并开启会话 Token 鉴权（禁止无授权暴露 `0.0.0.0`，平板跨设备采字需用户显式启用 `--lan`）；
 3. 读取 `hwlab doctor --json`：
    - 若底模未自动拉取成功（离线环境），告知用户用 `hwlab setup-models --link-ckpt <本地路径>` 导入；
    - **全机型极速开箱策略**：

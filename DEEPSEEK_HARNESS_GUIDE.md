@@ -31,7 +31,7 @@
 
 启动 DeepSeek Harness（例如 `npx @deepseek-ai/dsh web`）后：
 - 后台会自动托管拉起本地 `hwlab studio` 画布服务，**右侧栏直接出现 `HandwritingLab` 标签页**！
-- 如遇到任何端口/权限拦截，也可以随时单独运行 `.\.venv\Scripts\hwlab.exe studio --host 0.0.0.0 --port 8767`，用浏览器或平板直连同一画布！
+- 如遇到任何端口/权限拦截，也可以随时单独运行 `.\.venv\Scripts\hwlab.exe studio --port 8767` 本机打开（需要跨设备平板直连时再显式加 `--lan` 并使用终端生成的一次性 Token 链接）。
 
 ---
 
@@ -40,7 +40,7 @@
 > 首次打开画布时，顶栏会弹出**红色硬性提示**提醒你尚未录入手写数据。
 
 1. **🔥 平板浏览器直写（免 OneNote、免传图切字）**：
-   电脑运行 `.\.venv\Scripts\hwlab.exe studio --host 0.0.0.0 --port 8767`，同 Wi-Fi 下用 iPad / 平板浏览器打开 `http://<电脑IP>:8767` → 点左侧 **`✍️ 在线采字`** → 拿触控笔在米字格里写完基础 150 字（或最优 300 字）→ 点右侧 **「启动本地 GPU 个人模型微调」**（约 1–2 分钟）。
+   电脑运行 `.\.venv\Scripts\hwlab.exe studio --lan --port 8767`（仅开放只读+采字且带随机会话 Token 校验），同 Wi-Fi 下用 iPad / 平板浏览器打开终端打印的带 `?token=` 链接 → 点左侧 **`✍️ 在线采字`** → 拿触控笔在米字格里写完基础 150 字（或最优 300 字）→ 点右侧 **「启动本地 GPU 个人模型微调」**（约 1–2 分钟）。
 2. **传统平板写采字表**：用 `hwlab sheet generate --preset 150` 生成 PNG 写完后，**直接把写好的图片丢进 DeepSeek Harness 对话框**，说一句 *「帮我归档切字并微调个人模型」* 即可。
 
 ---

@@ -540,6 +540,168 @@ def test_bootstrap_check_and_host_detection():
     assert "hosts" in h and "codex" in h["hosts"] and "deepseek_harness" in h["hosts"]
 
 
+def test_studio_auth_cors_and_tool_permissions():
+    import json
+    import socket
+    import threading
+    import time
+    import urllib.error
+    import urllib.request
+    import uvicorn
+    from hwlab.api.studio_server import CAPTURE_WRITE_TOOLS, READ_ONLY_TOOLS, create_studio_app
+
+    app = create_studio_app(session_token="unit-test-secret-token", lan_scope="capture")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+
+    cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    server = uvicorn.Server(cfg)
+    th = threading.Thread(target=server.run, daemon=True)
+    th.start()
+
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(40):
+            try:
+                with urllib.request.urlopen(f"{base}/api/health", timeout=1) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.1)
+
+        # 1. 回环 GET / 注入 <meta name="hwlab-token"> 且禁止缓存
+        with urllib.request.urlopen(f"{base}/", timeout=3) as r:
+            html = r.read().decode("utf-8")
+            assert '<meta name="hwlab-token" content="unit-test-secret-token">' in html
+            assert "no-store" in r.headers.get("Cache-Control", "")
+
+        # 2. 未带 Token 调用工具必须返回 401
+        req_unauth = urllib.request.Request(
+            f"{base}/api/tool/hwlab_status",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_unauth, timeout=3)
+            raise AssertionError("未认证请求不应放行")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+
+        # 3. 携正确 X-HWLAB-Token 调用白名单只读工具必须成功
+        req_ok = urllib.request.Request(
+            f"{base}/api/tool/hwlab_status",
+            data=b"{}",
+            headers={"Content-Type": "application/json", "X-HWLAB-Token": "unit-test-secret-token"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_ok, timeout=3) as r:
+            body = json.loads(r.read().decode("utf-8"))
+            assert body["ok"] is True
+
+        # 4. 未授权未知工具返回 403
+        req_bad_tool = urllib.request.Request(
+            f"{base}/api/tool/evil_exec_tool",
+            data=b"{}",
+            headers={"Content-Type": "application/json", "X-HWLAB-Token": "unit-test-secret-token"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_bad_tool, timeout=3)
+            raise AssertionError("未知工具不应被放行")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403
+
+        # 5. 外部恶意 Origin 请求绝不允许返回 Access-Control-Allow-Origin: * 或回显恶意域
+        req_cors = urllib.request.Request(
+            f"{base}/api/health",
+            headers={"Origin": "https://evil.example"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req_cors, timeout=3) as r:
+            acao = r.headers.get("Access-Control-Allow-Origin")
+            assert acao is None or acao not in ("*", "https://evil.example")
+
+        assert "hwlab_app_save_char" in CAPTURE_WRITE_TOOLS
+        assert "hwlab_status" in READ_ONLY_TOOLS
+    finally:
+        server.should_exit = True
+        th.join(timeout=5)
+
+
+def test_studio_upload_magic_size_and_unique_name():
+    import asyncio
+    import io
+    import tempfile
+    from fastapi import HTTPException
+    from starlette.datastructures import UploadFile
+    from hwlab.api.studio_server import ALLOWED_MATERIAL_EXTS, _stream_save_upload, validate_file_magic
+
+    # 1. 魔数校验：正常过、伪造拦
+    assert validate_file_magic(".pdf", b"%PDF-1.7\n...") is True
+    assert validate_file_magic(".pdf", b"MZ\x90\x00not_a_pdf") is False
+    assert validate_file_magic(".png", b"\x89PNG\r\n\x1a\nxxxx") is True
+    assert validate_file_magic(".png", b"<script>alert(1)</script>") is False
+    assert validate_file_magic(".md", "# 实验报告\n".encode("utf-8")) is True
+    assert validate_file_magic(".md", b"abc\x00binary") is False
+
+    # 2. 流式保存：同名覆盖防护 + 超大拒绝 + 失败无 .part 残留
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        f1 = UploadFile(filename="../../evil/../report.pdf", file=io.BytesIO(b"%PDF-1.7\nhello"))
+        f2 = UploadFile(filename="report.pdf", file=io.BytesIO(b"%PDF-1.7\nhello"))
+        p1 = asyncio.run(_stream_save_upload(f1, d, frozenset({".pdf"}), 1024))
+        p2 = asyncio.run(_stream_save_upload(f2, d, frozenset({".pdf"}), 1024))
+        assert p1.exists() and p2.exists() and p1 != p2 and p1.parent == d.resolve()
+
+        f_big = UploadFile(filename="big.pdf", file=io.BytesIO(b"%PDF-1.7\n" + b"a" * 2048))
+        try:
+            asyncio.run(_stream_save_upload(f_big, d, frozenset({".pdf"}), 512))
+            raise AssertionError("超过体积上限应触发 413")
+        except HTTPException as exc:
+            assert exc.status_code == 413
+        assert not list(d.glob("*.part"))
+        assert ".png" in ALLOWED_MATERIAL_EXTS
+
+
+def test_bootstrap_sha256_and_pinned_commit():
+    import tempfile
+    from hwlab.bootstrap import (
+        BASE_CKPT_ZIP_SHA256,
+        PINNED_FONTDIFFUSER_COMMIT,
+        check_base_models,
+        compute_file_sha256,
+    )
+
+    assert len(PINNED_FONTDIFFUSER_COMMIT) == 40
+    assert len(BASE_CKPT_ZIP_SHA256) == 64
+    with tempfile.TemporaryDirectory() as td:
+        fp = Path(td) / "sample.bin"
+        fp.write_bytes(b"handwriting-lab")
+        digest = compute_file_sha256(fp)
+        assert len(digest) == 64 and digest == compute_file_sha256(fp)
+    st = check_base_models()
+    assert st["pinned_commit"] == PINNED_FONTDIFFUSER_COMMIT
+
+
+def test_all_component_versions_aligned():
+    import json
+    import re
+    import hwlab
+
+    root = find_project_root()
+    ver = hwlab.__version__
+    pyproj = (root / "pyproject.toml").read_text(encoding="utf-8")
+    m = re.search(r'^version\s*=\s*"([^"]+)"', pyproj, re.MULTILINE)
+    assert m and m.group(1) == ver
+    dsh_pkg = json.loads((root / "plugins" / "deepseek-harness" / "package.json").read_text(encoding="utf-8"))
+    web_pkg = json.loads((root / "web" / "package.json").read_text(encoding="utf-8"))
+    assert dsh_pkg["version"] == ver
+    assert web_pkg["version"] == ver
+
+
+
 
 
 

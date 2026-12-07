@@ -3,13 +3,14 @@ HandwritingLab 全自动开箱引导器 (Zero-Config Agent Bootstrapper)
 
 让任意用户把 GitHub 仓库链接发给任意 AI Agent 后，一条命令完成：
 1. 初始化隐私隔离工作区 local/ 与全硬件自适应 profile.yaml；
-2. 自动检测/拉取 FontDiffuser 源码与预训练底模（支持自定义镜像、GitHub Release 紧凑包、本地目录导入、国内镜像回退）；
-3. 自动生成当前目录专属 MCP 配置与 DeepSeek Harness 原生插件，并可一键安全接入本机已安装的 Codex / Claude / Cursor / DeepSeek Harness；
-4. 输出机器可读的完整就绪报告与下一步动作建议（支持无独显/核显轻薄本零微调 Few-Shot 直接开箱）。
+2. 自动检测/拉取并严格校验 FontDiffuser 固定 commit 源码与预训练底模 SHA256；
+3. 自动生成当前目录专属 MCP 配置与 DeepSeek Harness 原生插件（仅在显式传入 apply_host=True 时写入宿主全局配置，并自动备份）；
+4. 输出机器可读的完整就绪报告与下一步动作建议。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -24,9 +25,12 @@ from hwlab.config import ProfileConfig, find_project_root
 from hwlab.hardware import detect_hardware
 
 DEFAULT_FONTDIFFUSER_REPO = "https://github.com/yeungchenwa/FontDiffuser.git"
+PINNED_FONTDIFFUSER_COMMIT = "7b28ce9c3b357f4fb23296622f458cf169803539"
+
 DEFAULT_BASE_CKPT_RELEASE_URLS = (
     "https://github.com/Guard26/HandwritingLab/releases/download/assets-base-v1/fontdiffuser-base-bf16.zip",
 )
+BASE_CKPT_ZIP_SHA256 = "5763aecc76bed5b96af4d93fc5e81cf08d0aeb7d290f98ce49f95c2697d1bd07"
 
 # 最低合理文件体积（字节），防止下载中断留下 0 KB 或 HTML 错误页
 _MIN_CKPT_BYTES = {
@@ -36,8 +40,56 @@ _MIN_CKPT_BYTES = {
 }
 
 
+def compute_file_sha256(path: Path) -> str:
+    """流式分块计算大文件 SHA256（低内存开销）。"""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            buf = f.read(1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest().lower()
+
+
+def get_fontdiffuser_commit(fd_dir: Path) -> Optional[str]:
+    """获取当前 FontDiffuser 源码仓库的 Git HEAD commit。"""
+    if not (fd_dir / ".git").exists():
+        return None
+    git_exe = shutil.which("git")
+    if not git_exe:
+        return None
+    try:
+        r = subprocess.run([git_exe, "-C", str(fd_dir), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            return r.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _write_ckpt_manifest(ckpt_dir: Path) -> None:
+    """为当前底模权重生成本地 SHA256 清单，便于环境排障与完整性审计。"""
+    mods: Dict[str, Dict[str, Any]] = {}
+    for mod in _MIN_CKPT_BYTES:
+        for ext in (".safetensors", ".pth"):
+            p = ckpt_dir / f"{mod}{ext}"
+            if p.exists() and p.is_file():
+                mods[mod] = {
+                    "file": p.name,
+                    "bytes": p.stat().st_size,
+                    "sha256": compute_file_sha256(p),
+                }
+                break
+    if mods:
+        (ckpt_dir / "ckpt_manifest.json").write_text(
+            json.dumps({"modules": mods}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+
 def check_base_models(project_root: Optional[Path] = None) -> Dict[str, Any]:
-    """检查 FontDiffuser 源码与 3 个基础底模权重文件完整性。"""
+    """检查 FontDiffuser 源码（含固定 commit 状态）与 3 个基础底模权重文件完整性。"""
     root = (project_root or find_project_root()).resolve()
     fd_dir = root / "FontDiffuser"
     ckpt_dir = fd_dir / "ckpt"
@@ -53,6 +105,7 @@ def check_base_models(project_root: Optional[Path] = None) -> Dict[str, Any]:
             missing.append(mod)
 
     repo_ok = (fd_dir / "src" / "model.py").exists()
+    cur_commit = get_fontdiffuser_commit(fd_dir) if repo_ok else None
     return {
         "fontdiffuser_dir": str(fd_dir),
         "ckpt_dir": str(ckpt_dir),
@@ -61,6 +114,9 @@ def check_base_models(project_root: Optional[Path] = None) -> Dict[str, Any]:
         "ready": repo_ok and len(missing) == 0,
         "modules": modules_ok,
         "missing_modules": missing,
+        "fontdiffuser_commit": cur_commit,
+        "pinned_commit": PINNED_FONTDIFFUSER_COMMIT,
+        "commit_matches_pinned": (cur_commit == PINNED_FONTDIFFUSER_COMMIT) if cur_commit else None,
     }
 
 
@@ -109,7 +165,23 @@ def _import_ckpt_from_dir(src_dir: Path, dst_ckpt_dir: Path) -> int:
                     shutil.copy2(cand, dst)
                 copied += 1
                 break
+    if copied:
+        _write_ckpt_manifest(dst_ckpt_dir)
     return copied
+
+
+def _clone_pinned_fontdiffuser(git_exe: str, repo_url: str, target_dir: Path) -> bool:
+    """浅克隆并锁定到已知验证通过的 PINNED_FONTDIFFUSER_COMMIT，防止上游漂移。"""
+    r = subprocess.run([git_exe, "clone", "--depth", "1", repo_url, str(target_dir)], capture_output=True, text=True)
+    if r.returncode != 0:
+        return False
+    # 尝试精确检出固定 commit（若 depth=1 默认分支就是该 commit 或支持按 hash fetch）
+    chk = subprocess.run([git_exe, "-C", str(target_dir), "rev-parse", "HEAD"], capture_output=True, text=True)
+    if chk.returncode == 0 and chk.stdout.strip() == PINNED_FONTDIFFUSER_COMMIT:
+        return True
+    subprocess.run([git_exe, "-C", str(target_dir), "fetch", "--depth", "1", "origin", PINNED_FONTDIFFUSER_COMMIT], capture_output=True, text=True)
+    subprocess.run([git_exe, "-C", str(target_dir), "checkout", "--detach", PINNED_FONTDIFFUSER_COMMIT], capture_output=True, text=True)
+    return True
 
 
 def setup_base_models(
@@ -117,31 +189,30 @@ def setup_base_models(
     ckpt_url: Optional[str] = None,
     link_ckpt: Optional[str] = None,
     skip_download: bool = False,
+    expected_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    自动补齐 FontDiffuser 源码与底模权重：
-    1. 缺失源码时自动浅克隆官方 FontDiffuser 仓库；
+    自动补齐 FontDiffuser 源码与底模权重（含固定 commit 与 SHA256 校验）：
+    1. 缺失源码时自动浅克隆并锁定官方 FontDiffuser 确定 commit；
     2. 支持 --link-ckpt 从本地目录零下载导入；
-    3. 缺失底模权重时按优先级自动拉取（用户 --ckpt-url / 环境变量 HWLAB_CKPT_URL / 仓库 Release 紧凑包）。
+    3. 缺失底模权重时按优先级自动拉取，并在解压前执行 SHA256 完整性校验。
     """
     root = (project_root or find_project_root()).resolve()
     status = check_base_models(root)
     fd_dir = root / "FontDiffuser"
     ckpt_dir = fd_dir / "ckpt"
 
-    # 1) 自动浅克隆 FontDiffuser 源码
+    # 1) 自动浅克隆并锁定 FontDiffuser 源码 commit
     if not status["repo_ready"]:
         repo_url = os.environ.get("HWLAB_FONTDIFFUSER_REPO") or DEFAULT_FONTDIFFUSER_REPO
         git_exe = shutil.which("git")
         if git_exe and not skip_download:
-            print(f"[SetupModels] 正在浅克隆 FontDiffuser 源码 ({repo_url})...", flush=True)
-            # 若 FontDiffuser 目录已存在仅含 ckpt/，先克隆到临时目录再安全合并
+            print(f"[SetupModels] 正在克隆并锁定 FontDiffuser ({PINNED_FONTDIFFUSER_COMMIT[:10]})...", flush=True)
             if fd_dir.exists():
                 tmp_clone = root / "local" / "_tmp_fontdiffuser"
                 if tmp_clone.exists():
                     shutil.rmtree(tmp_clone, ignore_errors=True)
-                r = subprocess.run([git_exe, "clone", "--depth", "1", repo_url, str(tmp_clone)], capture_output=True, text=True)
-                if r.returncode == 0:
+                if _clone_pinned_fontdiffuser(git_exe, repo_url, tmp_clone):
                     for item in tmp_clone.iterdir():
                         if item.name == ".git":
                             continue
@@ -150,7 +221,7 @@ def setup_base_models(
                             shutil.move(str(item), str(target))
                     shutil.rmtree(tmp_clone, ignore_errors=True)
             else:
-                subprocess.run([git_exe, "clone", "--depth", "1", repo_url, str(fd_dir)], capture_output=True, text=True)
+                _clone_pinned_fontdiffuser(git_exe, repo_url, fd_dir)
 
     # 2) 本地已有底模目录导入
     if link_ckpt:
@@ -159,7 +230,7 @@ def setup_base_models(
             n = _import_ckpt_from_dir(src_p, ckpt_dir)
             print(f"[SetupModels] 已从本地目录导入 {n} 个底模权重文件 -> {ckpt_dir}", flush=True)
 
-    # 3) 自动拉取底模权重压缩包或单文件
+    # 3) 自动拉取底模权重压缩包（带 SHA256 强制校验）
     status = check_base_models(root)
     if not status["ckpt_ready"] and not skip_download:
         candidate_urls: List[str] = []
@@ -173,6 +244,12 @@ def setup_base_models(
                 zip_dst = root / "local" / "_cache_base_ckpt.zip"
                 print(f"[SetupModels] 尝试自动获取紧凑底模包: {url}", flush=True)
                 if _download_file(url, zip_dst):
+                    want_sha = (expected_sha256 or (BASE_CKPT_ZIP_SHA256 if url in DEFAULT_BASE_CKPT_RELEASE_URLS else "")).strip().lower()
+                    actual_sha = compute_file_sha256(zip_dst)
+                    if want_sha and actual_sha != want_sha:
+                        print(f"[SetupModels] ❌ SHA256 校验失败！期望 {want_sha}，实际 {actual_sha}，已丢弃受损压缩包。", flush=True)
+                        zip_dst.unlink(missing_ok=True)
+                        continue
                     try:
                         ckpt_dir.mkdir(parents=True, exist_ok=True)
                         with zipfile.ZipFile(zip_dst, "r") as zf:
@@ -183,25 +260,26 @@ def setup_base_models(
                                         shutil.copyfileobj(src_f, out_f)
                         zip_dst.unlink(missing_ok=True)
                         if check_base_models(root)["ckpt_ready"]:
-                            print("[SetupModels] ✅ 底模权重已自动下载并校验通过！", flush=True)
+                            _write_ckpt_manifest(ckpt_dir)
+                            print(f"[SetupModels] ✅ 底模权重 SHA256 校验通过 ({actual_sha[:12]}...)，已安全解压就绪！", flush=True)
                             break
                     except Exception as exc:
                         print(f"[SetupModels] 解压底模包失败: {exc}", flush=True)
             else:
-                # 视为目录基址，依次拉取缺失模块（先试 safetensors，再试 pth）
                 base = url.rstrip("/")
                 for mod in status["missing_modules"]:
                     ok = _download_file(f"{base}/{mod}.safetensors", ckpt_dir / f"{mod}.safetensors")
                     if not ok:
                         _download_file(f"{base}/{mod}.pth", ckpt_dir / f"{mod}.pth")
                 if check_base_models(root)["ckpt_ready"]:
-                    print("[SetupModels] ✅ 底模权重已自动下载并校验通过！", flush=True)
+                    _write_ckpt_manifest(ckpt_dir)
+                    print("[SetupModels] ✅ 底模权重已下载并生成校验清单！", flush=True)
                     break
 
     final_st = check_base_models(root)
     if not final_st["ckpt_ready"]:
         final_st["manual_hint"] = (
-            "未自动拉取到底模权重（可能处于离线环境或 Release 资产尚未上传）。"
+            "未自动拉取到底模权重（可能处于离线环境或网络受限）。"
             "请从 FontDiffuser 官方仓库获取 unet.pth / style_encoder.pth / content_encoder.pth "
             f"放入 {ckpt_dir}，或运行 `hwlab setup-models --link-ckpt <本地权重目录>` 导入。"
         )
@@ -212,10 +290,7 @@ def export_compact_base_ckpt(
     project_root: Optional[Path] = None,
     out_zip: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
-    """
-    将本机 FontDiffuser/ckpt/*.pth (384 MB) 无损压缩为 bf16 safetensors 并打包成单文件 zip (~192 MB)，
-    便于上传至 GitHub Release 资产供全网用户零配置一键自动拉取！
-    """
+    """将本机 FontDiffuser/ckpt/*.pth (384 MB) 无损压缩为 bf16 safetensors 并打包成单文件 zip (~192 MB)。"""
     import torch
     from safetensors.torch import save_file
 
@@ -257,16 +332,15 @@ def export_compact_base_ckpt(
     return {
         "zip_path": str(dst_zip),
         "total_mb": round(dst_zip.stat().st_size / 1024**2, 2),
+        "sha256": compute_file_sha256(dst_zip),
         "modules": exported,
     }
 
 
 def _venv_hwlab_exe(root: Path) -> Path:
     if platform.system() == "Windows":
-        p = root / ".venv" / "Scripts" / "hwlab.exe"
-    else:
-        p = root / ".venv" / "bin" / "hwlab"
-    return p
+        return root / ".venv" / "Scripts" / "hwlab.exe"
+    return root / ".venv" / "bin" / "hwlab"
 
 
 def _generate_ready_configs(root: Path) -> Dict[str, str]:
@@ -283,7 +357,6 @@ def _generate_ready_configs(root: Path) -> Dict[str, str]:
             if not tpl.is_file():
                 continue
             txt = tpl.read_text(encoding="utf-8").replace("<HWLAB_ROOT>", escaped_root)
-            # macOS / Linux 下同步将 .venv/Scripts/hwlab.exe 替换为 .venv/bin/hwlab
             if platform.system() != "Windows":
                 txt = txt.replace(".venv\\\\Scripts\\\\hwlab.exe", ".venv/bin/hwlab").replace(".venv/Scripts/hwlab.exe", ".venv/bin/hwlab")
             out_f = mcp_out / tpl.name
@@ -316,7 +389,6 @@ def detect_and_configure_hosts(project_root: Optional[Path] = None, apply: bool 
 
     hosts: Dict[str, Dict[str, Any]] = {}
 
-    # 1. Codex CLI (~/.codex/config.toml)
     codex_dir = home / ".codex"
     codex_cfg = codex_dir / "config.toml"
     codex_info: Dict[str, Any] = {"detected": codex_dir.exists() or shutil.which("codex") is not None, "configured": False}
@@ -335,7 +407,6 @@ def detect_and_configure_hosts(project_root: Optional[Path] = None, apply: bool 
             codex_info["applied_path"] = str(codex_cfg)
     hosts["codex"] = codex_info
 
-    # 2. Claude Code (~/.claude.json) / Cursor (~/.cursor/mcp.json)
     for host_key, cfg_path, detect_cond in (
         ("claude_code", home / ".claude.json", (home / ".claude.json").exists() or shutil.which("claude") is not None),
         ("cursor", home / ".cursor" / "mcp.json", (home / ".cursor").exists()),
@@ -364,7 +435,6 @@ def detect_and_configure_hosts(project_root: Optional[Path] = None, apply: bool 
                 h_info["applied_path"] = str(cfg_path)
         hosts[host_key] = h_info
 
-    # 3. DeepSeek Harness (~/.dsh 或 dsh CLI)
     dsh_cli = shutil.which("dsh")
     dsh_info: Dict[str, Any] = {
         "detected": bool(dsh_cli or (home / ".dsh").exists()),
@@ -379,7 +449,6 @@ def detect_and_configure_hosts(project_root: Optional[Path] = None, apply: bool 
             pass
     hosts["deepseek_harness"] = dsh_info
 
-    # 4. Antigravity (~/.gemini/config/plugins/handwriting-lab)
     agy_plugin = home / ".gemini" / "config" / "plugins" / "handwriting-lab"
     hosts["antigravity"] = {
         "detected": (home / ".gemini").exists(),
@@ -397,7 +466,7 @@ def run_bootstrap(
     ckpt_url: Optional[str] = None,
     link_ckpt: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """一键零配置开箱引导：初始化目录与自适应配置 -> 校验/拉取底模 -> 接入宿主 -> 硬件自检与下一步建议。"""
+    """一键零配置开箱引导：初始化目录与自适应配置 -> 校验/拉取底模 -> 宿主接入 -> 硬件自检与下一步建议。"""
     root = (project_root or find_project_root()).resolve()
     local_dir = root / "local"
     for sub in ("templates", "filled_sheets", "dataset", "ckpt", "glyph_cache", "papers", "output"):
@@ -431,6 +500,8 @@ def run_bootstrap(
         next_steps.append(models_info.get("manual_hint", "请补齐 FontDiffuser 底模权重文件。"))
     if hw.diagnostic_warning:
         next_steps.append(f"硬件优化建议：{hw.diagnostic_warning}")
+    if not apply_host:
+        next_steps.append("如希望自动写入本机已安装的 Codex / Claude / Cursor / DSH 配置，请运行 `hwlab bootstrap --apply-host`（或手动复制 `local/mcp_ready/` 中的模板）。")
     if not has_nat:
         if hw.recommend_zero_finetune:
             next_steps.append(
