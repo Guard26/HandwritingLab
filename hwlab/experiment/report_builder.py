@@ -321,6 +321,7 @@ def validate_report(
     profile_path: Optional[Union[str, Path]] = None,
     images_dir: Optional[Union[str, Path]] = None,
     state_path: Optional[Union[str, Path]] = None,
+    include_workflow_issues: bool = True,
 ) -> Dict[str, Any]:
     """
     手写渲染前的铁面一致性与质量审计闸门（v0.5.0）：
@@ -394,20 +395,22 @@ def validate_report(
     claims = _parse_report_claims(text)
     loaded_summary: Optional[Dict[str, Any]] = None
 
-    # 自动发现同工作区下的 experiment_state.json
+    # 自动发现同工作区下的 experiment_state.json（由 Workflow 自身调用时显式关闭，避免读到更新前旧状态）
     eff_state_path: Optional[Path] = Path(state_path).resolve() if state_path else None
-    if eff_state_path is None:
+    if include_workflow_issues and eff_state_path is None:
         for cand in (mp.parent / "experiment_state.json", mp.parent / "output" / "experiment_state.json", mp.parent.parent / "experiment_state.json"):
             if cand.exists():
                 eff_state_path = cand
                 break
 
-    if eff_state_path is not None and eff_state_path.exists():
+    if include_workflow_issues and eff_state_path is not None and eff_state_path.exists():
         try:
             st_data = json.loads(eff_state_path.read_text(encoding="utf-8-sig"))
-            # 继承工作流内未决的 blocker / confirmation
+            # 仅继承上游采集/分析阶段未决的 blocker / confirmation，避免把本轮即将重算的校验 stage 旧问题回环锁定
             wf_mgr = IssueManager(st_data.get("issues") or [])
             for it in wf_mgr.sorted_issues(only_open=True):
+                if it.stage in ("validate", "report", "plot", "glyphs", "render"):
+                    continue
                 if it.severity == SEVERITY_BLOCKER:
                     _add_err(
                         code=it.code,

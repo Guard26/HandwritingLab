@@ -76,7 +76,11 @@ FULL_WRITE_TOOLS: FrozenSet[str] = frozenset(
         "hwlab_generate_report",
         "hwlab_exp_resolve_issue",
         "hwlab_exp_update_data",
+        "hwlab_exp_revert_modification",
+        "hwlab_exp_approve_report",
         "hwlab_app_save_md",
+        "hwlab_app_workspaces",
+        "hwlab_app_approve_report",
         "hwlab_app_export",
         "hwlab_app_materials",
         "hwlab_app_rules",
@@ -327,10 +331,11 @@ def create_studio_app(
         )
 
         def _run() -> Dict[str, Any]:
+            c_source = "studio_ui" if role == "local" else "lan_capture"
             if heavy:
                 with gpu_lock:
-                    return dispatch_tool(tool_name, body)
-            return dispatch_tool(tool_name, body)
+                    return dispatch_tool(tool_name, body, caller_source=c_source)
+            return dispatch_tool(tool_name, body, caller_source=c_source)
 
         try:
             data = await asyncio.to_thread(_run)
@@ -378,13 +383,14 @@ def create_studio_app(
         request: Request,
         file: UploadFile = File(...),
         kind: str = Form("auto"),
+        workspace_id: Optional[str] = Form(None),
     ) -> JSONResponse:
         role = _verify_auth(request)
         if role == "lan" and eff_lan_scope != "full":
             raise HTTPException(status_code=403, detail="当前局域网采字模式禁止上传实验材料")
 
         profile = ProfileConfig.load(profile_path)
-        dst_dir = profile.paths.output_dir.parent / "studio_materials" / "inbox"
+        dst_dir = profile.paths.output_dir.parent / "studio_materials" / (workspace_id or "inbox")
         dst = await _stream_save_upload(
             file=file,
             dst_dir=dst_dir,
@@ -396,7 +402,14 @@ def create_studio_app(
             res = await asyncio.to_thread(
                 dispatch_tool,
                 "hwlab_app_materials",
-                {"action": "add_paths", "kind": kind, "paths": [str(dst)], "profile": profile_path},
+                {
+                    "action": "add_paths",
+                    "kind": kind,
+                    "paths": [str(dst)],
+                    "workspace_id": workspace_id,
+                    "profile": profile_path,
+                },
+                "studio_ui",
             )
             return JSONResponse(content={"ok": True, "result": res})
         except Exception as exc:

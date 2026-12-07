@@ -1,30 +1,39 @@
 """
-HandwritingLab 多轮交互实验助教工作流状态机 (Workflow State Machine)
+HandwritingLab 多轮交互实验助教工作流状态机 (Workflow State Machine v0.6.0)
 
-设计原则：
-1. 无问题自动连跑，有问题才暂停集中汇报：仅在存在未决 Blocker / Confirmation 或人工审稿节点才停下；
-2. 脏数据失效链条：一旦上游数据、仪器信息、异常点选择或 OCR 确认发生变更，`spec_hash` 改变并立即将下游摘要、图表、报告草稿与校验结果全部标记 `stale=True`，杜绝使用过期结果；
-3. 不可绕过的硬闸门：`assert_ready_for_render()` 在任何未决 Blocker / Confirmation 或产物过期时拒绝生成最终手写 PDF；
-4. 全程不可变审计日志 `audit_log`：记录每次输入修改、决策理由与批准动作。
+核心设计哲学：
+1. Blocker 禁止手动强关，只能靠修复根因并重新检查通过由引擎自动转为 `auto_resolved`（保留完整历史，复发自动重开）；
+2. 真通道身份盖章与原始数据不可变：`original_spec` 永久冻结；每次人工/Agent 修改记录带 `operation_source` / `decision_basis` 的可撤回变更链 (`modifications`)；
+3. 原子写盘 + 跨进程文件锁 + `revision` 乐观并发锁：防止多线程/多客户端写花或互相盲覆盖 `experiment_state.json`；
+4. 完整 `approval_manifest` + `.approved_snapshot.md` 不可变渲染快照：审核通过后任意关联文件/数据/图表/附件/模板变化均使批准失效，且渲染直读已审快照杜绝 TOCTOU 竞态。
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import secrets
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from hwlab.experiment.analyzer import analyze_experiment, compute_spec_hash, load_experiment_spec
 from hwlab.experiment.issues import (
     SEVERITY_BLOCKER,
     SEVERITY_CONFIRMATION,
-    STATUS_OPEN,
     IssueManager,
 )
 from hwlab.experiment.plotter import plot_experiment_assets
 from hwlab.experiment.report_builder import generate_report_draft, validate_report
+from hwlab.storage import (
+    RevisionConflictError,
+    atomic_write_text,
+    file_lock,
+    read_json_safe,
+    save_json_with_revision,
+    sha256_file,
+    sha256_text,
+)
 
 WORKFLOW_STATES = (
     "INGEST",
@@ -52,20 +61,30 @@ def _utc_now() -> str:
 
 def _try_parse_float(raw: str) -> Optional[float]:
     try:
-        v = float(str(raw).strip())
-        return v
+        return float(str(raw).strip())
     except ValueError:
         return None
 
 
+def _default_basis(operation_source: str) -> str:
+    s = str(operation_source or "cli").strip().lower()
+    if s == "studio_ui":
+        return "direct_user_ui"
+    if s == "mcp_agent":
+        return "agent_relayed_chat"
+    return "direct_user_cli"
+
+
 class ExperimentWorkflow:
-    """持久化物理实验工作流状态机（绑定工作区 `experiment_state.json`）。"""
+    """持久化物理实验工作流状态机（绑定工作区 `experiment_state.json`，原子读写+乐观锁）。"""
 
     def __init__(self, state_path: Union[str, Path], data: Optional[Dict[str, Any]] = None) -> None:
         self.state_path = Path(state_path).resolve()
         self.workspace_dir = self.state_path.parent
         d = copy.deepcopy(data or {})
+        self.revision: int = int(d.get("revision") or 0)
         self.state: str = str(d.get("state") or "INGEST")
+        self.original_spec: Dict[str, Any] = dict(d.get("original_spec") or d.get("spec") or {})
         self.spec: Dict[str, Any] = dict(d.get("spec") or {})
         self.spec_hash: str = str(d.get("spec_hash") or (compute_spec_hash(self.spec) if self.spec else ""))
         self.artifacts: Dict[str, Any] = dict(
@@ -78,6 +97,8 @@ class ExperimentWorkflow:
             }
         )
         self.issue_manager = IssueManager(d.get("issues") or [])
+        self.modifications: List[Dict[str, Any]] = list(d.get("modifications") or [])
+        self.approval: Optional[Dict[str, Any]] = dict(d["approval"]) if isinstance(d.get("approval"), dict) else None
         self.user_approved: bool = bool(d.get("user_approved", False))
         self.approved_spec_hash: Optional[str] = d.get("approved_spec_hash")
         self.approved_by: Optional[str] = d.get("approved_by")
@@ -91,17 +112,19 @@ class ExperimentWorkflow:
         spec: Optional[Dict[str, Any]] = None,
     ) -> "ExperimentWorkflow":
         p = Path(state_path).resolve()
-        if p.exists():
-            raw = json.loads(p.read_text(encoding="utf-8-sig"))
-            wf = cls(p, raw)
-            if spec is not None and not wf.spec:
+        with file_lock(p):
+            if p.exists():
+                raw = read_json_safe(p, {})
+                wf = cls(p, raw)
+                if spec is not None and not wf.spec:
+                    wf.set_spec(spec, reason="initial_spec")
+                    wf.save()
+                return wf
+            wf = cls(p, None)
+            if spec is not None:
                 wf.set_spec(spec, reason="initial_spec")
+            wf.save()
             return wf
-        wf = cls(p, None)
-        if spec is not None:
-            wf.set_spec(spec, reason="initial_spec")
-        wf.save()
-        return wf
 
     def _log(self, event: str, detail: Optional[Dict[str, Any]] = None) -> None:
         self.audit_log.append(
@@ -113,21 +136,28 @@ class ExperimentWorkflow:
             }
         )
 
+    def _invalidate_approval(self, reason: str) -> None:
+        self.user_approved = False
+        self.approved_spec_hash = None
+        if self.approval is not None:
+            self.approval = {**self.approval, "invalidated": True, "invalidated_reason": reason, "invalidated_at": _utc_now()}
+
     def _invalidate_downstream(self, reason: str, old_hash: str, new_hash: str) -> None:
         for key in ("summary", "figures", "report", "validation"):
             art = self.artifacts.setdefault(key, {})
-            if art.get("path") or art.get("dir") or art.get("md_path") or art.get("result") is not None:
+            if art.get("path") or art.get("dir") or art.get("md_path") or art.get("result") is not None or key == "validation":
                 art["stale"] = True
         if isinstance(self.artifacts.get("validation"), dict):
             self.artifacts["validation"]["passed"] = False
-        self.user_approved = False
-        self.approved_spec_hash = None
+        self._invalidate_approval(reason)
         self.state = "REANALYZE"
         self._log("invalidate_downstream", {"reason": reason, "old_hash": old_hash[:12], "new_hash": new_hash[:12]})
 
     def set_spec(self, spec: Dict[str, Any], reason: str = "update_spec") -> bool:
         new_spec = copy.deepcopy(spec)
         new_hash = compute_spec_hash(new_spec)
+        if not self.original_spec:
+            self.original_spec = copy.deepcopy(new_spec)
         changed = bool(self.spec_hash and new_hash != self.spec_hash)
         old_hash = self.spec_hash
         self.spec = new_spec
@@ -139,12 +169,13 @@ class ExperimentWorkflow:
         return changed
 
     def _sync_state_from_issues(self) -> None:
+        val_art = self.artifacts.get("validation") or {}
         if self.issue_manager.has_open_blockers():
             self.state = "BLOCKED"
         elif self.issue_manager.has_open_confirmations():
             self.state = "NEEDS_CONFIRMATION"
-        elif self.artifacts.get("validation", {}).get("passed") and not self.artifacts.get("validation", {}).get("stale"):
-            self.state = "USER_APPROVAL" if self.user_approved else "REPORT_REVIEW"
+        elif val_art.get("passed") and not val_art.get("stale"):
+            self.state = "USER_APPROVAL" if (self.user_approved and self.approval and not self.approval.get("invalidated")) else "REPORT_REVIEW"
         elif self.artifacts.get("report", {}).get("md_path") and not self.artifacts.get("report", {}).get("stale"):
             self.state = "REPORT_REVIEW"
         elif self.artifacts.get("summary", {}).get("path") and not self.artifacts.get("summary", {}).get("stale"):
@@ -164,14 +195,12 @@ class ExperimentWorkflow:
         eff_out = Path(out_json).resolve() if out_json else (self.workspace_dir / "analysis_summary.json")
         summary = analyze_experiment(self.spec, out_json=eff_out)
 
-        # 用最新分析期问题覆盖 analyze/fit/derived/units/ocr 阶段，保留人工已做过的决定
-        new_mgr = IssueManager()
-        # 保留当前仍在非分析阶段（如 validate/report/glyphs）已有的问题
-        for old_it in self.issue_manager.list_issues():
-            if old_it.stage in ("validate", "report", "plot", "glyphs", "render"):
-                new_mgr.extend_from_dicts([old_it])
-        new_mgr.extend_from_dicts(summary.get("issues") or [])
-        self.issue_manager = new_mgr
+        # 不删除历史：对分析阶段问题执行 auto_resolved / reopened 同步
+        self.issue_manager.reconcile_stage_issues(
+            stages=("ocr", "units", "analyze", "fit", "derived"),
+            fresh_issues=summary.get("issues") or [],
+            spec_hash=summary["spec_hash"],
+        )
 
         self.spec_hash = summary["spec_hash"]
         self.artifacts["summary"] = {
@@ -192,6 +221,7 @@ class ExperimentWorkflow:
         self.save()
         summary["workflow_state"] = self.state
         summary["state_path"] = str(self.state_path)
+        summary["revision"] = self.revision
         summary["concise_issues"] = self.issue_manager.format_concise_report()
         return summary
 
@@ -213,6 +243,7 @@ class ExperimentWorkflow:
             "stale": False,
             "updated_at": _utc_now(),
         }
+        self._invalidate_approval("图表已重新生成")
         self._log("run_plots", {"count": info.get("count", 0)})
         self.save()
         return info
@@ -243,6 +274,9 @@ class ExperimentWorkflow:
             "stale": False,
             "updated_at": _utc_now(),
         }
+        self.artifacts["validation"]["stale"] = True
+        self.artifacts["validation"]["passed"] = False
+        self._invalidate_approval("已生成新报告草稿")
         self._sync_state_from_issues()
         self._log("build_draft", {"md_path": str(eff_md)})
         self.save()
@@ -259,15 +293,41 @@ class ExperimentWorkflow:
             raise FileNotFoundError("未找到待校验的 Markdown 报告，请先生成或传入 md_path")
         sum_p = (self.artifacts.get("summary") or {}).get("path")
         eff_img = images_dir or (self.artifacts.get("figures") or {}).get("dir")
+
+        # 避免 validate_report 读到旧 state 文件未更新时的 stale，自身已由本方法负责刷新 validation
         val = validate_report(
             md_path=eff_md,
             summary_path=sum_p,
             profile_path=profile_path,
             images_dir=eff_img,
-            state_path=self.state_path,
+            state_path=None,
+            include_workflow_issues=False,
+        )
+        if not self.artifacts.get("report", {}).get("md_path"):
+            self.artifacts["report"]["md_path"] = str(eff_md)
+            self.artifacts["report"]["spec_hash"] = self.spec_hash
+            self.artifacts["report"]["stale"] = False
+
+        # 将校验问题全部回灌 IssueManager（仅保留当前校验周期产出，且先继承工作流现存阻塞/确认状态）
+        self.issue_manager.reconcile_stage_issues(
+            stages=("validate", "report", "plot", "glyphs", "render"),
+            fresh_issues=[
+                it for it in (val.get("issues") or []) if it.get("stage") in ("validate", "report", "plot", "glyphs", "render")
+            ],
+            spec_hash=self.spec_hash,
+        )
+
+        # 若分析层有过期或未解决的 Blocker/Confirmation，同样不得放行通过
+        sum_stale = bool((self.artifacts.get("summary") or {}).get("stale"))
+        rep_stale = bool((self.artifacts.get("report") or {}).get("stale"))
+        eff_passed = (
+            bool(val["passed"])
+            and not sum_stale
+            and not rep_stale
+            and self.issue_manager.can_render()
         )
         self.artifacts["validation"] = {
-            "passed": bool(val["passed"]),
+            "passed": eff_passed,
             "spec_hash": self.spec_hash,
             "stale": False,
             "updated_at": _utc_now(),
@@ -275,40 +335,106 @@ class ExperimentWorkflow:
             "warnings": val.get("warnings") or [],
         }
         self._sync_state_from_issues()
-        if not val["passed"]:
+        if not eff_passed:
             self.state = "BLOCKED"
-        self._log("run_validate", {"passed": bool(val["passed"]), "error_count": len(val.get("errors") or [])})
+        self._log("run_validate", {"passed": eff_passed, "error_count": len(val.get("errors") or [])})
         self.save()
+
+        snap = self.snapshot()
+        val["passed"] = eff_passed
+        val["can_render"] = snap["can_render"]
         val["workflow_state"] = self.state
+        val["issue_counts"] = snap["issue_counts"]
+        val["issues"] = snap["issues"]
         return val
 
-    def update_data(self, patch: Dict[str, Any], auto_reanalyze: bool = True) -> Dict[str, Any]:
-        """
-        修改实验测量数据、拟合参数、仪器精度或 OCR 确认值：
-        1. 支持按测量量 `symbol` 做精准部分补丁 (`measurement_updates: {"T": {"values": ..., "instrument_error": ...}}`)；
-        2. 支持按 OCR 索引做修正 (`ocr_updates: [{"index": 0, "confirmed": True, "final_value": 1.23}]`)；
-        3. 支持直接顶层合并更新 (`measurements`, `fits`, `derived`, `constants`, `ocr_records`)；
-        4. 一旦内容变化自动标记全部下游产物 stale=True，并按需立即重算！
-        """
+    def _record_modification(
+        self,
+        kind: str,
+        target: str,
+        original_value: Any,
+        corrected_value: Any,
+        operation_source: str,
+        decision_basis: str,
+        reason: str,
+    ) -> str:
+        mod_id = f"mod_{len(self.modifications) + 1}_{secrets.token_hex(3)}"
+        self.modifications.append(
+            {
+                "id": mod_id,
+                "ts": _utc_now(),
+                "kind": kind,
+                "target": target,
+                "original_value": copy.deepcopy(original_value),
+                "corrected_value": copy.deepcopy(corrected_value),
+                "operation_source": operation_source,
+                "decision_basis": decision_basis,
+                "reason": reason,
+                "reversible": True,
+            }
+        )
+        return mod_id
+
+    def update_data(
+        self,
+        patch: Dict[str, Any],
+        auto_reanalyze: bool = True,
+        operation_source: str = "cli",
+        decision_basis: Optional[str] = None,
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        """修改测量值/拟合/OCR 数据（绝不覆写 original_spec，记录可逆修改链，并触发失效重算）。"""
+        eff_source = str(operation_source or "cli").strip().lower()
+        eff_basis = str(decision_basis or _default_basis(eff_source)).strip().lower()
         new_spec = copy.deepcopy(self.spec)
 
         for top_key in ("title", "constants", "measurements", "fits", "derived", "covariances", "ocr_records", "auto_convert_si", "require_instrument_error"):
             if top_key in patch:
+                old_v = new_spec.get(top_key)
                 new_spec[top_key] = copy.deepcopy(patch[top_key])
+                self._record_modification(
+                    kind=f"patch_{top_key}",
+                    target=top_key,
+                    original_value=old_v,
+                    corrected_value=new_spec[top_key],
+                    operation_source=eff_source,
+                    decision_basis=eff_basis,
+                    reason=reason or f"更新 {top_key}",
+                )
 
         meas_updates = patch.get("measurement_updates") or {}
         if isinstance(meas_updates, dict):
             for sym, up in meas_updates.items():
                 for m in new_spec.get("measurements") or []:
                     if (m.get("symbol") or m.get("name")) == sym and isinstance(up, dict):
+                        old_sub = {k: copy.deepcopy(m.get(k)) for k in up.keys()}
                         m.update(copy.deepcopy(up))
+                        self._record_modification(
+                            kind="measurement_update",
+                            target=f"measurement:{sym}",
+                            original_value=old_sub,
+                            corrected_value=up,
+                            operation_source=eff_source,
+                            decision_basis=eff_basis,
+                            reason=reason or f"修改测量量 {sym}",
+                        )
 
         fit_updates = patch.get("fit_updates") or {}
         if isinstance(fit_updates, dict):
             for fname, up in fit_updates.items():
                 for f in new_spec.get("fits") or []:
                     if (f.get("name") == fname or f.get("alias") == fname) and isinstance(up, dict):
+                        old_sub = {k: copy.deepcopy(f.get(k)) for k in up.keys()}
                         f.update(copy.deepcopy(up))
+                        self._record_modification(
+                            kind="fit_update",
+                            target=f"fit:{fname}",
+                            original_value=old_sub,
+                            corrected_value=up,
+                            operation_source=eff_source,
+                            decision_basis=eff_basis,
+                            reason=reason or f"修改拟合 {fname}",
+                        )
 
         ocr_updates = patch.get("ocr_updates") or []
         if isinstance(ocr_updates, list) and ocr_updates:
@@ -318,8 +444,17 @@ class ExperimentWorkflow:
                 sym = upd.get("target_symbol")
                 for rec in recs:
                     if (idx is not None and rec.get("index") == idx) or (sym and rec.get("target_symbol") == sym):
+                        old_ocr = copy.deepcopy(rec)
                         rec.update(copy.deepcopy(upd))
-                        # 同步把确认后的数值写回对应测量值位置
+                        self._record_modification(
+                            kind="ocr_update",
+                            target=f"ocr:{rec.get('target_symbol') or rec.get('index')}",
+                            original_value=old_ocr,
+                            corrected_value=upd,
+                            operation_source=eff_source,
+                            decision_basis=eff_basis,
+                            reason=reason or "OCR 数据确认或修正",
+                        )
                         if "final_value" in upd and rec.get("target_symbol") and rec.get("value_index") is not None:
                             for m in new_spec.get("measurements") or []:
                                 if (m.get("symbol") or m.get("name")) == rec["target_symbol"]:
@@ -329,35 +464,100 @@ class ExperimentWorkflow:
                                         vals[v_idx] = upd["final_value"]
                                         m["values"] = vals
 
-        changed = self.set_spec(new_spec, reason="user_update_data")
+        changed = self.set_spec(new_spec, reason=reason or f"update_data:{eff_source}")
         self.save()
         if auto_reanalyze:
             summary = self.run_analysis()
             return {"updated": changed, "reanalyzed": True, "summary": summary, "workflow": self.snapshot()}
         return {"updated": changed, "reanalyzed": False, "workflow": self.snapshot()}
 
+    def revert_modification(
+        self,
+        mod_id: str,
+        operation_source: str = "studio_ui",
+        decision_basis: Optional[str] = None,
+        auto_reanalyze: bool = True,
+    ) -> Dict[str, Any]:
+        """撤回历史上的单次可逆修改（还原到 original_value 并自动失效重算）。"""
+        eff_source = str(operation_source or "studio_ui").strip().lower()
+        eff_basis = str(decision_basis or _default_basis(eff_source)).strip().lower()
+        target_mod = next((m for m in self.modifications if m.get("id") == mod_id), None)
+        if target_mod is None:
+            raise KeyError(f"找不到对应变更记录: {mod_id}")
+        if not target_mod.get("reversible", True):
+            raise ValueError(f"变更 {mod_id} 不支持撤回")
+
+        new_spec = copy.deepcopy(self.spec)
+        kind = target_mod.get("kind")
+        tgt = str(target_mod.get("target") or "")
+        orig_v = copy.deepcopy(target_mod.get("original_value"))
+
+        if kind == "measurement_update" and tgt.startswith("measurement:"):
+            sym = tgt.split(":", 1)[1]
+            for m in new_spec.get("measurements") or []:
+                if (m.get("symbol") or m.get("name")) == sym and isinstance(orig_v, dict):
+                    for k, v in orig_v.items():
+                        if v is None:
+                            m.pop(k, None)
+                        else:
+                            m[k] = copy.deepcopy(v)
+        elif kind == "fit_update" and tgt.startswith("fit:"):
+            fname = tgt.split(":", 1)[1]
+            for f in new_spec.get("fits") or []:
+                if (f.get("name") == fname or f.get("alias") == fname) and isinstance(orig_v, dict):
+                    f.update(copy.deepcopy(orig_v))
+        elif kind == "ocr_update" and isinstance(orig_v, dict):
+            recs = new_spec.get("ocr_records") or []
+            for idx, rec in enumerate(recs):
+                if rec.get("index") == orig_v.get("index"):
+                    recs[idx] = copy.deepcopy(orig_v)
+                    break
+        elif str(kind).startswith("patch_") and tgt:
+            if orig_v is None:
+                new_spec.pop(tgt, None)
+            else:
+                new_spec[tgt] = copy.deepcopy(orig_v)
+
+        target_mod["reverted"] = True
+        target_mod["reverted_by"] = {"operation_source": eff_source, "decision_basis": eff_basis, "ts": _utc_now()}
+        self.set_spec(new_spec, reason=f"revert:{mod_id}")
+        self.save()
+        if auto_reanalyze:
+            summary = self.run_analysis()
+            return {"reverted": mod_id, "reanalyzed": True, "summary": summary, "workflow": self.snapshot()}
+        return {"reverted": mod_id, "reanalyzed": False, "workflow": self.snapshot()}
+
     def resolve_issue(
         self,
         issue_id: str,
         decision: str,
         rationale: str = "",
-        resolved_by: str = "user",
+        operation_source: str = "cli",
+        decision_basis: Optional[str] = None,
+        user_instruction: str = "",
+        resolved_by: Optional[str] = None,
         auto_reanalyze: bool = True,
     ) -> Dict[str, Any]:
         """
-        处理单个待确认或阻塞问题：
-        - Blocker 严禁由 Agent 私自关闭（resolved_by != "user" 将直接抛 PermissionError）；
-        - 对异常点、OCR 低置信度与仪器误差的决策自动回写 spec 并失效重算，避免过期计算结果留存。
+        处理待确认项 / 建议项（Blocker 严禁手动调用本方法强关）：
+        - 通道来源由调用层真实身份自动盖章，无法由参数伪造；
+        - 异常点与 OCR 决策同步写入可撤回变更记录，并自动失效重算。
         """
+        eff_source = str(operation_source or "cli").strip().lower()
+        eff_basis = str(decision_basis or _default_basis(eff_source)).strip().lower()
+
         issue = self.issue_manager.resolve(
             issue_id=issue_id,
             decision=decision,
             rationale=rationale,
+            operation_source=eff_source,
+            decision_basis=eff_basis,
+            user_instruction=user_instruction,
             resolved_by=resolved_by,
         )
         self._log(
             "resolve_issue",
-            {"issue_id": issue_id, "code": issue.code, "decision": decision, "resolved_by": resolved_by},
+            {"issue_id": issue_id, "code": issue.code, "decision": decision, "operation_source": eff_source},
         )
 
         spec_mutated = False
@@ -369,6 +569,10 @@ class ExperimentWorkflow:
             out_indices = [int(o["index"]) for o in (issue.evidence.get("outliers") or [])]
             for m in new_spec.get("measurements") or []:
                 if (m.get("symbol") or m.get("name")) == sym:
+                    old_sub = {
+                        "outlier_policy": m.get("outlier_policy"),
+                        "confirmed_exclude_indices": copy.deepcopy(m.get("confirmed_exclude_indices")),
+                    }
                     if dec_s.lower() in ("exclude", "剔除", "remove"):
                         m["outlier_policy"] = "exclude"
                         m["confirmed_exclude_indices"] = sorted(
@@ -376,6 +580,15 @@ class ExperimentWorkflow:
                         )
                     else:
                         m["outlier_policy"] = "keep"
+                    self._record_modification(
+                        kind="measurement_update",
+                        target=f"measurement:{sym}",
+                        original_value=old_sub,
+                        corrected_value={"outlier_policy": m["outlier_policy"], "confirmed_exclude_indices": m.get("confirmed_exclude_indices")},
+                        operation_source=eff_source,
+                        decision_basis=eff_basis,
+                        reason=rationale or user_instruction or f"异常值决策: {dec_s}",
+                    )
                     spec_mutated = True
 
         elif issue.code == "OCR_LOW_CONFIDENCE":
@@ -384,6 +597,7 @@ class ExperimentWorkflow:
             parsed_num = _try_parse_float(dec_s)
             for rec in new_spec.get("ocr_records") or []:
                 if rec.get("index") == rec_idx or (target_sym and rec.get("target_symbol") == target_sym):
+                    old_rec = copy.deepcopy(rec)
                     rec["confirmed"] = True
                     if parsed_num is not None:
                         rec["final_value"] = parsed_num
@@ -396,6 +610,15 @@ class ExperimentWorkflow:
                                     if 0 <= int(v_idx) < len(vals):
                                         vals[int(v_idx)] = parsed_num
                                         m["values"] = vals
+                    self._record_modification(
+                        kind="ocr_update",
+                        target=f"ocr:{target_sym or rec_idx}",
+                        original_value=old_rec,
+                        corrected_value={"confirmed": True, "final_value": rec.get("final_value")},
+                        operation_source=eff_source,
+                        decision_basis=eff_basis,
+                        reason=rationale or user_instruction or f"OCR 确认: {dec_s}",
+                    )
                     spec_mutated = True
 
         elif issue.code == "INSTRUMENT_ERROR_REQUIRED":
@@ -403,10 +626,20 @@ class ExperimentWorkflow:
             parsed_err = _try_parse_float(dec_s)
             for m in new_spec.get("measurements") or []:
                 if (m.get("symbol") or m.get("name")) == sym:
+                    old_sub = {"instrument_error": m.get("instrument_error")}
                     if parsed_err is not None:
                         m["instrument_error"] = abs(parsed_err)
                     elif dec_s.lower() in ("zero", "0", "ignore", "use_zero"):
                         m["instrument_error"] = 0.0
+                    self._record_modification(
+                        kind="measurement_update",
+                        target=f"measurement:{sym}",
+                        original_value=old_sub,
+                        corrected_value={"instrument_error": m.get("instrument_error")},
+                        operation_source=eff_source,
+                        decision_basis=eff_basis,
+                        reason=rationale or user_instruction or f"仪器误差确认: {dec_s}",
+                    )
                     spec_mutated = True
 
         reanalyzed = False
@@ -415,10 +648,8 @@ class ExperimentWorkflow:
             self.set_spec(new_spec, reason=f"resolve_{issue.code}")
             if auto_reanalyze:
                 summary = self.run_analysis()
-                # 防止非数据变更导致的已确认提示被重新打开：确保原 issue 维持已解决记录
                 reanalyzed = True
 
-        # 若问题不在分析端重算中（如 validate 阶段非致命提醒），同步刷新状态
         self._sync_state_from_issues()
         self.save()
         return {
@@ -429,20 +660,188 @@ class ExperimentWorkflow:
             "workflow": self.snapshot(),
         }
 
-    def approve_report(self, approved_by: str = "user") -> Dict[str, Any]:
-        if str(approved_by).strip().lower() != "user":
-            raise PermissionError("最终实验报告确认闸门必须由用户本人批准 (approved_by='user')")
-        self.assert_ready_for_render(require_validation=True)
+    def compute_approval_manifest(
+        self,
+        md_path: Optional[Union[str, Path]] = None,
+        images_dir: Optional[Union[str, Path]] = None,
+        attachments: Optional[Sequence[Union[str, Path]]] = None,
+        template_path: Optional[Union[str, Path]] = None,
+        raw_material_paths: Optional[Sequence[Union[str, Path]]] = None,
+    ) -> Tuple[Dict[str, Any], str]:
+        """汇总与最终 PDF 输出相关的全部不可变 Hash 清单及总 `approval_hash`。"""
+        eff_md = Path(md_path).resolve() if md_path else Path(self.artifacts.get("report", {}).get("md_path") or "")
+        if not str(eff_md) or not eff_md.exists():
+            raise FileNotFoundError("计算审批清单时未找到报告 Markdown 文件")
+        md_text = eff_md.read_text(encoding="utf-8-sig")
+        report_md_hash = sha256_text(md_text)
+
+        sum_p_str = (self.artifacts.get("summary") or {}).get("path")
+        if sum_p_str and Path(sum_p_str).exists():
+            analysis_summary_hash = sha256_file(sum_p_str)
+        else:
+            analysis_summary_hash = ""
+
+        # 图表目录哈希（按文件名排序汇总文件真实内容 Hash，确保任何图表改动立即失效）
+        fig_dir_p: Optional[Path] = Path(images_dir).resolve() if images_dir else None
+        if fig_dir_p is None and (self.artifacts.get("figures") or {}).get("dir"):
+            fig_dir_p = Path(self.artifacts["figures"]["dir"]).resolve()
+        fig_hashes: List[Tuple[str, str]] = []
+        if fig_dir_p and fig_dir_p.exists() and fig_dir_p.is_dir():
+            for fp in sorted([p for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp") for p in fig_dir_p.glob(ext)], key=lambda x: x.name):
+                fig_hashes.append((fp.name, sha256_file(fp)))
+        figures_manifest_hash = sha256_text(json.dumps(fig_hashes, ensure_ascii=False))
+
+        # 附件清单哈希（有序+去重）
+        att_items: List[Tuple[str, str]] = []
+        for ap in (attachments or []):
+            p = Path(ap).expanduser().resolve()
+            if p.exists() and p.is_file():
+                att_items.append((p.name, sha256_file(p)))
+        attachments_manifest_hash = sha256_text(json.dumps(att_items, ensure_ascii=False))
+
+        # 原始投递材料清单哈希
+        mat_items: List[Tuple[str, str]] = []
+        for mp_item in (raw_material_paths or []):
+            p = Path(mp_item).expanduser().resolve()
+            if p.exists() and p.is_file():
+                mat_items.append((p.name, sha256_file(p)))
+        raw_materials_hash = sha256_text(json.dumps(mat_items, ensure_ascii=False))
+
+        # 纸张模板 Hash
+        tpl_hash = ""
+        if template_path:
+            tp = Path(template_path).expanduser().resolve()
+            if tp.exists() and tp.is_file():
+                tpl_hash = sha256_file(tp)
+
+        manifest = {
+            "report_md_hash": report_md_hash,
+            "spec_hash": self.spec_hash,
+            "raw_materials_hash": raw_materials_hash,
+            "analysis_summary_hash": analysis_summary_hash,
+            "figures_manifest_hash": figures_manifest_hash,
+            "attachments_manifest_hash": attachments_manifest_hash,
+            "template_hash": tpl_hash,
+        }
+        approval_hash = sha256_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
+        return manifest, approval_hash
+
+    def _is_approval_valid_now(
+        self,
+        md_path: Optional[Union[str, Path]] = None,
+        images_dir: Optional[Union[str, Path]] = None,
+        attachments: Optional[Sequence[Union[str, Path]]] = None,
+        template_path: Optional[Union[str, Path]] = None,
+        raw_material_paths: Optional[Sequence[Union[str, Path]]] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        if not self.user_approved or not self.approval or self.approval.get("invalidated"):
+            return False, "报告尚未批准或批准已失效"
+        try:
+            saved_kwargs = self.approval.get("context") or {}
+            saved_manifest = self.approval.get("approval_manifest") or {}
+            # 仅当审批上下文显式锁定过对应维度时才校验该维度变化；避免底层 wf.approve_report() 未传 template_path 时与默认纸张冲突
+            eff_att = attachments if saved_kwargs.get("attachments") is not None else None
+            if attachments is not None and not saved_manifest.get("attachments_manifest_hash"):
+                eff_att = attachments if attachments else None
+            eff_mat = raw_material_paths if saved_kwargs.get("raw_material_paths") is not None else None
+            eff_tpl = template_path if saved_kwargs.get("template_path") else None
+            eff_img = images_dir if (saved_kwargs.get("images_dir") or self.artifacts.get("figures", {}).get("dir")) else None
+            eff_md = md_path if md_path is not None else saved_kwargs.get("md_path")
+            _, cur_hash = self.compute_approval_manifest(
+                md_path=eff_md,
+                images_dir=eff_img,
+                attachments=eff_att,
+                template_path=eff_tpl,
+                raw_material_paths=eff_mat,
+            )
+        except Exception as exc:
+            return False, f"无法校验审批清单完整性: {exc}"
+        if cur_hash != self.approval.get("approval_hash"):
+            return False, "审批后检测到报告、数据、图表、附件或模板发生变化，批准已自动失效，请重新审核。"
+        return True, None
+
+    def approve_report(
+        self,
+        operation_source: str = "studio_ui",
+        decision_basis: Optional[str] = None,
+        user_quote: str = "",
+        md_path: Optional[Union[str, Path]] = None,
+        images_dir: Optional[Union[str, Path]] = None,
+        attachments: Optional[Sequence[Union[str, Path]]] = None,
+        template_path: Optional[Union[str, Path]] = None,
+        raw_material_paths: Optional[Sequence[Union[str, Path]]] = None,
+        strict_ui_approval: bool = False,
+        approved_by: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        最终手写渲染前的正式审核批准（生成完整 `approval_manifest` 与防竞态不可变 `.approved_snapshot.md`）。
+        - 若开启 `strict_ui_approval=True`，仅允许 `studio_ui` 或 `cli` 批准，拒绝 `mcp_agent` 委托批准。
+        """
+        eff_source = str(operation_source or "studio_ui").strip().lower()
+        eff_basis = str(decision_basis or _default_basis(eff_source)).strip().lower()
+        if approved_by and str(approved_by).strip().lower() != "user":
+            raise PermissionError("最终实验报告确认闸门不可由非用户主体代行")
+        if strict_ui_approval and eff_source == "mcp_agent":
+            raise PermissionError("已开启严格人工审核模式 (strict_ui_approval=true)，请在 Studio 画布点击或终端执行批准。")
+
+        # 审批前严格要求无未决 Blocker/Confirmation、产物未过期、校验必须已通过
+        self.assert_ready_for_render(require_validation=True, require_approval=False)
+
+        eff_md = Path(md_path).resolve() if md_path else Path(self.artifacts.get("report", {}).get("md_path") or "")
+        manifest, approval_hash = self.compute_approval_manifest(
+            md_path=eff_md,
+            images_dir=images_dir,
+            attachments=attachments,
+            template_path=template_path,
+            raw_material_paths=raw_material_paths,
+        )
+
+        # 冻结不可变快照，渲染阶段直接读取此快照杜绝审批后被改稿的竞态漏洞
+        snap_md_path = self.workspace_dir / ".approved_snapshot.md"
+        atomic_write_text(snap_md_path, eff_md.read_text(encoding="utf-8-sig"), encoding="utf-8")
+
+        now = _utc_now()
+        approval_source = "chat_delegated" if eff_source == "mcp_agent" else eff_source
+        self.approval = {
+            "approval_hash": approval_hash,
+            "approval_manifest": manifest,
+            "approval_source": approval_source,
+            "operation_source": eff_source,
+            "decision_basis": eff_basis,
+            "user_quote": str(user_quote or ""),
+            "snapshot_md_path": str(snap_md_path),
+            "approved_at": now,
+            "invalidated": False,
+            "context": {
+                "md_path": str(eff_md),
+                "images_dir": str(Path(images_dir).resolve()) if images_dir else None,
+                "attachments": [str(Path(a).resolve()) for a in (attachments or [])],
+                "raw_material_paths": [str(Path(m).resolve()) for m in (raw_material_paths or [])],
+                "template_path": str(Path(template_path).resolve()) if template_path else None,
+            },
+        }
         self.user_approved = True
         self.approved_spec_hash = self.spec_hash
-        self.approved_by = approved_by
-        self.approved_at = _utc_now()
+        self.approved_by = approval_source
+        self.approved_at = now
         self.state = "USER_APPROVAL"
-        self._log("user_approve_report", {"approved_spec_hash": self.spec_hash[:12]})
+        self._log(
+            "approve_report",
+            {"approval_hash": approval_hash[:12], "approval_source": approval_source, "decision_basis": eff_basis},
+        )
         self.save()
         return self.snapshot()
 
-    def assert_ready_for_render(self, require_validation: bool = False) -> None:
+    def assert_ready_for_render(
+        self,
+        require_validation: bool = True,
+        require_approval: bool = False,
+        md_path: Optional[Union[str, Path]] = None,
+        images_dir: Optional[Union[str, Path]] = None,
+        attachments: Optional[Sequence[Union[str, Path]]] = None,
+        template_path: Optional[Union[str, Path]] = None,
+        raw_material_paths: Optional[Sequence[Union[str, Path]]] = None,
+    ) -> Optional[Path]:
         if self.issue_manager.has_open_blockers() or self.issue_manager.has_open_confirmations():
             raise ValueError(
                 "存在尚未处理的实验阻断或待确认问题，禁止渲染最终手写 PDF:\n"
@@ -458,35 +857,76 @@ class ExperimentWorkflow:
         if require_validation and (val_art.get("stale") or not val_art.get("passed")):
             raise ValueError("实验报告尚未通过最新一次校验闸门，请先执行 validate_report。")
 
+        if require_approval:
+            ok, reason = self._is_approval_valid_now(
+                md_path=md_path,
+                images_dir=images_dir,
+                attachments=attachments,
+                template_path=template_path,
+                raw_material_paths=raw_material_paths,
+            )
+            if not ok:
+                self._invalidate_approval(reason or "批准失效")
+                self.save()
+                raise ValueError(f"最终报告尚未通过审核或审核已失效：{reason}")
+            snap_p = Path((self.approval or {}).get("snapshot_md_path") or "")
+            if snap_p.exists():
+                return snap_p
+        return None
+
     def snapshot(self) -> Dict[str, Any]:
+        val_art = self.artifacts.get("validation") or {}
+        sum_art = self.artifacts.get("summary") or {}
+        rep_art = self.artifacts.get("report") or {}
+        can_render = (
+            self.issue_manager.can_render()
+            and bool(val_art.get("passed"))
+            and not bool(sum_art.get("stale"))
+            and not bool(rep_art.get("stale"))
+            and not bool(val_art.get("stale"))
+        )
+        approval_valid = bool(
+            self.user_approved
+            and self.approval
+            and not self.approval.get("invalidated")
+            and self.approval.get("approval_manifest", {}).get("spec_hash") == self.spec_hash
+        )
         return {
+            "revision": self.revision,
             "state": self.state,
             "state_path": str(self.state_path),
             "workspace_dir": str(self.workspace_dir),
             "spec_hash": self.spec_hash,
-            "can_render": self.issue_manager.can_render() and not bool((self.artifacts.get("summary") or {}).get("stale")),
+            "can_render": can_render,
+            "approval_valid": approval_valid,
+            "ready_for_final_pdf": bool(can_render and approval_valid),
             "user_approved": self.user_approved,
+            "approval": self.approval,
             "issue_counts": self.issue_manager.summary_counts(),
             "issues": self.issue_manager.to_dicts(),
             "concise_issues": self.issue_manager.format_concise_report(),
+            "modifications": self.modifications,
             "artifacts": self.artifacts,
             "audit_log_count": len(self.audit_log),
         }
 
-    def save(self) -> Path:
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+    def save(self, expected_revision: Optional[int] = None) -> Path:
         payload = {
-            "version": 1,
+            "version": 2,
             "state": self.state,
             "spec_hash": self.spec_hash,
+            "original_spec": self.original_spec,
             "spec": self.spec,
             "artifacts": self.artifacts,
             "issues": self.issue_manager.to_dicts(),
+            "modifications": self.modifications,
+            "approval": self.approval,
             "user_approved": self.user_approved,
             "approved_spec_hash": self.approved_spec_hash,
             "approved_by": self.approved_by,
             "approved_at": self.approved_at,
             "audit_log": self.audit_log,
         }
-        self.state_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        exp_rev = self.revision if (expected_revision is None and self.state_path.exists()) else expected_revision
+        self.revision = save_json_with_revision(self.state_path, payload, expected_revision=exp_rev)
         return self.state_path

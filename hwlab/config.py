@@ -171,6 +171,7 @@ class RenderConfig:
     jpeg_quality: int = 86
     seed: int = 2026
     qa_enabled: bool = False        # 开启后渲染同时产出「标准字 vs AI手写」质检板供 Agent 视觉复查
+    strict_ui_approval: bool = False  # 设为 True 时最终批准仅限 Studio UI 或本地 CLI，拒绝 MCP 委托批准
 
 
 @dataclass
@@ -339,6 +340,7 @@ class ProfileConfig:
             jpeg_quality=int(rr.get("jpeg_quality", 86)),
             seed=int(rr.get("seed", 2026)),
             qa_enabled=bool(rr.get("qa_enabled", False)),
+            strict_ui_approval=bool(rr.get("strict_ui_approval", False)),
         )
 
         hdr = {str(k): str(v) for k, v in (raw.get("default_header") or {}).items()}

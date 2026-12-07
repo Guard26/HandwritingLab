@@ -2,6 +2,24 @@
 
 All notable changes to **HandwritingLab** are documented in this file.
 
+## [0.6.0] - 2026-12-07
+
+### Added & Hardened
+- **Strict Experiment Workspace Isolation**: Added `workspaces_registry.json` (`hwlab_app_workspaces` / `hwlab workspace list|switch`) so newly created workspaces auto-activate and strictly isolate `Materials` (`add_paths`, `/api/upload/material` `workspace_id`, `raw_data` & `figures`), `Analysis`, `Report`, `Approval` paths, and `export_output` (`append_to_pdf` only, strictly ordered and deduplicated).
+- **Zero-Code Trustworthy Governance (`Blocker` & Provenance)**:
+  - `Blocker` issues can no longer be manually closed via any client/agent endpoint; they transition to `auto_resolved` solely upon passing re-checks (`reconcile_stage_issues`) with full `history` preserved and automatic `reopened` transition on recurrence.
+  - Removed client-spoofable `resolved_by` from `hwlab_exp_resolve_issue`; the transport layer (`mcp_agent` / `studio_ui` / `cli`) stamps true `operation_source`, `decision_basis`, and `user_instruction` on the server.
+  - Preserved immutable `original_spec` alongside reversible `modifications` (`hwlab_exp_revert_modification` / `hwlab exp revert`).
+- **Unified Gate, `approval_manifest`, & Anti-TOCTOU Snapshot Rendering**:
+  - Reconciled `analysis` and `validation` stages directly into `IssueManager`, with `can_render` unified across workflow snapshot, validation, and UI.
+  - Added full SHA-256 `approval_manifest` (`md`, `summary`, `issues`, `figures`, `attachments`, `raw_materials`, `paper_template`, `workspace_state`) + immutable `.approved_snapshot.md` freezing via `hwlab_exp_approve_report` / `hwlab_app_approve_report` / Studio UI button and `strict_ui_approval` config toggle.
+  - `validate_report` no longer copies prior validation-stage issues from disk as upstream blockers, allowing clean `auto_resolved` recovery after fixing reports.
+- **Editor Conflict Protection & In-Place Figure Sync**:
+  - Added `content_hash` / `expected_hash` `FILE_CONFLICT` optimistic locking for Markdown saving, unsaved-change interception when switching files, blocking render on save failure, and `figures_sig` (`stat` signature) + `state_revision` incremental 2.5s sync with cache-busted figure versions.
+- **Lightweight Atomic Persistence & Concurrency Control**: Added standard-library `hwlab/storage.py` (`atomic_write_text`, `atomic_write_json`, reentrant cross-thread/cross-process `file_lock`, and optimistic `revision` `RevisionConflictError`).
+- **Analyzer Ergonomics**: Added `IDENTICAL_REPEATED_READINGS` non-blocking `Suggestion` and aligned the missing-instrument-error reminder (`当前暂未单独计入 B 类不确定度。如采用多次测量取平均值，或需要考虑仪器误差，请告知。`).
+- **Tests**: Added `tests/test_v06_integration.py` (5 comprehensive integration + 4-lab sanitized scanned PDF & raw photo E2E tests), expanding the verified suite from 43 to **48/48 passing**.
+
 ## [0.5.0] - 2026-12-06
 
 AI 实验助教交互架构（`IssueManager` + 状态机失效重算）、科学数值/量纲/校验重构与深度安全加固版。

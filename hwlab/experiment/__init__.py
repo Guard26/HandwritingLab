@@ -11,12 +11,14 @@ from hwlab.experiment.issues import (
     SEVERITY_CONFIRMATION,
     SEVERITY_SUGGESTION,
     STATUS_ACCEPTED,
+    STATUS_AUTO_RESOLVED,
     STATUS_DISMISSED,
     STATUS_OPEN,
     STATUS_RESOLVED,
     Issue,
     IssueManager,
 )
+from hwlab.storage import RevisionConflictError
 from hwlab.experiment.plotter import (
     plot_experiment_assets,
     plot_fit_curve,
@@ -54,8 +56,10 @@ __all__ = [
     "SEVERITY_SUGGESTION",
     "STATUS_OPEN",
     "STATUS_RESOLVED",
+    "STATUS_AUTO_RESOLVED",
     "STATUS_ACCEPTED",
     "STATUS_DISMISSED",
+    "RevisionConflictError",
     "UnitSpec",
     "parse_unit",
     "convert_value_to_si",

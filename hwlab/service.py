@@ -44,6 +44,15 @@ from hwlab.model.fontdiffuser_backend import FontDiffuserBackend, render_content
 from hwlab.render.engine import HandwrittenReportEngine, collect_document_chars
 from hwlab.render.markdown_parser import parse_markdown
 from hwlab.runtime import RuntimeStatusTracker, get_power_policy
+from hwlab.storage import (
+    atomic_write_json,
+    atomic_write_text,
+    compute_figures_stat_signature,
+    file_lock,
+    read_json_safe,
+    save_json_with_revision,
+    sha256_text,
+)
 
 
 # ===================== 常驻进程热模型缓存（Studio / MCP 免重复冷加载 + 空闲自动归还显存） =====================
@@ -284,10 +293,53 @@ def run_create_workspace(
     name: str,
     base_dir: Optional[str] = None,
     profile_path: Optional[str] = None,
+    activate: bool = True,
 ) -> Dict[str, Any]:
     profile = ProfileConfig.load(profile_path)
     parent = Path(base_dir).resolve() if base_dir else profile.paths.output_dir
-    return create_workspace(parent, name)
+    res = create_workspace(parent, name)
+    ws_dir = Path(res["workspace_dir"]).resolve()
+    ws_id = _register_workspace(
+        profile=profile,
+        name=str(name).strip() or ws_dir.name,
+        workspace_dir=ws_dir,
+        activate=activate,
+    )
+    return {**res, "workspace_id": ws_id, "active": bool(activate)}
+
+
+def run_manage_workspaces(
+    action: str = "list",
+    workspace_id: Optional[str] = None,
+    active_md: Optional[str] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """管理与切换隔离的实验工作区（list / switch / current / bind_md）。"""
+    profile = ProfileConfig.load(profile_path)
+    rf = _workspaces_file(profile)
+    with file_lock(rf):
+        reg = _load_workspace_registry(profile)
+        wss = reg.setdefault("workspaces", {})
+        act = str(action or "list").strip().lower()
+
+        if act == "switch":
+            if not workspace_id or workspace_id not in wss:
+                raise KeyError(f"找不到目标实验工作区: {workspace_id}")
+            reg["active_workspace_id"] = workspace_id
+            wss[workspace_id]["updated_at"] = int(time.time())
+            _save_workspace_registry(profile, reg)
+        elif act == "bind_md" and active_md:
+            eff_id = workspace_id or reg.get("active_workspace_id")
+            if eff_id and eff_id in wss:
+                md_p = str(Path(active_md).expanduser().resolve())
+                wss[eff_id]["active_md"] = md_p
+                wss[eff_id]["updated_at"] = int(time.time())
+                _save_workspace_registry(profile, reg)
+
+    cur_id = reg.get("active_workspace_id")
+    cur_ws = wss.get(cur_id) if cur_id else None
+    ws_list = sorted(wss.values(), key=lambda x: int(x.get("updated_at") or x.get("created_at") or 0), reverse=True)
+    return {"active_workspace_id": cur_id, "active_workspace": cur_ws, "workspaces": ws_list}
 
 
 def run_ingest_image(
@@ -441,6 +493,9 @@ def run_render_markdown(
     summary_path: Optional[str] = None,
     state_path: Optional[str] = None,
     enforce_validation: Optional[bool] = None,
+    require_approval: Optional[bool] = None,
+    attachments: Optional[Sequence[str]] = None,
+    workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     t_total = time.perf_counter()
     profile = ProfileConfig.load(profile_path)
@@ -448,6 +503,17 @@ def run_render_markdown(
     md_path = Path(input_md).resolve()
     if not md_path.exists():
         raise FileNotFoundError(f"未找到输入 Markdown 文件: {md_path}")
+
+    paper_cfg = PaperConfig.load(paper or profile.render.paper, profile.project_root)
+    paper_tpl_path: Optional[Path] = None
+    for cand_tpl in (
+        Path(paper or profile.render.paper),
+        profile.project_root / (paper or profile.render.paper),
+        profile.project_root / "configs" / "papers" / f"{paper_cfg.name}.yaml",
+    ):
+        if cand_tpl.exists() and cand_tpl.is_file():
+            paper_tpl_path = cand_tpl.resolve()
+            break
 
     img_dir = Path(images_dir).resolve() if images_dir else None
     if img_dir is None and not no_images:
@@ -457,7 +523,7 @@ def run_render_markdown(
                 img_dir = cand
                 break
 
-    # 渲染前硬闸门：若显式要求或工作区已启用 ExperimentWorkflow，未通过校验或产物过期直接阻断渲染
+    # 渲染前硬闸门：若显式要求或工作区已启用 ExperimentWorkflow，未通过校验/审核或产物过期直接阻断渲染
     eff_state_p: Optional[Path] = Path(state_path).resolve() if state_path else None
     if eff_state_p is None:
         for cand in (
@@ -483,14 +549,32 @@ def run_render_markdown(
     should_gate = bool(enforce_validation) if enforce_validation is not None else (
         (eff_state_p is not None and eff_state_p.exists()) or (summary_path is not None)
     )
+    approved_snapshot_path: Optional[Path] = None
     if should_gate:
         from hwlab.experiment import ExperimentWorkflow, validate_report
 
         if eff_state_p is not None and eff_state_p.exists():
             wf = ExperimentWorkflow.load_or_create(eff_state_p)
-            wf.assert_ready_for_render(require_validation=False)
+            eff_req_app = True if require_approval is None else bool(require_approval)
+            # 获取当前工作区原始材料及勾选附件路径，加入审批完整性校验
+            eff_ws_for_gate = _resolve_workspace_for_path(profile, md_path, explicit_workspace_id=workspace_id)
+            ws_atts, ws_raw_mats = _collect_workspace_approval_paths(
+                profile,
+                workspace_id=eff_ws_for_gate,
+                explicit_attachments=attachments,
+                fallback_to_active=False,
+            )
+            approved_snapshot_path = wf.assert_ready_for_render(
+                require_validation=True,
+                require_approval=eff_req_app,
+                md_path=md_path,
+                images_dir=img_dir,
+                attachments=ws_atts if ws_atts else attachments,
+                template_path=paper_tpl_path,
+                raw_material_paths=ws_raw_mats if ws_raw_mats else None,
+            )
         val = validate_report(
-            md_path=md_path,
+            md_path=approved_snapshot_path or md_path,
             summary_path=eff_sum_p,
             profile_path=profile_path,
             images_dir=img_dir,
@@ -502,13 +586,13 @@ def run_render_markdown(
                 + "\n- ".join(val["errors"][:5])
             )
 
-    paper_cfg = PaperConfig.load(paper or profile.render.paper, profile.project_root)
     header_info = dict(profile.default_header)
     if header_overrides:
         header_info.update({str(k): str(v) for k, v in header_overrides.items()})
 
+    render_src_md = approved_snapshot_path or md_path
     blocks = parse_markdown(
-        md_path.read_text(encoding="utf-8-sig"),
+        render_src_md.read_text(encoding="utf-8-sig"),
         md_dir=md_path.parent,
         images_dir=img_dir,
         embed_images=not no_images,
@@ -640,38 +724,194 @@ def _session_file(profile: ProfileConfig) -> Path:
     return profile.paths.output_dir.parent / "studio_session.json"
 
 
+def _workspaces_file(profile: ProfileConfig) -> Path:
+    return profile.paths.output_dir.parent / "workspaces_registry.json"
+
+
 def _load_studio_session(profile: ProfileConfig) -> Dict[str, Any]:
-    sf = _session_file(profile)
-    if sf.exists():
+    return read_json_safe(_session_file(profile), {})
+
+
+def _load_workspace_registry(profile: ProfileConfig) -> Dict[str, Any]:
+    reg = read_json_safe(_workspaces_file(profile), {"active_workspace_id": None, "workspaces": {}})
+    if not isinstance(reg.get("workspaces"), dict):
+        reg["workspaces"] = {}
+    return reg
+
+
+def _save_workspace_registry(profile: ProfileConfig, reg: Dict[str, Any]) -> None:
+    rf = _workspaces_file(profile)
+    save_json_with_revision(rf, reg, expected_revision=None)
+
+
+def _register_workspace(
+    profile: ProfileConfig,
+    name: str,
+    workspace_dir: Path,
+    activate: bool = True,
+) -> str:
+    rf = _workspaces_file(profile)
+    ws_dir_s = str(workspace_dir.resolve())
+    with file_lock(rf):
+        reg = _load_workspace_registry(profile)
+        wss = reg.setdefault("workspaces", {})
+        # 若同路径已注册则复用其 workspace_id
+        existing_id = next(
+            (wid for wid, w in wss.items() if str(Path(w.get("workspace_dir", "")).resolve()).lower() == ws_dir_s.lower()),
+            None,
+        )
+        now = int(time.time())
+        if existing_id:
+            ws_id = existing_id
+            wss[ws_id]["name"] = name
+            wss[ws_id]["updated_at"] = now
+        else:
+            ws_id = f"ws_{workspace_dir.name}"
+            base_id = ws_id
+            idx = 2
+            while ws_id in wss:
+                ws_id = f"{base_id}_{idx}"
+                idx += 1
+            wss[ws_id] = {
+                "id": ws_id,
+                "name": name,
+                "workspace_dir": ws_dir_s,
+                "materials": [],
+                "active_md": None,
+                "last_pdf": None,
+                "last_preview_dir": None,
+                "last_layout_boxes": None,
+                "last_pages": 0,
+                "created_at": now,
+                "updated_at": now,
+            }
+        if activate or not reg.get("active_workspace_id"):
+            reg["active_workspace_id"] = ws_id
+        _save_workspace_registry(profile, reg)
+    return ws_id
+
+
+def _resolve_active_workspace(
+    profile: ProfileConfig,
+    workspace_id: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    reg = _load_workspace_registry(profile)
+    wss = reg.get("workspaces") or {}
+    eff_id = workspace_id or reg.get("active_workspace_id")
+    if eff_id and eff_id in wss:
+        return str(eff_id), dict(wss[eff_id])
+    return None, None
+
+
+def _resolve_workspace_for_path(
+    profile: ProfileConfig,
+    target_path: Optional[Union[str, Path]],
+    explicit_workspace_id: Optional[str] = None,
+) -> Optional[str]:
+    if explicit_workspace_id:
+        return explicit_workspace_id
+    if not target_path:
+        return None
+    tp = Path(target_path).expanduser().resolve()
+    reg = _load_workspace_registry(profile)
+    for wid, ws in (reg.get("workspaces") or {}).items():
+        wd = ws.get("workspace_dir")
+        if not wd:
+            continue
         try:
-            return json.loads(sf.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return {}
+            if tp.is_relative_to(Path(wd).resolve()):
+                return str(wid)
+        except ValueError:
+            continue
+    return None
+
+
+def _collect_workspace_approval_paths(
+    profile: ProfileConfig,
+    workspace_id: Optional[str] = None,
+    explicit_attachments: Optional[Sequence[str]] = None,
+    fallback_to_active: bool = False,
+) -> Tuple[List[str], List[str]]:
+    ws: Optional[Dict[str, Any]] = None
+    if workspace_id or fallback_to_active:
+        _, ws = _resolve_active_workspace(profile, workspace_id=workspace_id)
+    mats = ws.get("materials") if ws is not None else []
+    raw_paths: List[str] = []
+    att_paths: List[str] = []
+    seen_raw: set[str] = set()
+    seen_att: set[str] = set()
+    for m in mats or []:
+        mp = str(m.get("path") or "").strip()
+        if not mp or not Path(mp).exists():
+            continue
+        rp = str(Path(mp).resolve())
+        if rp not in seen_raw:
+            seen_raw.add(rp)
+            raw_paths.append(rp)
+        if m.get("append_to_pdf") and rp not in seen_att:
+            seen_att.add(rp)
+            att_paths.append(rp)
+    if explicit_attachments is not None:
+        att_paths = []
+        seen_att = set()
+        for ap in explicit_attachments:
+            p = Path(ap).expanduser().resolve()
+            if p.exists() and p.is_file() and str(p) not in seen_att:
+                seen_att.add(str(p))
+                att_paths.append(str(p))
+    return att_paths, raw_paths
 
 
 def _save_studio_session(profile: ProfileConfig, render_res: Dict[str, Any], preview_dir: Optional[Path]) -> None:
     sf = _session_file(profile)
-    cur = _load_studio_session(profile)
-    recent = [x for x in cur.get("recent_mds", []) if x != render_res.get("input_md")]
-    if render_res.get("input_md"):
-        recent.insert(0, str(render_res["input_md"]))
-    cur.update(
-        {
-            "last_md": render_res.get("input_md"),
-            "last_pdf": render_res.get("pdf_path"),
-            "last_preview_dir": str(preview_dir) if preview_dir else cur.get("last_preview_dir"),
-            "last_layout_boxes": render_res.get("layout_boxes_path"),
-            "last_pages": render_res.get("pages", 0),
-            "last_paper": render_res.get("paper"),
-            "last_stroke_weight": render_res.get("stroke_weight", profile.render.stroke_weight),
-            "last_header": render_res.get("header", profile.default_header),
-            "updated_at": int(time.time()),
-            "recent_mds": recent[:12],
-        }
-    )
-    sf.parent.mkdir(parents=True, exist_ok=True)
-    sf.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+    with file_lock(sf):
+        cur = _load_studio_session(profile)
+        recent = [x for x in cur.get("recent_mds", []) if x != render_res.get("input_md")]
+        if render_res.get("input_md"):
+            recent.insert(0, str(render_res["input_md"]))
+        cur.update(
+            {
+                "last_md": render_res.get("input_md"),
+                "last_pdf": render_res.get("pdf_path"),
+                "last_preview_dir": str(preview_dir) if preview_dir else cur.get("last_preview_dir"),
+                "last_layout_boxes": render_res.get("layout_boxes_path"),
+                "last_pages": render_res.get("pages", 0),
+                "last_paper": render_res.get("paper"),
+                "last_stroke_weight": render_res.get("stroke_weight", profile.render.stroke_weight),
+                "last_header": render_res.get("header", profile.default_header),
+                "updated_at": int(time.time()),
+                "recent_mds": recent[:12],
+            }
+        )
+        atomic_write_json(sf, cur)
+
+    # 若渲染产物属于某个已注册工作区，则隔离同步该工作区记录
+    rf = _workspaces_file(profile)
+    in_md_str = str(Path(render_res["input_md"]).resolve()) if render_res.get("input_md") else ""
+    with file_lock(rf):
+        reg = _load_workspace_registry(profile)
+        wss = reg.get("workspaces") or {}
+        target_id = reg.get("active_workspace_id")
+        if in_md_str:
+            for wid, w in wss.items():
+                ws_dir = Path(w.get("workspace_dir", "")).resolve()
+                try:
+                    if Path(in_md_str).is_relative_to(ws_dir):
+                        target_id = wid
+                        break
+                except ValueError:
+                    continue
+        if target_id and target_id in wss:
+            w = wss[target_id]
+            if in_md_str:
+                w["active_md"] = in_md_str
+            w["last_pdf"] = render_res.get("pdf_path")
+            if preview_dir:
+                w["last_preview_dir"] = str(preview_dir)
+            w["last_layout_boxes"] = render_res.get("layout_boxes_path")
+            w["last_pages"] = render_res.get("pages", 0)
+            w["updated_at"] = int(time.time())
+            _save_workspace_registry(profile, reg)
 
 
 def _list_available_papers(profile: ProfileConfig) -> List[Dict[str, str]]:
@@ -687,21 +927,32 @@ def _list_available_papers(profile: ProfileConfig) -> List[Dict[str, str]]:
     return items
 
 
-def _discover_recent_markdowns(profile: ProfileConfig, extra: Optional[Sequence[str]] = None) -> List[Dict[str, Any]]:
+def _discover_recent_markdowns(
+    profile: ProfileConfig,
+    extra: Optional[Sequence[str]] = None,
+    workspace_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
     seen = set()
     cands: List[Path] = []
     for raw in (extra or []):
+        if not raw:
+            continue
         p = Path(raw)
         if p.exists() and p.is_file() and str(p.resolve()) not in seen:
             seen.add(str(p.resolve()))
             cands.append(p.resolve())
-    # 扫描本地 output 与 workspace 常见报告文件（轻量有限深度，避免全盘扫）
-    scan_roots = [profile.paths.output_dir, profile.project_root / "local"]
+    # 当已激活某个实验工作区时，优先严格只在该工作区内部发现 Markdown，杜绝串入别的实验草稿！
+    if workspace_dir is not None and workspace_dir.exists():
+        scan_roots = [workspace_dir]
+    else:
+        scan_roots = [profile.paths.output_dir, profile.project_root / "local"]
     for root in scan_roots:
         if not root.exists():
             continue
         for p in sorted(root.rglob("*.md"), key=lambda x: x.stat().st_mtime, reverse=True)[:16]:
             rp = p.resolve()
+            if p.name.startswith(".approved_snapshot"):
+                continue
             if str(rp) not in seen and p.name.lower() not in ("readme.md",):
                 seen.add(str(rp))
                 cands.append(rp)
@@ -785,38 +1036,92 @@ def run_get_textbook_page_preview(
 
 def run_studio_state(
     md_path: Optional[str] = None,
+    workspace_id: Optional[str] = None,
     profile_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """聚合前端 Studio / MCP App 初始化所需的完整状态（轻量化 < 80 KB）。"""
+    """聚合前端 Studio / MCP App 初始化所需的完整状态（按当前活动实验工作区严格隔离）。"""
     profile = ProfileConfig.load(profile_path)
     doctor = run_doctor(profile_path)
     session = _load_studio_session(profile)
     store = TextbookStore(profile.paths.textbooks_dir)
     books = store.list_books(include_chapters=False)
 
-    # 若尚无会话预览，自动发现 output_dir 下最近一次包含 layout_boxes.json 或 page_01.png 的预览目录
-    preview_dir = session.get("last_preview_dir")
-    if not preview_dir or not Path(preview_dir).exists():
-        cand_dirs = sorted(
-            [d for d in profile.paths.output_dir.glob("*_pages") if d.is_dir() and (d / "page_01.png").exists()],
-            key=lambda x: x.stat().st_mtime,
-            reverse=True,
-        )
-        if cand_dirs:
-            preview_dir = str(cand_dirs[0])
-            session["last_preview_dir"] = preview_dir
-            session["last_pages"] = len(list(cand_dirs[0].glob("page_*.png")))
-            pdf_guess = cand_dirs[0].parent / f"{cand_dirs[0].name[:-6]}.pdf"
-            if pdf_guess.exists():
-                session["last_pdf"] = str(pdf_guess)
+    reg = _load_workspace_registry(profile)
+    wss = reg.get("workspaces") or {}
+    active_ws_id, active_ws = _resolve_active_workspace(profile, workspace_id=workspace_id)
+    ws_dir: Optional[Path] = Path(active_ws["workspace_dir"]).resolve() if (active_ws and active_ws.get("workspace_dir")) else None
 
-    active_md = md_path or session.get("last_md")
-    recent_mds = _discover_recent_markdowns(profile, extra=[active_md] if active_md else session.get("recent_mds"))
-    if not active_md and recent_mds:
-        active_md = recent_mds[0]["path"]
+    if active_ws is not None:
+        preview_dir = active_ws.get("last_preview_dir")
+        if preview_dir and not Path(preview_dir).exists():
+            preview_dir = None
+        active_md = md_path or active_ws.get("active_md")
+        recent_mds = _discover_recent_markdowns(profile, extra=[active_md] if active_md else [], workspace_dir=ws_dir)
+        if not active_md and recent_mds:
+            active_md = recent_mds[0]["path"]
+        raw_mats = active_ws.get("materials") or []
+        eff_last_pdf = active_ws.get("last_pdf")
+        eff_last_pages = active_ws.get("last_pages", 0)
+    else:
+        preview_dir = session.get("last_preview_dir")
+        if not preview_dir or not Path(preview_dir).exists():
+            cand_dirs = sorted(
+                [d for d in profile.paths.output_dir.glob("*_pages") if d.is_dir() and (d / "page_01.png").exists()],
+                key=lambda x: x.stat().st_mtime,
+                reverse=True,
+            )
+            if cand_dirs:
+                preview_dir = str(cand_dirs[0])
+                session["last_preview_dir"] = preview_dir
+                session["last_pages"] = len(list(cand_dirs[0].glob("page_*.png")))
+                pdf_guess = cand_dirs[0].parent / f"{cand_dirs[0].name[:-6]}.pdf"
+                if pdf_guess.exists():
+                    session["last_pdf"] = str(pdf_guess)
+        active_md = md_path or session.get("last_md")
+        recent_mds = _discover_recent_markdowns(profile, extra=[active_md] if active_md else session.get("recent_mds"))
+        if not active_md and recent_mds:
+            active_md = recent_mds[0]["path"]
+        raw_mats = session.get("materials") or []
+        eff_last_pdf = session.get("last_pdf")
+        eff_last_pages = session.get("last_pages", 0)
 
-    # 过滤掉已不存在的实验材料路径
-    materials = [m for m in session.get("materials", []) if Path(m.get("path", "")).exists()]
+    materials = [m for m in raw_mats if Path(m.get("path", "")).exists()]
+
+    workflow_status: Optional[Dict[str, Any]] = None
+    if ws_dir is not None and (ws_dir / "experiment_state.json").exists():
+        try:
+            from hwlab.experiment import ExperimentWorkflow
+
+            snap = ExperimentWorkflow.load_or_create(ws_dir / "experiment_state.json").snapshot()
+            workflow_status = {
+                "state": snap["state"],
+                "revision": snap["revision"],
+                "can_render": snap["can_render"],
+                "approval_valid": snap["approval_valid"],
+                "ready_for_final_pdf": snap["ready_for_final_pdf"],
+                "issue_counts": snap["issue_counts"],
+                "issues": snap["issues"],
+                "concise_issues": snap["concise_issues"],
+            }
+        except Exception:
+            workflow_status = None
+
+    ws_list = sorted(
+        [
+            {
+                "id": w["id"],
+                "name": w.get("name", w["id"]),
+                "workspace_dir": w.get("workspace_dir", ""),
+                "active_md": w.get("active_md"),
+                "materials_count": len(w.get("materials") or []),
+                "updated_at": w.get("updated_at", 0),
+            }
+            for w in wss.values()
+        ],
+        key=lambda x: int(x.get("updated_at") or 0),
+        reverse=True,
+    )
+
     return {
         "doctor": doctor,
         "papers": _list_available_papers(profile),
@@ -832,13 +1137,20 @@ def run_studio_state(
                 else int(doctor.get("gpu", {}).get("recommended_max_variants", 3))
             ),
             "qa_enabled": profile.render.qa_enabled,
+            "strict_ui_approval": profile.render.strict_ui_approval,
         },
         "textbooks": books,
+        "active_workspace_id": active_ws_id,
+        "active_workspace": active_ws,
+        "workspaces": ws_list,
+        "workflow_status": workflow_status,
         "materials": materials,
         "session": {
             **session,
             "active_md": active_md,
+            "last_pdf": eff_last_pdf,
             "last_preview_dir": preview_dir,
+            "last_pages": eff_last_pages,
             "materials": materials,
         },
         "recent_mds": recent_mds,
@@ -851,60 +1163,85 @@ def run_manage_materials(
     paths: Optional[Sequence[str]] = None,
     item_id: Optional[str] = None,
     append_to_pdf: Optional[bool] = None,
+    workspace_id: Optional[str] = None,
+    ordered_ids: Optional[Sequence[str]] = None,
     profile_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """管理本次实验混丢的全部材料（课堂讲义/PPT + 原始数据照/签字记录，AI 自动视觉分辨，原始记录强制附 PDF 末尾）。"""
+    """按当前实验工作区严格隔离管理实验材料与末尾 PDF 附件顺序。"""
     profile = ProfileConfig.load(profile_path)
+    rf = _workspaces_file(profile)
     sf = _session_file(profile)
-    cur = _load_studio_session(profile)
-    items: List[Dict[str, Any]] = [m for m in cur.get("materials", []) if Path(m.get("path", "")).exists()]
 
-    if action == "add_paths":
-        existing_paths = {str(Path(m["path"]).resolve()) for m in items}
-        for raw in (paths or []):
-            s = str(raw).strip().strip('"').strip("'")
-            if not s:
-                continue
-            p = Path(s).expanduser().resolve()
-            if not p.exists() or not p.is_file():
-                continue
-            sp = str(p)
-            if sp in existing_paths:
-                continue
-            ext = p.suffix.lower()
-            is_img = ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp")
-            is_slide = ext in (".ppt", ".pptx", ".doc", ".docx", ".md")
-            eff_kind = kind if kind in ("handout", "raw_data") else ("handout" if is_slide else "raw_data")
-            # 原始实验数据照片与非讲义 PDF 默认必附在最终 PDF 末尾
-            default_append = (eff_kind == "raw_data" and (is_img or ext == ".pdf")) if append_to_pdf is None else bool(append_to_pdf)
-            items.append(
-                {
-                    "id": f"mat_{int(time.time() * 1000)}_{len(items)}",
-                    "kind": eff_kind,
-                    "name": p.name,
-                    "path": sp,
-                    "ext": ext,
-                    "size_kb": round(p.stat().st_size / 1024, 1),
-                    "append_to_pdf": default_append,
-                }
-            )
-            existing_paths.add(sp)
-    elif action == "toggle_append" and item_id:
-        for m in items:
-            if m.get("id") == item_id:
-                m["append_to_pdf"] = (not bool(m.get("append_to_pdf"))) if append_to_pdf is None else bool(append_to_pdf)
-    elif action == "remove" and item_id:
-        items = [m for m in items if m.get("id") != item_id]
-    elif action == "clear":
-        if kind in ("handout", "raw_data"):
-            items = [m for m in items if m.get("kind") != kind]
-        else:
-            items = []
+    def _apply_ops(items_in: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        items = [m for m in items_in if Path(m.get("path", "")).exists()]
+        if action == "add_paths":
+            existing_paths = {str(Path(m["path"]).resolve()).lower() for m in items}
+            for raw in (paths or []):
+                s = str(raw).strip().strip('"').strip("'")
+                if not s:
+                    continue
+                p = Path(s).expanduser().resolve()
+                if not p.exists() or not p.is_file():
+                    continue
+                sp = str(p)
+                if sp.lower() in existing_paths:
+                    continue
+                ext = p.suffix.lower()
+                is_img = ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+                is_slide = ext in (".ppt", ".pptx", ".doc", ".docx", ".md")
+                eff_kind = kind if kind in ("handout", "raw_data") else ("handout" if is_slide else "raw_data")
+                default_append = (eff_kind == "raw_data" and (is_img or ext == ".pdf")) if append_to_pdf is None else bool(append_to_pdf)
+                items.append(
+                    {
+                        "id": f"mat_{int(time.time() * 1000)}_{len(items)}",
+                        "kind": eff_kind,
+                        "name": p.name,
+                        "path": sp,
+                        "ext": ext,
+                        "size_kb": round(p.stat().st_size / 1024, 1),
+                        "append_to_pdf": default_append,
+                    }
+                )
+                existing_paths.add(sp.lower())
+        elif action == "toggle_append" and item_id:
+            for m in items:
+                if m.get("id") == item_id:
+                    m["append_to_pdf"] = (not bool(m.get("append_to_pdf"))) if append_to_pdf is None else bool(append_to_pdf)
+        elif action == "remove" and item_id:
+            items = [m for m in items if m.get("id") != item_id]
+        elif action == "reorder" and ordered_ids:
+            by_id = {m.get("id"): m for m in items}
+            reordered = [by_id[i] for i in ordered_ids if i in by_id]
+            rest = [m for m in items if m.get("id") not in set(ordered_ids)]
+            items = reordered + rest
+        elif action == "clear":
+            if kind in ("handout", "raw_data"):
+                items = [m for m in items if m.get("kind") != kind]
+            else:
+                items = []
+        return items
 
-    cur["materials"] = items
-    sf.parent.mkdir(parents=True, exist_ok=True)
-    sf.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {"materials": items}
+    with file_lock(rf):
+        reg = _load_workspace_registry(profile)
+        wss = reg.get("workspaces") or {}
+        eff_ws_id = workspace_id or reg.get("active_workspace_id")
+        if eff_ws_id and eff_ws_id in wss:
+            cur_ws = wss[eff_ws_id]
+            new_items = _apply_ops(list(cur_ws.get("materials") or []))
+            if action != "list":
+                cur_ws["materials"] = new_items
+                cur_ws["updated_at"] = int(time.time())
+                _save_workspace_registry(profile, reg)
+            return {"workspace_id": eff_ws_id, "materials": new_items}
+
+    # 无注册工作区时的向后兼容回退
+    with file_lock(sf):
+        cur = _load_studio_session(profile)
+        new_items = _apply_ops(list(cur.get("materials") or []))
+        if action != "list":
+            cur["materials"] = new_items
+            atomic_write_json(sf, cur)
+        return {"workspace_id": None, "materials": new_items}
 
 
 _BLOCKED_SENSITIVE_PARTS: Tuple[str, ...] = (
@@ -949,6 +1286,15 @@ def _allowed_workspace_roots(profile: ProfileConfig) -> List[Path]:
             mp = mat.get("path")
             if mp:
                 cands.append(Path(mp).expanduser().resolve().parent)
+        reg = _load_workspace_registry(profile)
+        for ws in (reg.get("workspaces") or {}).values():
+            wd = ws.get("workspace_dir")
+            if wd:
+                cands.append(Path(wd).expanduser().resolve())
+            for mat in ws.get("materials") or []:
+                mp = mat.get("path")
+                if mp:
+                    cands.append(Path(mp).expanduser().resolve().parent)
     except Exception:
         pass
 
@@ -1012,28 +1358,58 @@ def run_preview_local_image(
     return {"path": str(p), "name": p.name, "width": im.width, "height": im.height, "data_url": f"data:image/jpeg;base64,{b64}"}
 
 
-def run_sync_check(md_path: Optional[str] = None, profile_path: Optional[str] = None) -> Dict[str, Any]:
-    """超轻量左右同步心跳（< 200 B）：检测会话、当前报告与关联图表是否发生外部更新。"""
+def run_sync_check(
+    md_path: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """超轻量左右同步心跳（< 0.5 ms）：使用 stat 签名即时感知同名图表原位覆盖与文件版本变更。"""
     profile = ProfileConfig.load(profile_path)
     sf = _session_file(profile)
     sess = _load_studio_session(profile)
-    eff_md = md_path or sess.get("last_md")
+    active_ws_id, active_ws = _resolve_active_workspace(profile, workspace_id=workspace_id)
+    eff_md = md_path or (active_ws.get("active_md") if active_ws else None) or sess.get("last_md")
+
     md_mtime = 0
+    md_mtime_ns = 0
+    md_hash = ""
     fig_count = 0
+    fig_dirs: List[Path] = []
     if eff_md:
         mp = Path(eff_md)
         if mp.exists():
-            md_mtime = int(mp.stat().st_mtime)
-            for base in (mp.parent / "figures", mp.parent / "output", mp.parent.parent / "figures"):
-                if base.exists() and base.is_dir():
-                    fig_count += sum(1 for _ in base.glob("*.png"))
+            st = mp.stat()
+            md_mtime = int(st.st_mtime)
+            md_mtime_ns = int(st.st_mtime_ns)
+            md_hash = sha256_text(mp.read_text(encoding="utf-8-sig"))[:16]
+            fig_dirs.extend([mp.parent / "figures", mp.parent / "output", mp.parent.parent / "figures"])
+    if active_ws and active_ws.get("workspace_dir"):
+        ws_d = Path(active_ws["workspace_dir"])
+        fig_dirs.extend([ws_d / "figures", ws_d / "output"])
+
+    for base in fig_dirs:
+        if base.exists() and base.is_dir():
+            fig_count += sum(1 for _ in base.glob("*.png"))
+    figures_sig = compute_figures_stat_signature(fig_dirs)
+
+    state_rev = 0
+    if active_ws and active_ws.get("workspace_dir"):
+        st_f = Path(active_ws["workspace_dir"]) / "experiment_state.json"
+        if st_f.exists():
+            state_rev = int(read_json_safe(st_f, {}).get("revision", 0))
+
     return {
+        "active_workspace_id": active_ws_id,
         "session_mtime": int(sf.stat().st_mtime) if sf.exists() else 0,
         "md_mtime": md_mtime,
+        "md_mtime_ns": md_mtime_ns,
+        "md_hash": md_hash,
         "figures_count": fig_count,
-        "last_md": sess.get("last_md"),
-        "last_preview_dir": sess.get("last_preview_dir"),
-        "last_pages": sess.get("last_pages", 0),
+        "figures_sig": figures_sig,
+        "state_revision": state_rev,
+        "last_md": (active_ws.get("active_md") if active_ws else None) or sess.get("last_md"),
+        "last_preview_dir": (active_ws.get("last_preview_dir") if active_ws else None) or sess.get("last_preview_dir"),
+        "last_pages": (active_ws.get("last_pages") if active_ws else None) or sess.get("last_pages", 0),
     }
 
 
@@ -1428,22 +1804,40 @@ def run_get_glyph_compare(
 
 
 def run_read_markdown(md_path: str, profile_path: Optional[str] = None) -> Dict[str, Any]:
-    """读取 Markdown 原文并列出同工作区下的 figures/output 图表文件（带路径与后缀沙箱）。"""
+    """读取 Markdown 原文（带 content_hash 版本锚点）并列出同工作区带版本号的图表文件。"""
     profile = ProfileConfig.load(profile_path)
     p = _assert_safe_path(md_path, profile, allowed_exts=_SAFE_MD_EXTS)
     if not p.exists():
         raise FileNotFoundError(f"未找到 Markdown 文件: {p}")
     text = p.read_text(encoding="utf-8-sig")
-    figs: List[Dict[str, str]] = []
+    st_md = p.stat()
+    figs: List[Dict[str, Any]] = []
+    seen_fig: set[str] = set()
     for base in (p.parent / "figures", p.parent / "output", p.parent.parent / "figures"):
         if base.exists() and base.is_dir():
             for fp in sorted(base.glob("*.png"))[:30]:
-                figs.append({"name": fp.name, "path": str(fp.resolve()), "folder": base.name})
+                rp = str(fp.resolve())
+                if rp.lower() in seen_fig:
+                    continue
+                seen_fig.add(rp.lower())
+                fst = fp.stat()
+                figs.append(
+                    {
+                        "name": fp.name,
+                        "path": rp,
+                        "folder": base.name,
+                        "mtime_ns": int(fst.st_mtime_ns),
+                        "size": int(fst.st_size),
+                        "version": f"{fst.st_mtime_ns}_{fst.st_size}",
+                    }
+                )
     return {
         "path": str(p),
         "name": p.name,
         "content": text,
-        "mtime": int(p.stat().st_mtime),
+        "content_hash": sha256_text(text),
+        "mtime": int(st_md.st_mtime),
+        "mtime_ns": int(st_md.st_mtime_ns),
         "figures": figs,
     }
 
@@ -1451,14 +1845,33 @@ def run_read_markdown(md_path: str, profile_path: Optional[str] = None) -> Dict[
 def run_save_markdown(
     md_path: str,
     content: str,
+    expected_hash: Optional[str] = None,
+    force: bool = False,
     profile_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """保存用户在画布中实时修改的 Markdown 文本（带路径与后缀沙箱）。"""
+    """
+    原子保存画布中的 Markdown 文本（带路径沙箱 + 外部修改版本冲突检测）：
+    - 若传入 expected_hash 且磁盘已被其他客户端/Agent 修改（unless force=True），抛 FILE_CONFLICT 阻断盲覆盖。
+    """
     profile = ProfileConfig.load(profile_path)
     p = _assert_safe_path(md_path, profile, allowed_exts=_SAFE_MD_EXTS)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(content, encoding="utf-8")
-    return {"path": str(p), "bytes": p.stat().st_size, "mtime": int(p.stat().st_mtime)}
+    with file_lock(p):
+        if p.exists() and expected_hash and not force:
+            disk_text = p.read_text(encoding="utf-8-sig")
+            disk_hash = sha256_text(disk_text)
+            if disk_hash != expected_hash:
+                raise ValueError(
+                    f"FILE_CONFLICT: 磁盘文件已被外部更新 (expected={expected_hash[:12]}, disk={disk_hash[:12]})，已拒绝静默覆盖。"
+                )
+        atomic_write_text(p, content, encoding="utf-8")
+        st = p.stat()
+        return {
+            "path": str(p),
+            "content_hash": sha256_text(content),
+            "bytes": int(st.st_size),
+            "mtime": int(st.st_mtime),
+            "mtime_ns": int(st.st_mtime_ns),
+        }
 
 
 def _append_attachments_to_pdf(src_pdf: Path, dst_pdf: Path, append_files: Sequence[str]) -> Dict[str, int]:
@@ -1513,13 +1926,18 @@ def run_export_output(
     filename: Optional[str] = None,
     target_dir: Optional[str] = None,
     append_files: Optional[Sequence[str]] = None,
+    workspace_id: Optional[str] = None,
     profile_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """将当前渲染产物按指定文件名、格式（pdf / png_dir）与目录导出，并支持将原始数据记录自动附在 PDF 末尾。"""
+    """导出渲染产物；默认仅附加当前活动工作区勾选 `append_to_pdf=True` 的附件，并按序自动去重。"""
     profile = ProfileConfig.load(profile_path)
     sess = _load_studio_session(profile)
-    pdf_p = Path(src_pdf or sess.get("last_pdf", "")).resolve() if (src_pdf or sess.get("last_pdf")) else None
-    prev_p = Path(preview_dir or sess.get("last_preview_dir", "")).resolve() if (preview_dir or sess.get("last_preview_dir")) else None
+    _, active_ws = _resolve_active_workspace(profile, workspace_id=workspace_id)
+    eff_pdf_src = src_pdf or (active_ws.get("last_pdf") if active_ws else None) or sess.get("last_pdf", "")
+    eff_prev_src = preview_dir or (active_ws.get("last_preview_dir") if active_ws else None) or sess.get("last_preview_dir", "")
+
+    pdf_p = Path(eff_pdf_src).resolve() if eff_pdf_src else None
+    prev_p = Path(eff_prev_src).resolve() if eff_prev_src else None
     dst_dir = Path(target_dir).resolve() if target_dir else profile.paths.output_dir
     dst_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1531,13 +1949,33 @@ def run_export_output(
         if not stem.lower().endswith(".pdf"):
             stem += ".pdf"
         dst = dst_dir / stem
-        valid_appends = [str(f) for f in (append_files or []) if Path(f).exists()]
+
+        raw_candidates: List[str]
+        if append_files is not None:
+            raw_candidates = list(append_files)
+        elif active_ws is not None:
+            raw_candidates = [str(m.get("path") or "") for m in (active_ws.get("materials") or []) if m.get("append_to_pdf")]
+        else:
+            raw_candidates = []
+
+        valid_appends: List[str] = []
+        seen_app: set[str] = set()
+        for f in raw_candidates:
+            if not f:
+                continue
+            fp = Path(f).expanduser().resolve()
+            key = str(fp).lower()
+            if fp.exists() and fp.is_file() and key not in seen_app:
+                seen_app.add(key)
+                valid_appends.append(str(fp))
+
         if valid_appends:
             merge_info = _append_attachments_to_pdf(pdf_p, dst, valid_appends)
             return {
                 "format": "pdf",
                 "exported_path": str(dst),
                 "size_mb": round(dst.stat().st_size / (1024 * 1024), 2),
+                "appended_files": valid_appends,
                 **merge_info,
             }
         if dst.resolve() != pdf_p.resolve():
@@ -1547,6 +1985,7 @@ def run_export_output(
             "exported_path": str(dst),
             "size_mb": round(dst.stat().st_size / (1024 * 1024), 2),
             "appended_pages": 0,
+            "appended_files": [],
         }
     if fmt in ("png", "png_dir"):
         if prev_p is None or not prev_p.exists():
@@ -1697,6 +2136,9 @@ def _resolve_exp_state_path(
     if workspace_dir:
         return Path(workspace_dir).resolve() / "experiment_state.json"
     profile = ProfileConfig.load(profile_path)
+    _, active_ws = _resolve_active_workspace(profile)
+    if active_ws and active_ws.get("workspace_dir"):
+        return Path(active_ws["workspace_dir"]).resolve() / "experiment_state.json"
     return profile.paths.output_dir / "experiment_state.json"
 
 
@@ -1718,13 +2160,15 @@ def run_exp_resolve_issue(
     issue_id: str,
     decision: str,
     rationale: str = "",
-    resolved_by: str = "user",
+    operation_source: str = "cli",
+    decision_basis: Optional[str] = None,
+    user_instruction: str = "",
     auto_reanalyze: bool = True,
     state_path: Optional[str] = None,
     workspace_dir: Optional[str] = None,
     profile_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """记录学生对异常点/OCR/阻断项的处理决定并在输入变化时自动触发重算。"""
+    """记录对 Confirmation / Suggestion 的处理决定（通道来源由系统自动盖章，严禁强关 Blocker）。"""
     from hwlab.experiment import ExperimentWorkflow
 
     p = _resolve_exp_state_path(state_path=state_path, workspace_dir=workspace_dir, profile_path=profile_path)
@@ -1734,7 +2178,9 @@ def run_exp_resolve_issue(
         issue_id=issue_id,
         decision=decision,
         rationale=rationale,
-        resolved_by=resolved_by,
+        operation_source=operation_source,
+        decision_basis=decision_basis,
+        user_instruction=user_instruction,
         auto_reanalyze=auto_reanalyze,
     )
 
@@ -1742,29 +2188,111 @@ def run_exp_resolve_issue(
 def run_exp_update_data(
     patch: Dict[str, Any],
     auto_reanalyze: bool = True,
+    operation_source: str = "cli",
+    decision_basis: Optional[str] = None,
+    reason: str = "",
     state_path: Optional[str] = None,
     workspace_dir: Optional[str] = None,
     profile_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """增量更新原始测量读数或实验参数，自动使过期下游产物失效并重算最新分析摘要。"""
+    """增量更新原始测量读数或实验参数（保留不可变原值+可撤回记录，并自动失效重算）。"""
     from hwlab.experiment import ExperimentWorkflow
 
     p = _resolve_exp_state_path(state_path=state_path, workspace_dir=workspace_dir, profile_path=profile_path)
     if not p.exists():
         raise FileNotFoundError(f"未找到实验工作流状态文件: {p}")
-    return ExperimentWorkflow.load_or_create(p).update_data(patch=patch, auto_reanalyze=auto_reanalyze)
+    return ExperimentWorkflow.load_or_create(p).update_data(
+        patch=patch,
+        auto_reanalyze=auto_reanalyze,
+        operation_source=operation_source,
+        decision_basis=decision_basis,
+        reason=reason,
+    )
+
+
+def run_exp_revert_modification(
+    mod_id: str,
+    auto_reanalyze: bool = True,
+    operation_source: str = "studio_ui",
+    decision_basis: Optional[str] = None,
+    state_path: Optional[str] = None,
+    workspace_dir: Optional[str] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """撤回历史上的一次可逆数据修改并自动失效重算。"""
+    from hwlab.experiment import ExperimentWorkflow
+
+    p = _resolve_exp_state_path(state_path=state_path, workspace_dir=workspace_dir, profile_path=profile_path)
+    if not p.exists():
+        raise FileNotFoundError(f"未找到实验工作流状态文件: {p}")
+    return ExperimentWorkflow.load_or_create(p).revert_modification(
+        mod_id=mod_id,
+        operation_source=operation_source,
+        decision_basis=decision_basis,
+        auto_reanalyze=auto_reanalyze,
+    )
 
 
 def run_exp_approve_report(
-    approved_by: str = "user",
+    operation_source: str = "studio_ui",
+    decision_basis: Optional[str] = None,
+    user_quote: str = "",
+    md_path: Optional[str] = None,
+    images_dir: Optional[str] = None,
+    attachments: Optional[Sequence[str]] = None,
+    paper: Optional[str] = None,
     state_path: Optional[str] = None,
     workspace_dir: Optional[str] = None,
+    workspace_id: Optional[str] = None,
     profile_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """最终手写渲染前的用户人工确认批准闸门。"""
+    """最终手写渲染前的正式审核批准（生成完整 approval_manifest 与防竞态不可变快照）。"""
     from hwlab.experiment import ExperimentWorkflow
 
+    profile = ProfileConfig.load(profile_path)
     p = _resolve_exp_state_path(state_path=state_path, workspace_dir=workspace_dir, profile_path=profile_path)
     if not p.exists():
         raise FileNotFoundError(f"未找到实验工作流状态文件: {p}")
-    return ExperimentWorkflow.load_or_create(p).approve_report(approved_by=approved_by)
+    wf = ExperimentWorkflow.load_or_create(p)
+
+    # 先若无最新校验且提供 md_path，执行一次真实校验确保不带旧错放行
+    eff_md = Path(md_path).resolve() if md_path else Path(wf.artifacts.get("report", {}).get("md_path") or "")
+    eff_img = Path(images_dir).resolve() if images_dir else None
+    if eff_img is None and eff_md and eff_md.exists():
+        for cand_n in ("figures", "output"):
+            c = eff_md.parent / cand_n
+            if c.exists() and c.is_dir():
+                eff_img = c
+                break
+    if eff_md and eff_md.exists():
+        wf.run_validate(md_path=eff_md, images_dir=eff_img, profile_path=profile_path)
+
+    paper_cfg = PaperConfig.load(paper or profile.render.paper, profile.project_root)
+    paper_tpl: Optional[Path] = None
+    for cand_tpl in (
+        Path(paper or profile.render.paper),
+        profile.project_root / (paper or profile.render.paper),
+        profile.project_root / "configs" / "papers" / f"{paper_cfg.name}.yaml",
+    ):
+        if cand_tpl.exists() and cand_tpl.is_file():
+            paper_tpl = cand_tpl.resolve()
+            break
+
+    eff_ws_id = _resolve_workspace_for_path(profile, p, explicit_workspace_id=workspace_id)
+    ws_atts, ws_raw_mats = _collect_workspace_approval_paths(
+        profile,
+        workspace_id=eff_ws_id,
+        explicit_attachments=attachments,
+        fallback_to_active=True,
+    )
+    return wf.approve_report(
+        operation_source=operation_source,
+        decision_basis=decision_basis,
+        user_quote=user_quote,
+        md_path=eff_md if (eff_md and eff_md.exists()) else None,
+        images_dir=eff_img,
+        attachments=ws_atts if ws_atts else attachments,
+        template_path=paper_tpl,
+        raw_material_paths=ws_raw_mats if ws_raw_mats else None,
+        strict_ui_approval=bool(profile.render.strict_ui_approval),
+    )

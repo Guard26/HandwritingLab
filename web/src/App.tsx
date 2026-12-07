@@ -84,16 +84,40 @@ export const App: React.FC = () => {
     };
   }, [themeMode]);
 
+  const lastLoadedWsId = useRef<string | null | undefined>(undefined);
+
   const loadState = useCallback(async () => {
     try {
       const s = await bridge.callTool<StudioState>('hwlab_app_state', {});
       setState(s);
-      setActiveMd((prev) => prev || s.session.active_md || '');
+      const wsChanged = lastLoadedWsId.current !== undefined && lastLoadedWsId.current !== s.active_workspace_id;
+      lastLoadedWsId.current = s.active_workspace_id;
+      if (wsChanged) {
+        setActiveMd(s.session.active_md || '');
+      } else {
+        setActiveMd((prev) => prev || s.session.active_md || '');
+      }
       setHeader((prev) => (Object.keys(prev).length > 0 ? prev : { ...(s.session.last_header || s.default_header || {}) }));
     } catch (e: any) {
       notify(e.message || '初始化状态失败', 'err');
     }
   }, [notify]);
+
+  const handleSwitchWorkspace = useCallback(
+    async (wsId: string) => {
+      try {
+        await bridge.callTool('hwlab_app_workspaces', { action: 'switch', workspace_id: wsId });
+        setExtractedChapter(null);
+        await loadState();
+        setSyncTick((n) => n + 1);
+        setRefreshToken((n) => n + 1);
+        notify('已切换实验工作区（材料与报告已完全隔离）', 'ok');
+      } catch (e: any) {
+        notify(e.message || '切换工作区失败', 'err');
+      }
+    },
+    [loadState, notify],
+  );
 
   useEffect(() => {
     let mounted = true;
@@ -132,8 +156,11 @@ export const App: React.FC = () => {
     const timer = setInterval(async () => {
       if (!alive || document.hidden) return;
       try {
-        const res = await bridge.callTool('hwlab_app_sync_check', { md_path: activeMd || undefined });
-        const sig = `${res.session_mtime}|${res.md_mtime}|${res.figures_count}|${res.last_preview_dir || ''}`;
+        const res = await bridge.callTool('hwlab_app_sync_check', {
+          md_path: activeMd || undefined,
+          workspace_id: state?.active_workspace_id || undefined,
+        });
+        const sig = `${res.active_workspace_id || ''}|${res.session_mtime}|${res.md_hash || ''}|${res.figures_sig || res.figures_count}|${res.state_revision || 0}|${res.last_preview_dir || ''}`;
         if (lastSyncSig.current && sig !== lastSyncSig.current) {
           lastSyncSig.current = sig;
           if (res.last_md && !activeMd) {
@@ -153,7 +180,7 @@ export const App: React.FC = () => {
       alive = false;
       clearInterval(timer);
     };
-  }, [ready, activeMd, loadState]);
+  }, [ready, activeMd, state?.active_workspace_id, loadState]);
 
   const loadCoverage = async () => {
     setLoadingCoverage(true);
@@ -389,6 +416,7 @@ export const App: React.FC = () => {
             extractedChapter={extractedChapter}
             setExtractedChapter={setExtractedChapter}
             onRefreshState={loadState}
+            onSwitchWorkspace={handleSwitchWorkspace}
             onGoTab={(t) => setTab(t)}
             notify={notify}
           />
@@ -397,8 +425,12 @@ export const App: React.FC = () => {
         {tab === 'workspace' && (
           <WorkspaceTab
             activeMd={activeMd}
+            activeWorkspaceId={state.active_workspace_id}
+            activeWorkspaceDir={state.active_workspace?.workspace_dir}
+            workflowStatus={state.workflow_status}
             materials={state.materials || []}
             syncTick={syncTick}
+            onRefreshState={loadState}
             onStep2ConfirmAndRender={() => {
               setTab('render');
               setAutoGpuTrigger((n) => n + 1);
@@ -411,6 +443,7 @@ export const App: React.FC = () => {
           <RenderTab
             state={state}
             activeMd={activeMd}
+            activeWorkspaceId={state.active_workspace_id}
             header={header}
             materials={state.materials || []}
             refreshToken={refreshToken}

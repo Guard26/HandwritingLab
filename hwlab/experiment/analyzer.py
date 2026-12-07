@@ -34,6 +34,7 @@ from hwlab.experiment.units import (
     evaluate_expr_dimensions,
     parse_unit,
 )
+from hwlab.storage import atomic_write_json
 
 # ===================== 安全 AST 数学表达式沙箱 =====================
 
@@ -370,8 +371,8 @@ def _analyze_measurement(
         inst_source = f"按最小分度值一半估算 Δ_仪 = {abs(resolution)*scale_factor:g} / 2 = {delta_inst:g}"
     else:
         delta_inst = 0.0
-        inst_source = "未提供仪器误差或分度值，B 类不确定度默认按 0 处理"
-        tip = f"{symbol} 未提供仪器误差或分度值，当前 B 类不确定度暂按 0 处理；若为多次测量取平均值或需计入仪器误差请告知。"
+        inst_source = "当前暂未单独计入 B 类不确定度（默认按 0 处理）"
+        tip = "当前暂未单独计入 B 类不确定度。如采用多次测量取平均值，或需要考虑仪器误差，请告知。"
         diagnostics.append(tip)
         issue_mgr.add(
             stage="analyze",
@@ -495,6 +496,23 @@ def _analyze_measurement(
 
     if len(raw_values) == 1:
         diagnostics.append(f"{symbol} 为单次测量 (n=1)，A 类不确定度 u_A = 0，总不确定度等于 u_B。")
+    elif active_stats["n"] >= 2 and active_stats["std_sample"] <= 1e-15:
+        same_tip = (
+            f"{symbol} 多次重复读数完全相同导致样本 A 类不确定度 u_A = 0，"
+            "但这不代表仪器真实误差为零，请确认是否受限于最小分度值。"
+        )
+        diagnostics.append(same_tip)
+        issue_mgr.add(
+            stage="analyze",
+            code="IDENTICAL_REPEATED_READINGS",
+            severity=SEVERITY_SUGGESTION,
+            title=f"{name} ({symbol}) 多次读数完全相同",
+            message=same_tip,
+            evidence={"symbol": symbol, "n_used": active_stats["n"], "value": mean_val},
+            suggested_action="若需反映仪器测量极限误差，请提供仪器精度或分度值 resolution。",
+            requires_user=False,
+            source_reference=f"measurement:{symbol}",
+        )
 
     status = "incomplete" if missing_indices else ("warning" if outliers_detail else "ok")
 
@@ -1421,8 +1439,7 @@ def analyze_experiment(
 
     if out_json is not None:
         out_p = Path(out_json).resolve()
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_json(out_p, summary)
         summary["summary_path"] = str(out_p)
 
     return summary

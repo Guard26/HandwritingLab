@@ -87,6 +87,26 @@ export interface ExperimentMaterial {
   append_to_pdf: boolean;
 }
 
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  workspace_dir: string;
+  active_md?: string | null;
+  materials_count: number;
+  updated_at: number;
+}
+
+export interface WorkflowStatusSummary {
+  state: string;
+  revision: number;
+  can_render: boolean;
+  approval_valid: boolean;
+  ready_for_final_pdf: boolean;
+  issue_counts: Record<string, number>;
+  issues: any[];
+  concise_issues: string;
+}
+
 export interface StudioState {
   doctor: DoctorInfo;
   papers: PaperOption[];
@@ -98,8 +118,13 @@ export interface StudioState {
     style_retrieval: string;
     max_variants: number;
     qa_enabled: boolean;
+    strict_ui_approval?: boolean;
   };
   textbooks: TextbookMeta[];
+  active_workspace_id?: string | null;
+  active_workspace?: Record<string, any> | null;
+  workspaces?: WorkspaceSummary[];
+  workflow_status?: WorkflowStatusSummary | null;
   materials: ExperimentMaterial[];
   session: {
     active_md?: string | null;
@@ -160,10 +185,21 @@ export interface GlyphCompareItem {
   } | null;
 }
 
+export interface MarkdownFigureItem {
+  name: string;
+  path: string;
+  folder: string;
+  mtime_ns?: number;
+  size?: number;
+  version?: string;
+}
+
 export interface MarkdownDocData {
   path: string;
   name: string;
   content: string;
+  content_hash?: string;
   mtime: number;
-  figures: { name: string; path: string; folder: string }[];
+  mtime_ns?: number;
+  figures: MarkdownFigureItem[];
 }

@@ -29,6 +29,7 @@ interface Props {
   extractedChapter: any;
   setExtractedChapter: (val: any) => void;
   onRefreshState: () => Promise<void>;
+  onSwitchWorkspace: (wsId: string) => Promise<void>;
   onGoTab: (tab: 'workspace' | 'render') => void;
   notify: (msg: string, kind?: 'ok' | 'err' | 'info') => void;
 }
@@ -42,6 +43,7 @@ export const PrepareTab: React.FC<Props> = ({
   extractedChapter,
   setExtractedChapter,
   onRefreshState,
+  onSwitchWorkspace,
   onGoTab,
   notify,
 }) => {
@@ -136,7 +138,7 @@ export const PrepareTab: React.FC<Props> = ({
     setUploading(true);
     try {
       for (const f of Array.from(files)) {
-        await bridge.uploadMaterial(f, 'auto');
+        await bridge.uploadMaterial(f, 'auto', state.active_workspace_id);
       }
       await onRefreshState();
       notify(`已投递 ${files.length} 份实验材料（AI 将自动识别讲义与原始数据）`, 'ok');
@@ -154,7 +156,12 @@ export const PrepareTab: React.FC<Props> = ({
       .filter(Boolean);
     if (lines.length === 0) return;
     try {
-      await bridge.callTool('hwlab_app_materials', { action: 'add_paths', kind: 'auto', paths: lines });
+      await bridge.callTool('hwlab_app_materials', {
+        action: 'add_paths',
+        kind: 'auto',
+        paths: lines,
+        workspace_id: state.active_workspace_id,
+      });
       setManualPaths('');
       setShowPathInput(false);
       await onRefreshState();
@@ -165,7 +172,11 @@ export const PrepareTab: React.FC<Props> = ({
   };
 
   const handleRemoveMaterial = async (itemId: string) => {
-    await bridge.callTool('hwlab_app_materials', { action: 'remove', item_id: itemId });
+    await bridge.callTool('hwlab_app_materials', {
+      action: 'remove',
+      item_id: itemId,
+      workspace_id: state.active_workspace_id,
+    });
     await onRefreshState();
   };
 
@@ -193,6 +204,9 @@ export const PrepareTab: React.FC<Props> = ({
       const lines: string[] = [
         `请开始本次大学物理实验《${expTitle}》（页眉：院系=${header.dept || ''}，学号=${header.sid || ''}，姓名=${header.name || ''}，实验号=${header.exp_no || ''}，日期=${header.date || ''}）：`,
       ];
+      if (state.active_workspace?.workspace_dir) {
+        lines.push(`\n【当前隔离实验工作区目录（所有数据/图表/状态文件请放在此目录内）】\n- ${state.active_workspace.workspace_dir}`);
+      }
       if (extractedChapter?.image_paths?.length) {
         lines.push(`\n【实验书原书高清扫描页（p.${extractedChapter.start_page}-${extractedChapter.end_page}）】`);
         extractedChapter.image_paths.forEach((p: string) => lines.push(`- ${p}`));
@@ -226,9 +240,10 @@ export const PrepareTab: React.FC<Props> = ({
     if (!newWsName.trim()) return;
     setCreatingWs(true);
     try {
-      const res = await bridge.callTool('hwlab_create_workspace', { name: newWsName.trim() });
+      const res = await bridge.callTool('hwlab_create_workspace', { name: newWsName.trim(), activate: true });
       setNewWsName('');
-      notify(`工作区已创建：${res.workspace_dir}`, 'ok');
+      setExtractedChapter(null);
+      notify(`工作区已创建并设为当前活动实验：${res.workspace_dir}`, 'ok');
       await onRefreshState();
     } catch (e: any) {
       notify(e.message || '创建工作区失败', 'err');
@@ -605,20 +620,38 @@ export const PrepareTab: React.FC<Props> = ({
             <div className="card-header">
               <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <FolderPlus size={15} color="var(--accent)" />
-                快速新建规范实验工作区
+                实验工作区隔离与新建
               </span>
+              {state.active_workspace_id && <span className="pill ok">已隔离</span>}
             </div>
-            <div className="card-body" style={{ display: 'flex', gap: 8 }}>
-              <input
-                className="input"
-                placeholder="输入新实验名称（如：霍尔效应_2026）"
-                value={newWsName}
-                onChange={(e) => setNewWsName(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && handleCreateWorkspace()}
-              />
-              <button className="btn primary" disabled={creatingWs || !newWsName.trim()} onClick={handleCreateWorkspace}>
-                {creatingWs ? <Loader2 size={14} className="spin" /> : '创建'}
-              </button>
+            <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {(state.workspaces?.length || 0) > 0 && (
+                <select
+                  className="select"
+                  value={state.active_workspace_id || ''}
+                  onChange={(e) => {
+                    if (e.target.value) onSwitchWorkspace(e.target.value);
+                  }}
+                >
+                  {(state.workspaces || []).map((ws) => (
+                    <option key={ws.id} value={ws.id}>
+                      {ws.name} · 材料 {ws.materials_count} 份
+                    </option>
+                  ))}
+                </select>
+              )}
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  className="input"
+                  placeholder="输入新实验名称（如：霍尔效应_2026）"
+                  value={newWsName}
+                  onChange={(e) => setNewWsName(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && handleCreateWorkspace()}
+                />
+                <button className="btn primary" disabled={creatingWs || !newWsName.trim()} onClick={handleCreateWorkspace}>
+                  {creatingWs ? <Loader2 size={14} className="spin" /> : '创建并切换'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

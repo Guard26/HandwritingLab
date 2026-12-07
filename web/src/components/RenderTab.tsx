@@ -25,6 +25,7 @@ import type { ExperimentMaterial, GlyphBox, GlyphCompareItem, RenderPageData, St
 interface Props {
   state: StudioState;
   activeMd: string;
+  activeWorkspaceId?: string | null;
   header: Record<string, string>;
   materials: ExperimentMaterial[];
   refreshToken: number;
@@ -43,6 +44,7 @@ interface Rect {
 export const RenderTab: React.FC<Props> = ({
   state,
   activeMd,
+  activeWorkspaceId,
   header,
   materials,
   refreshToken,
@@ -66,6 +68,7 @@ export const RenderTab: React.FC<Props> = ({
   const [showMdSplit, setShowMdSplit] = useState<boolean>(false);
   const [mdText, setMdText] = useState<string>('');
   const [mdDirty, setMdDirty] = useState<boolean>(false);
+  const [mdBaseHash, setMdBaseHash] = useState<string>('');
 
   // 鼠标框选修字状态
   const frameRef = useRef<HTMLDivElement | null>(null);
@@ -88,7 +91,10 @@ export const RenderTab: React.FC<Props> = ({
   const [exporting, setExporting] = useState(false);
 
   const appendCandidates = useMemo(
-    () => materials.filter((m) => m.kind === 'raw_data' && ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.pdf'].includes(m.ext)),
+    () =>
+      materials.filter(
+        (m) => Boolean(m.append_to_pdf) && ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.pdf'].includes(m.ext),
+      ),
     [materials],
   );
 
@@ -134,6 +140,7 @@ export const RenderTab: React.FC<Props> = ({
       .callTool('hwlab_app_read_md', { md_path: activeMd })
       .then((res) => {
         setMdText(res.content || '');
+        setMdBaseHash(res.content_hash || '');
         setMdDirty(false);
       })
       .catch(() => {});
@@ -148,7 +155,12 @@ export const RenderTab: React.FC<Props> = ({
     setRenderLabel(noGpu ? '极速重排中（免GPU）...' : 'RTX GPU 补全全部新字并渲染中...');
     try {
       if (showMdSplit && mdDirty) {
-        await bridge.callTool('hwlab_app_save_md', { md_path: activeMd, content: mdText });
+        const saved = await bridge.callTool('hwlab_app_save_md', {
+          md_path: activeMd,
+          content: mdText,
+          expected_hash: mdBaseHash || undefined,
+        });
+        setMdBaseHash(saved.content_hash || '');
         setMdDirty(false);
       }
       const res = await bridge.callTool('hwlab_render_markdown', {
@@ -158,6 +170,7 @@ export const RenderTab: React.FC<Props> = ({
         stroke_weight: strokeWeight,
         no_gpu: noGpu,
         seed: extraSeed,
+        workspace_id: activeWorkspaceId || undefined,
       });
       const newPdf = res.pdf_path || '';
       const newPrev =
@@ -336,6 +349,7 @@ export const RenderTab: React.FC<Props> = ({
       kind: 'raw_data',
       paths: [extraAppendPath.trim()],
       append_to_pdf: true,
+      workspace_id: activeWorkspaceId || undefined,
     });
     setExtraAppendPath('');
     await onRefreshState();
@@ -352,6 +366,7 @@ export const RenderTab: React.FC<Props> = ({
         filename: exportFilename.trim() || undefined,
         target_dir: exportDir.trim() || undefined,
         append_files: appendList,
+        workspace_id: activeWorkspaceId || undefined,
       });
       const tailMsg = res.appended_pages ? `（含末尾 ${res.appended_pages} 页原始记录，共 ${res.total_pages} 页）` : '';
       notify(`第 ③ 步导出完成：${res.exported_path} ${tailMsg}`, 'ok');

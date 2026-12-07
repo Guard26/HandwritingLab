@@ -243,16 +243,20 @@ def test_wf_structured_validation_and_glyph_preflight_no_silent_pass():
 
 
 def test_wf_issue_manager_agent_cannot_close_blocker_and_path_sandbox():
-    # Agent 不得越权解决 Blocker
+    # v0.6.0 铁律：任何客户端（agent/user）都禁止手动强关 Blocker，只能靠重检通过后由引擎自动消除！
     mgr = IssueManager()
     iss = mgr.add(stage="analyze", code="TEST_BLK", severity=SEVERITY_BLOCKER, title="缺少必需数据", message="缺项")
-    try:
-        mgr.resolve(iss.id, decision="skip", resolved_by="agent")
-        raise AssertionError("Agent 不应允许关闭 Blocker")
-    except PermissionError:
-        pass
-    mgr.resolve(iss.id, decision="fixed", rationale="已补录", resolved_by="user")
+    for actor in ("mcp_agent", "studio_ui", "cli"):
+        try:
+            mgr.resolve(iss.id, decision="skip", operation_source=actor)
+            raise AssertionError(f"{actor} 不应允许手动关闭 Blocker")
+        except PermissionError:
+            pass
+    # 根因消除后，引擎自动将其转为 auto_resolved 且保留历史
+    mgr.reconcile_stage_issues(("analyze",), [], spec_hash="fixed_hash_01")
     assert mgr.can_render() is True
+    assert mgr.get(iss.id).status == "auto_resolved"
+    assert len(mgr.get(iss.id).history) >= 2
 
     # 测试允许工作区根下的沙箱正常放行
     with tempfile.TemporaryDirectory() as td:

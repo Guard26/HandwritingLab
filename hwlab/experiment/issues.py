@@ -1,11 +1,13 @@
 """
 HandwritingLab 统一问题管理中心 (Issue Manager)
 
-将实验各阶段（指导书识别 / OCR 溯源 / 数据结构化 / 数值计算 / 拟合 / 误差传递 /
-单位量纲 / 图表 / 报告一致性 / 字库覆盖率 / 渲染预检）产生的全部诊断问题收敛到统一模型：
-1. 三级严重程度：Blocker（阻断渲染） / Confirmation（需学生确认） / Suggestion（建议，不阻断）；
-2. 问题收集与展示分离：集中按阶段+严重度排序，支持极简「问题 / 影响 / 建议」格式展示；
-3. 决策审计与越权防护：记录用户每次决策与理由；Agent 严禁擅自关闭未解决的 Blocker。
+核心设计哲学（v0.6.0）：
+1. 问题不是靠改状态消失，而是靠消除根因自然消除：
+   - 严禁任何客户端（UI / CLI / MCP）强行关闭 `Blocker`；
+   - `Blocker` 仅能通过 `reconcile_stage_issues()` 在重新校验/重算通过后自动转为 `auto_resolved` 并保留完整历史；
+   - 若同类问题复发，则自动重开为 `open` 并追加复发记录。
+2. 真实操作来源与依据分轨留痕：`operation_source` (`studio_ui / cli / mcp_agent`) + `decision_basis` (`direct_user_ui / direct_user_cli / agent_relayed_chat`)；
+3. 问题收集与展示分离：按阶段与严重程度集中排序，输出极简「发现的问题 / 建议」列表。
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 SEVERITY_BLOCKER = "blocker"
 SEVERITY_CONFIRMATION = "confirmation"
@@ -27,8 +29,11 @@ _SEVERITY_ORDER: Dict[str, int] = {
 
 STATUS_OPEN = "open"
 STATUS_RESOLVED = "resolved"
+STATUS_AUTO_RESOLVED = "auto_resolved"
 STATUS_ACCEPTED = "accepted"
 STATUS_DISMISSED = "dismissed"
+
+_CLOSED_STATUSES = (STATUS_RESOLVED, STATUS_AUTO_RESOLVED, STATUS_ACCEPTED, STATUS_DISMISSED)
 
 _STAGE_ORDER: Dict[str, int] = {
     "ingest": 0,
@@ -69,6 +74,7 @@ class Issue:
     status: str = STATUS_OPEN
     resolution: Optional[Dict[str, Any]] = None
     source_reference: str = ""
+    history: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -84,6 +90,7 @@ class Issue:
             "status": self.status,
             "resolution": self.resolution,
             "source_reference": self.source_reference,
+            "history": self.history,
         }
 
     @classmethod
@@ -95,7 +102,14 @@ class Issue:
         if req is None:
             req = sev in (SEVERITY_BLOCKER, SEVERITY_CONFIRMATION)
         return cls(
-            id=str(data.get("id") or _stable_issue_id(str(data.get("stage", "analyze")), str(data.get("code", "ISSUE")), str(data.get("source_reference", "")))),
+            id=str(
+                data.get("id")
+                or _stable_issue_id(
+                    str(data.get("stage", "analyze")),
+                    str(data.get("code", "ISSUE")),
+                    str(data.get("source_reference", "")),
+                )
+            ),
             stage=str(data.get("stage") or "analyze"),
             code=str(data.get("code") or "GENERAL"),
             severity=sev,
@@ -107,11 +121,12 @@ class Issue:
             status=str(data.get("status") or STATUS_OPEN),
             resolution=dict(data["resolution"]) if isinstance(data.get("resolution"), dict) else None,
             source_reference=str(data.get("source_reference") or ""),
+            history=list(data.get("history") or []),
         )
 
 
 class IssueManager:
-    """统一收集、排序、追踪并裁决各模块提出的质量与物理一致性问题。"""
+    """统一收集、排序、自动消解、保留历史并裁决各模块质量问题。"""
 
     def __init__(self, issues: Optional[Iterable[Any]] = None) -> None:
         self._items: Dict[str, Issue] = {}
@@ -154,6 +169,7 @@ class IssueManager:
             if reset_on_change and changed and existing.status != STATUS_OPEN:
                 existing.status = STATUS_OPEN
                 existing.resolution = None
+                existing.history.append({"event": "reopened", "ts": _iso_utc_now(), "reason": "证据变更自动重开"})
             return existing
 
         item = Issue(
@@ -169,6 +185,7 @@ class IssueManager:
             status=STATUS_OPEN,
             resolution=None,
             source_reference=source_reference,
+            history=[{"event": "created", "severity": sev, "ts": _iso_utc_now(), "message": message}],
         )
         self._items[eff_id] = item
         return item
@@ -192,6 +209,71 @@ class IssueManager:
         ]
         for iid in to_del:
             del self._items[iid]
+
+    def reconcile_stage_issues(
+        self,
+        stages: Sequence[str],
+        fresh_issues: Iterable[Any],
+        spec_hash: str = "",
+    ) -> Dict[str, int]:
+        """
+        对指定阶段执行「不删历史 + 自动消除 + 复发重开」同步：
+        - 原处于 open 状态且归属 `stages`，但本轮未再检出 -> 自动转为 `auto_resolved` 并记入 history；
+        - 本轮重新检出且原处于已关闭状态 (`auto_resolved`/`resolved` 等) -> 自动重开为 `open`；
+        - 已由学生决断过的 Confirmation 若未改变则保留历史决议记录。
+        """
+        stage_set = set(stages)
+        fresh_list: List[Issue] = [
+            (it if isinstance(it, Issue) else Issue.from_dict(it)) for it in fresh_issues
+        ]
+        fresh_by_id: Dict[str, Issue] = {it.id: it for it in fresh_list}
+        stats = {"auto_resolved": 0, "reopened": 0, "opened": 0}
+        now = _iso_utc_now()
+
+        for iid, old_it in list(self._items.items()):
+            if old_it.stage not in stage_set:
+                continue
+            if iid not in fresh_by_id:
+                if old_it.status == STATUS_OPEN:
+                    old_it.status = STATUS_AUTO_RESOLVED
+                    old_it.resolution = {
+                        "decision": "auto_resolved",
+                        "rationale": "修复根因并重新检查通过，引擎自动消除",
+                        "operation_source": "engine",
+                        "decision_basis": "recheck_passed",
+                        "spec_hash": spec_hash,
+                        "resolved_at": now,
+                    }
+                    old_it.history.append(
+                        {"event": "auto_resolved", "spec_hash": spec_hash, "ts": now, "reason": "重新检查通过"}
+                    )
+                    stats["auto_resolved"] += 1
+
+        for iid, f_it in fresh_by_id.items():
+            old_it = self._items.get(iid)
+            if old_it is None:
+                if not f_it.history:
+                    f_it.history = [{"event": "created", "severity": f_it.severity, "spec_hash": spec_hash, "ts": now}]
+                self._items[iid] = f_it
+                stats["opened"] += 1
+            else:
+                old_it.stage = f_it.stage
+                old_it.code = f_it.code
+                old_it.severity = f_it.severity
+                old_it.title = f_it.title
+                old_it.message = f_it.message
+                old_it.evidence = f_it.evidence
+                old_it.suggested_action = f_it.suggested_action
+                old_it.requires_user = f_it.requires_user
+                old_it.source_reference = f_it.source_reference
+                if old_it.status in _CLOSED_STATUSES:
+                    old_it.status = STATUS_OPEN
+                    old_it.resolution = None
+                    old_it.history.append(
+                        {"event": "reopened", "severity": f_it.severity, "spec_hash": spec_hash, "ts": now, "message": f_it.message}
+                    )
+                    stats["reopened"] += 1
+        return stats
 
     def list_issues(
         self,
@@ -226,27 +308,52 @@ class IssueManager:
         issue_id: str,
         decision: str,
         rationale: str = "",
-        resolved_by: str = "user",
+        operation_source: str = "cli",
+        decision_basis: str = "direct_user_cli",
+        user_instruction: str = "",
+        resolved_by: Optional[str] = None,
         new_status: Optional[str] = None,
     ) -> Issue:
         item = self._items.get(issue_id)
         if item is None:
             raise KeyError(f"找不到对应问题 ID: {issue_id}")
-        actor = str(resolved_by or "user").strip().lower()
-        if item.severity == SEVERITY_BLOCKER and actor != "user":
-            raise PermissionError(f"Agent 不得自行将未解决的 Blocker ({item.id}: {item.title}) 标记为已解决")
+
+        # v0.6.0 铁律：Blocker 禁止任何客户端手动强关，只能靠修复根因并重算自动消除！
+        if item.severity == SEVERITY_BLOCKER:
+            raise PermissionError(
+                f"Blocker ({item.id}: {item.title}) 禁止手动强行关闭；请先修复数据/公式/报告根因，再重跑分析或校验由引擎自动消除。"
+            )
+
+        # 向后兼容老签名中未传 operation_source 但传了 resolved_by 的场景
+        eff_source = str(operation_source or "cli").strip().lower()
+        eff_basis = str(decision_basis or "direct_user_cli").strip().lower()
+        if resolved_by and resolved_by.strip().lower() == "agent" and eff_source == "cli":
+            eff_source = "mcp_agent"
+            eff_basis = "agent_relayed_chat"
 
         eff_status = new_status or (STATUS_ACCEPTED if item.severity == SEVERITY_SUGGESTION else STATUS_RESOLVED)
         if eff_status not in (STATUS_RESOLVED, STATUS_ACCEPTED, STATUS_DISMISSED):
             eff_status = STATUS_RESOLVED
 
+        now = _iso_utc_now()
         item.status = eff_status
         item.resolution = {
             "decision": str(decision),
             "rationale": str(rationale or ""),
-            "resolved_by": actor,
-            "resolved_at": _iso_utc_now(),
+            "operation_source": eff_source,
+            "decision_basis": eff_basis,
+            "user_instruction": str(user_instruction or ""),
+            "resolved_at": now,
         }
+        item.history.append(
+            {
+                "event": eff_status,
+                "decision": str(decision),
+                "operation_source": eff_source,
+                "decision_basis": eff_basis,
+                "ts": now,
+            }
+        )
         return item
 
     def has_open_blockers(self) -> bool:
@@ -265,10 +372,13 @@ class IssueManager:
             "open_confirmation": 0,
             "open_suggestion": 0,
             "resolved": 0,
+            "auto_resolved": 0,
         }
         for it in self._items.values():
             if it.status != STATUS_OPEN:
                 counts["resolved"] += 1
+                if it.status == STATUS_AUTO_RESOLVED:
+                    counts["auto_resolved"] += 1
             elif it.severity == SEVERITY_BLOCKER:
                 counts["open_blocker"] += 1
             elif it.severity == SEVERITY_CONFIRMATION:

@@ -34,7 +34,9 @@ from hwlab.service import (
     run_build_qa_sheet,
     run_create_workspace,
     run_doctor,
+    run_exp_approve_report,
     run_exp_resolve_issue,
+    run_exp_revert_modification,
     run_exp_status,
     run_exp_update_data,
     run_extract_sheets,
@@ -44,6 +46,7 @@ from hwlab.service import (
     run_import_textbook,
     run_ingest_image,
     run_list_textbooks,
+    run_manage_workspaces,
     run_plot_experiment,
     run_render_markdown,
     run_repair_glyphs,
@@ -324,11 +327,32 @@ def cmd_qa_repair(args: argparse.Namespace) -> int:
 
 
 def cmd_workspace_create(args: argparse.Namespace) -> int:
-    meta = run_create_workspace(args.name, args.base_dir, args.profile)
+    meta = run_create_workspace(args.name, args.base_dir, args.profile, activate=not args.no_activate)
     if args.json:
         _emit_json(meta)
     else:
-        print(f"[Workspace] 已创建标准工作区: {meta['workspace_dir']}")
+        print(f"[Workspace] 已创建并激活工作区 ({meta['workspace_id']}): {meta['workspace_dir']}")
+    return 0
+
+
+def cmd_workspace_list(args: argparse.Namespace) -> int:
+    res = run_manage_workspaces(action="list", profile_path=args.profile)
+    if args.json:
+        _emit_json(res)
+    else:
+        print(f"[Workspace] 当前活动: {res.get('active_workspace_id')}")
+        for w in res["workspaces"]:
+            mark = "*" if w["id"] == res.get("active_workspace_id") else " "
+            print(f" {mark} {w['id']} | {w.get('name')} -> {w.get('workspace_dir')}")
+    return 0
+
+
+def cmd_workspace_switch(args: argparse.Namespace) -> int:
+    res = run_manage_workspaces(action="switch", workspace_id=args.workspace_id, profile_path=args.profile)
+    if args.json:
+        _emit_json(res)
+    else:
+        print(f"[Workspace] 已切换至活动工作区: {res.get('active_workspace_id')}")
     return 0
 
 
@@ -487,7 +511,8 @@ def cmd_exp_resolve(args: argparse.Namespace) -> int:
         issue_id=args.issue_id,
         decision=args.decision,
         rationale=args.rationale,
-        resolved_by=args.by,
+        operation_source="cli",
+        decision_basis="direct_user_cli",
         auto_reanalyze=not args.no_reanalyze,
         state_path=args.state,
         workspace_dir=args.workspace_dir,
@@ -510,6 +535,8 @@ def cmd_exp_update(args: argparse.Namespace) -> int:
     res = run_exp_update_data(
         patch=patch,
         auto_reanalyze=not args.no_reanalyze,
+        operation_source="cli",
+        decision_basis="direct_user_cli",
         state_path=args.state,
         workspace_dir=args.workspace_dir,
         profile_path=args.profile,
@@ -519,6 +546,42 @@ def cmd_exp_update(args: argparse.Namespace) -> int:
     else:
         wf = res["workflow"]
         print(f"[Update] 规格已更新={res['updated']} | 已失效重算={res['reanalyzed']} | 当前状态={wf['state']}")
+    return 0
+
+
+def cmd_exp_revert(args: argparse.Namespace) -> int:
+    res = run_exp_revert_modification(
+        mod_id=args.mod_id,
+        auto_reanalyze=not args.no_reanalyze,
+        operation_source="cli",
+        decision_basis="direct_user_cli",
+        state_path=args.state,
+        workspace_dir=args.workspace_dir,
+        profile_path=args.profile,
+    )
+    if args.json:
+        _emit_json(res)
+    else:
+        wf = res["workflow"]
+        print(f"[Revert] 已撤回 {args.mod_id} | 当前状态={wf['state']} | 重算={res['reanalyzed']}")
+    return 0
+
+
+def cmd_exp_approve(args: argparse.Namespace) -> int:
+    res = run_exp_approve_report(
+        operation_source="cli",
+        decision_basis="direct_user_cli",
+        md_path=args.report,
+        images_dir=args.images_dir,
+        state_path=args.state,
+        workspace_dir=args.workspace_dir,
+        profile_path=args.profile,
+    )
+    if args.json:
+        _emit_json(res)
+    else:
+        app_h = (res.get("approval") or {}).get("approval_hash", "")[:12]
+        print(f"[Approve] 最终报告已正式审核批准 (hash={app_h}, state={res['state']})")
     return 0
 
 
@@ -653,14 +716,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_qr.add_argument("--json", action="store_true")
     p_qr.set_defaults(func=cmd_qa_repair)
 
-    p_ws = sub.add_parser("workspace", help="自动创建规范实验/文档工作区目录")
+    p_ws = sub.add_parser("workspace", help="管理严格隔离的实验工作区目录（create / list / switch）")
     ws_sub = p_ws.add_subparsers(dest="ws_cmd", required=True)
     p_wsc = ws_sub.add_parser("create", help="创建标准工作区（raw_photos / figures / reports / output）")
     p_wsc.add_argument("name", type=str)
     p_wsc.add_argument("--base-dir", type=str, default=None)
+    p_wsc.add_argument("--no-activate", action="store_true")
     p_wsc.add_argument("--profile", type=str, default=None)
     p_wsc.add_argument("--json", action="store_true")
     p_wsc.set_defaults(func=cmd_workspace_create)
+
+    p_wsl = ws_sub.add_parser("list", help="列举已注册实验工作区")
+    p_wsl.add_argument("--profile", type=str, default=None)
+    p_wsl.add_argument("--json", action="store_true")
+    p_wsl.set_defaults(func=cmd_workspace_list)
+
+    p_wss = ws_sub.add_parser("switch", help="切换当前活动实验工作区")
+    p_wss.add_argument("workspace_id", type=str)
+    p_wss.add_argument("--profile", type=str, default=None)
+    p_wss.add_argument("--json", action="store_true")
+    p_wss.set_defaults(func=cmd_workspace_switch)
 
     p_ing = sub.add_parser("ingest", help="图片特征预判与按类别自动规范命名归档")
     p_ing.add_argument("src", type=str)
@@ -760,11 +835,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_es.add_argument("--json", action="store_true")
     p_es.set_defaults(func=cmd_exp_status)
 
-    p_er = exp_sub.add_parser("resolve", help="记录学生对异常点/OCR/阻断问题的处理决策并按需重算")
+    p_er = exp_sub.add_parser("resolve", help="记录学生对异常点/OCR 问题的处理决策并按需重算")
     p_er.add_argument("issue_id", type=str)
     p_er.add_argument("--decision", type=str, required=True)
     p_er.add_argument("--rationale", type=str, default="")
-    p_er.add_argument("--by", type=str, default="user")
     p_er.add_argument("--no-reanalyze", action="store_true")
     p_er.add_argument("--state", type=str, default=None)
     p_er.add_argument("--workspace-dir", type=str, default=None)
@@ -780,6 +854,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_eu.add_argument("--profile", type=str, default=None)
     p_eu.add_argument("--json", action="store_true")
     p_eu.set_defaults(func=cmd_exp_update)
+
+    p_erv = exp_sub.add_parser("revert", help="撤回历史上的单次可逆修改并自动重算")
+    p_erv.add_argument("mod_id", type=str)
+    p_erv.add_argument("--no-reanalyze", action="store_true")
+    p_erv.add_argument("--state", type=str, default=None)
+    p_erv.add_argument("--workspace-dir", type=str, default=None)
+    p_erv.add_argument("--profile", type=str, default=None)
+    p_erv.add_argument("--json", action="store_true")
+    p_erv.set_defaults(func=cmd_exp_revert)
+
+    p_eap = exp_sub.add_parser("approve", help="正式审核批准当前报告并生成不可变渲染快照")
+    p_eap.add_argument("--report", type=str, default=None)
+    p_eap.add_argument("--images-dir", type=str, default=None)
+    p_eap.add_argument("--state", type=str, default=None)
+    p_eap.add_argument("--workspace-dir", type=str, default=None)
+    p_eap.add_argument("--profile", type=str, default=None)
+    p_eap.add_argument("--json", action="store_true")
+    p_eap.set_defaults(func=cmd_exp_approve)
 
     return parser
 

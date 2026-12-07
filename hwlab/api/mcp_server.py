@@ -31,6 +31,7 @@ from hwlab.service import (
     run_doctor,
     run_exp_approve_report,
     run_exp_resolve_issue,
+    run_exp_revert_modification,
     run_exp_status,
     run_exp_update_data,
     run_export_output,
@@ -48,6 +49,7 @@ from hwlab.service import (
     run_manage_materials,
     run_manage_papers,
     run_manage_rules,
+    run_manage_workspaces,
     run_plot_experiment,
     run_preview_local_image,
     run_read_markdown,
@@ -187,7 +189,12 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "description": "创建规范实验/文档工作区文件夹（含 raw_photos/figures/reports/output 子目录）。",
         "inputSchema": {
             "type": "object",
-            "properties": {"name": {"type": "string"}, "base_dir": {"type": "string"}, "profile": {"type": "string"}},
+            "properties": {
+                "name": {"type": "string"},
+                "base_dir": {"type": "string"},
+                "activate": {"type": "boolean", "description": "创建后是否立即切换为当前活动实验工作区（默认 true）"},
+                "profile": {"type": "string"},
+            },
             "required": ["name"],
         },
     },
@@ -265,6 +272,8 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 "summary_path": {"type": "string", "description": "可选，关联 analysis_summary.json 启用渲染前一致性闸门"},
                 "state_path": {"type": "string", "description": "可选，关联 experiment_state.json 启用防过期闸门"},
                 "enforce_validation": {"type": "boolean", "description": "可选，显式强制渲染前审计校验"},
+                "require_approval": {"type": "boolean", "description": "可选，是否强制要求已通过最终审核批准"},
+                "workspace_id": {"type": "string"},
                 "profile": {"type": "string"},
             },
             "required": ["input_md"],
@@ -374,14 +383,14 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
     },
     {
         "name": "hwlab_exp_resolve_issue",
-        "description": "记录学生对异常点 (keep/exclude)、OCR 低置信度读数或阻断项的确认决定，并在输入变更时自动触发失效重算（Agent 不可擅自关闭 Blocker）。",
+        "description": "记录学生对异常点 (keep/exclude) 或 OCR 低置信度读数的确认决定，并在输入变更时自动触发失效重算（不可用于强行关闭 Blocker；通道来源由后端自动盖章）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "issue_id": {"type": "string"},
                 "decision": {"type": "string"},
                 "rationale": {"type": "string"},
-                "resolved_by": {"type": "string", "enum": ["user", "agent"]},
+                "user_instruction": {"type": "string", "description": "可选，记录学生在对话中的原话依据"},
                 "auto_reanalyze": {"type": "boolean"},
                 "state_path": {"type": "string"},
                 "workspace_dir": {"type": "string"},
@@ -392,17 +401,50 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
     },
     {
         "name": "hwlab_exp_update_data",
-        "description": "修改实验原始测量值、拟合数据或 OCR 确认值，自动标记过期下游产物 stale=True 并触发重算。",
+        "description": "修改实验原始测量值、拟合数据或 OCR 确认值，保留不可变原始快照并自动标记过期下游产物 stale=True、触发重算。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "patch": {"type": "object"},
+                "reason": {"type": "string"},
                 "auto_reanalyze": {"type": "boolean"},
                 "state_path": {"type": "string"},
                 "workspace_dir": {"type": "string"},
                 "profile": {"type": "string"},
             },
             "required": ["patch"],
+        },
+    },
+    {
+        "name": "hwlab_exp_revert_modification",
+        "description": "撤回历史上的单次可逆数据修改（OCR/异常点/参数修改）并自动重新分析。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mod_id": {"type": "string"},
+                "auto_reanalyze": {"type": "boolean"},
+                "state_path": {"type": "string"},
+                "workspace_dir": {"type": "string"},
+                "profile": {"type": "string"},
+            },
+            "required": ["mod_id"],
+        },
+    },
+    {
+        "name": "hwlab_exp_approve_report",
+        "description": "在校验通过后执行最终报告审核批准并生成完整 approval_manifest 与不可变快照（严格 UI 模式下会拒绝纯聊天批准）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "user_quote": {"type": "string", "description": "学生在聊天中明确同意定稿渲染的原话"},
+                "md_path": {"type": "string"},
+                "images_dir": {"type": "string"},
+                "paper": {"type": "string"},
+                "state_path": {"type": "string"},
+                "workspace_dir": {"type": "string"},
+                "workspace_id": {"type": "string"},
+                "profile": {"type": "string"},
+            },
         },
     },
     # ===== App-Only 工具（仅前端画布 UI 调用，对模型隐藏，绝不占用上下文 token）=====
@@ -448,11 +490,48 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
     },
     {
         "name": "hwlab_app_save_md",
-        "description": "[App-Only] 保存画布中实时修改的 Markdown 文本。",
+        "description": "[App-Only] 原子保存画布中实时修改的 Markdown 文本（支持 expected_hash 冲突保护）。",
         "inputSchema": {
             "type": "object",
-            "properties": {"md_path": {"type": "string"}, "content": {"type": "string"}},
+            "properties": {
+                "md_path": {"type": "string"},
+                "content": {"type": "string"},
+                "expected_hash": {"type": "string"},
+                "force": {"type": "boolean"},
+                "profile": {"type": "string"},
+            },
             "required": ["md_path", "content"],
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hwlab_app_workspaces",
+        "description": "[App-Only] 列举、切换当前活动实验工作区或绑定活动报告。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "switch", "current", "bind_md"]},
+                "workspace_id": {"type": "string"},
+                "active_md": {"type": "string"},
+                "profile": {"type": "string"},
+            },
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hwlab_app_approve_report",
+        "description": "[App-Only] Studio 画布按钮点击时自动触发校验并生成真人审核批准快照。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "md_path": {"type": "string"},
+                "images_dir": {"type": "string"},
+                "paper": {"type": "string"},
+                "state_path": {"type": "string"},
+                "workspace_dir": {"type": "string"},
+                "workspace_id": {"type": "string"},
+                "profile": {"type": "string"},
+            },
         },
         "_meta": APP_ONLY_META,
     },
@@ -468,6 +547,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 "filename": {"type": "string"},
                 "target_dir": {"type": "string"},
                 "append_files": {"type": "array", "items": {"type": "string"}},
+                "workspace_id": {"type": "string"},
                 "profile": {"type": "string"},
             },
         },
@@ -475,15 +555,17 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
     },
     {
         "name": "hwlab_app_materials",
-        "description": "[App-Only] 管理本次实验材料（课堂 PPT/讲义与原始数据照，支持标记附在最终 PDF 末尾）。",
+        "description": "[App-Only] 管理当前活动实验工作区材料（严格按工作区隔离，支持附件顺序重排）。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "add_paths", "toggle_append", "remove", "clear"]},
+                "action": {"type": "string", "enum": ["list", "add_paths", "toggle_append", "remove", "reorder", "clear"]},
                 "kind": {"type": "string", "enum": ["handout", "raw_data", "all"]},
                 "paths": {"type": "array", "items": {"type": "string"}},
                 "item_id": {"type": "string"},
                 "append_to_pdf": {"type": "boolean"},
+                "workspace_id": {"type": "string"},
+                "ordered_ids": {"type": "array", "items": {"type": "string"}},
                 "profile": {"type": "string"},
             },
         },
@@ -632,10 +714,27 @@ def load_studio_html() -> str:
     )
 
 
-def dispatch_tool(name: str, a: Dict[str, Any]) -> Dict[str, Any]:
-    """统一工具路由（被 MCP Server 与跨平台 Studio HTTP 服务共同复用，零重复代码）。"""
+def dispatch_tool(
+    name: str,
+    a: Dict[str, Any],
+    caller_source: str = "mcp_agent",
+) -> Dict[str, Any]:
+    """统一工具路由（强制依据真实调用通道 caller_source 盖章，绝不采信外部伪造的身份参数）。"""
+    eff_source = str(caller_source or "mcp_agent").strip().lower()
+    if eff_source == "studio_ui":
+        eff_basis = "direct_user_ui"
+    elif eff_source == "cli":
+        eff_basis = "direct_user_cli"
+    else:
+        eff_source = "mcp_agent"
+        eff_basis = "agent_relayed_chat"
+
     if name in ("hwlab_open_studio", "hwlab_app_state"):
-        return run_studio_state(md_path=a.get("md_path"), profile_path=a.get("profile"))
+        return run_studio_state(
+            md_path=a.get("md_path"),
+            workspace_id=a.get("workspace_id"),
+            profile_path=a.get("profile"),
+        )
     if name == "hwlab_doctor":
         return run_doctor(a.get("profile"))
     if name == "hwlab_status":
@@ -665,7 +764,12 @@ def dispatch_tool(name: str, a: Dict[str, Any]) -> Dict[str, Any]:
             profile_path=a.get("profile"),
         )
     if name == "hwlab_create_workspace":
-        return run_create_workspace(str(a["name"]), a.get("base_dir"), a.get("profile"))
+        return run_create_workspace(
+            str(a["name"]),
+            a.get("base_dir"),
+            a.get("profile"),
+            activate=bool(a.get("activate", True)),
+        )
     if name == "hwlab_ingest_image":
         return run_ingest_image(
             src_path=str(a["src_path"]),
@@ -714,6 +818,9 @@ def dispatch_tool(name: str, a: Dict[str, Any]) -> Dict[str, Any]:
             summary_path=a.get("summary_path"),
             state_path=a.get("state_path"),
             enforce_validation=a.get("enforce_validation"),
+            require_approval=a.get("require_approval"),
+            attachments=a.get("attachments"),
+            workspace_id=a.get("workspace_id"),
         )
     if name == "hwlab_build_qa_sheet":
         return run_build_qa_sheet(
@@ -778,7 +885,9 @@ def dispatch_tool(name: str, a: Dict[str, Any]) -> Dict[str, Any]:
             issue_id=str(a["issue_id"]),
             decision=str(a["decision"]),
             rationale=str(a.get("rationale") or ""),
-            resolved_by=str(a.get("resolved_by") or "user"),
+            operation_source=eff_source,
+            decision_basis=eff_basis,
+            user_instruction=str(a.get("user_instruction") or ""),
             auto_reanalyze=bool(a.get("auto_reanalyze", True)),
             state_path=a.get("state_path"),
             workspace_dir=a.get("workspace_dir"),
@@ -788,8 +897,42 @@ def dispatch_tool(name: str, a: Dict[str, Any]) -> Dict[str, Any]:
         return run_exp_update_data(
             patch=dict(a.get("patch") or {}),
             auto_reanalyze=bool(a.get("auto_reanalyze", True)),
+            operation_source=eff_source,
+            decision_basis=eff_basis,
+            reason=str(a.get("reason") or ""),
             state_path=a.get("state_path"),
             workspace_dir=a.get("workspace_dir"),
+            profile_path=a.get("profile"),
+        )
+    if name == "hwlab_exp_revert_modification":
+        return run_exp_revert_modification(
+            mod_id=str(a["mod_id"]),
+            auto_reanalyze=bool(a.get("auto_reanalyze", True)),
+            operation_source=eff_source,
+            decision_basis=eff_basis,
+            state_path=a.get("state_path"),
+            workspace_dir=a.get("workspace_dir"),
+            profile_path=a.get("profile"),
+        )
+    if name in ("hwlab_exp_approve_report", "hwlab_app_approve_report"):
+        return run_exp_approve_report(
+            operation_source=eff_source,
+            decision_basis=eff_basis,
+            user_quote=str(a.get("user_quote") or ""),
+            md_path=a.get("md_path"),
+            images_dir=a.get("images_dir"),
+            attachments=a.get("attachments"),
+            paper=a.get("paper"),
+            state_path=a.get("state_path"),
+            workspace_dir=a.get("workspace_dir"),
+            workspace_id=a.get("workspace_id"),
+            profile_path=a.get("profile"),
+        )
+    if name == "hwlab_app_workspaces":
+        return run_manage_workspaces(
+            action=str(a.get("action", "list")),
+            workspace_id=a.get("workspace_id"),
+            active_md=a.get("active_md"),
             profile_path=a.get("profile"),
         )
     if name == "hwlab_app_page":
@@ -805,7 +948,13 @@ def dispatch_tool(name: str, a: Dict[str, Any]) -> Dict[str, Any]:
     if name == "hwlab_app_read_md":
         return run_read_markdown(str(a["md_path"]), profile_path=a.get("profile"))
     if name == "hwlab_app_save_md":
-        return run_save_markdown(str(a["md_path"]), str(a["content"]), profile_path=a.get("profile"))
+        return run_save_markdown(
+            str(a["md_path"]),
+            str(a["content"]),
+            expected_hash=a.get("expected_hash"),
+            force=bool(a.get("force", False)),
+            profile_path=a.get("profile"),
+        )
     if name == "hwlab_app_export":
         return run_export_output(
             src_pdf=a.get("src_pdf"),
@@ -814,6 +963,7 @@ def dispatch_tool(name: str, a: Dict[str, Any]) -> Dict[str, Any]:
             filename=a.get("filename"),
             target_dir=a.get("target_dir"),
             append_files=a.get("append_files"),
+            workspace_id=a.get("workspace_id"),
             profile_path=a.get("profile"),
         )
     if name == "hwlab_app_materials":
@@ -823,6 +973,8 @@ def dispatch_tool(name: str, a: Dict[str, Any]) -> Dict[str, Any]:
             paths=a.get("paths"),
             item_id=a.get("item_id"),
             append_to_pdf=a.get("append_to_pdf"),
+            workspace_id=a.get("workspace_id"),
+            ordered_ids=a.get("ordered_ids"),
             profile_path=a.get("profile"),
         )
     if name == "hwlab_app_image_preview":
@@ -832,7 +984,11 @@ def dispatch_tool(name: str, a: Dict[str, Any]) -> Dict[str, Any]:
             profile_path=a.get("profile"),
         )
     if name == "hwlab_app_sync_check":
-        return run_sync_check(md_path=a.get("md_path"), profile_path=a.get("profile"))
+        return run_sync_check(
+            md_path=a.get("md_path"),
+            workspace_id=a.get("workspace_id"),
+            profile_path=a.get("profile"),
+        )
     if name == "hwlab_app_rules":
         return run_manage_rules(
             action=str(a.get("action", "read")),
@@ -912,7 +1068,7 @@ def handle_jsonrpc_message(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             result = {"tools": TOOLS_SCHEMA}
         elif method == "tools/call":
             t_name = str(params.get("name", ""))
-            payload = dispatch_tool(t_name, params.get("arguments") or {})
+            payload = dispatch_tool(t_name, params.get("arguments") or {}, caller_source="mcp_agent")
             result = {
                 "content": [{"type": "text", "text": _compact_model_text(t_name, payload)}],
                 "structuredContent": payload,
