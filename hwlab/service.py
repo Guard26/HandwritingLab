@@ -1417,3 +1417,97 @@ def run_export_output(
             copied.append(str(target_fp))
         return {"format": "png_dir", "exported_path": str(dst_folder), "pages": len(copied)}
     raise ValueError(f"不支持的导出格式: {export_format}")
+
+
+# ===================== 确定性物理实验引擎 (Experiment Engine) 统一服务入口 =====================
+
+def run_analyze_experiment(
+    spec: Optional[Dict[str, Any]] = None,
+    spec_path: Optional[str] = None,
+    out_json: Optional[str] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """运行确定性物理实验数据处理（Grubbs/3σ 体检 + A/B/合成不确定度 + 拟合 + 误差传递 + 缺测保护）。"""
+    from hwlab.experiment import analyze_experiment
+
+    profile = ProfileConfig.load(profile_path)
+    src = spec if spec is not None else spec_path
+    if src is None:
+        raise ValueError("必须提供结构化 spec 字典或 spec_path 文件路径")
+    dst = Path(out_json).resolve() if out_json else (profile.paths.output_dir / "analysis_summary.json")
+    return analyze_experiment(src, out_json=dst)
+
+
+def run_plot_experiment(
+    summary: Optional[Dict[str, Any]] = None,
+    summary_path: Optional[str] = None,
+    out_dir: Optional[str] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """根据 analysis_summary.json 绘制 300 DPI 中文曲线图与标准学术三线表 PNG。"""
+    from hwlab.experiment import plot_experiment_assets
+
+    profile = ProfileConfig.load(profile_path)
+    src = summary if summary is not None else summary_path
+    if src is None:
+        default_sum = profile.paths.output_dir / "analysis_summary.json"
+        if default_sum.exists():
+            src = str(default_sum)
+        else:
+            raise ValueError("必须提供 summary 或 summary_path（未找到默认 analysis_summary.json）")
+    dst = Path(out_dir).resolve() if out_dir else (profile.paths.output_dir / "figures")
+    return plot_experiment_assets(src, out_dir=dst)
+
+
+def run_generate_report_draft(
+    summary: Optional[Dict[str, Any]] = None,
+    summary_path: Optional[str] = None,
+    out_md: Optional[str] = None,
+    figures_dir: Optional[str] = None,
+    experiment_meta: Optional[Dict[str, Any]] = None,
+    include_sections_1_to_3: bool = True,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """基于唯一数值真理源生成结构化、数值可追溯的 Markdown 报告草稿（缺测项标记待补充）。"""
+    from hwlab.experiment import generate_report_draft
+
+    profile = ProfileConfig.load(profile_path)
+    src = summary if summary is not None else summary_path
+    if src is None:
+        default_sum = profile.paths.output_dir / "analysis_summary.json"
+        if not default_sum.exists():
+            raise ValueError("必须提供 summary 或 summary_path")
+        src = str(default_sum)
+
+    figs: List[Dict[str, str]] = []
+    if figures_dir:
+        fd = Path(figures_dir).resolve()
+        if fd.exists():
+            for p in sorted(fd.glob("*.png")):
+                figs.append({"name": p.name, "path": str(p), "caption": p.stem})
+
+    dst_md = Path(out_md).resolve() if out_md else (profile.paths.output_dir / "experiment_report_draft.md")
+    return generate_report_draft(
+        src,
+        out_md=dst_md,
+        figures=figs,
+        experiment_meta=experiment_meta,
+        include_sections_1_to_3=include_sections_1_to_3,
+    )
+
+
+def run_validate_report(
+    md_path: str,
+    summary_path: Optional[str] = None,
+    images_dir: Optional[str] = None,
+    profile_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """渲染前执行五重审计：缺测占位拦截 + 数值一致性校验 + 图表存在性 + LaTeX 语法 + 缺失字形预检。"""
+    from hwlab.experiment import validate_report
+
+    return validate_report(
+        md_path=md_path,
+        summary_path=summary_path,
+        profile_path=profile_path,
+        images_dir=images_dir,
+    )

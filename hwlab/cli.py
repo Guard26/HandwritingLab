@@ -30,21 +30,25 @@ from hwlab import __version__
 from hwlab.config import find_project_root
 from hwlab.data.ingest import VALID_CATEGORIES
 from hwlab.service import (
+    run_analyze_experiment,
     run_build_qa_sheet,
     run_create_workspace,
     run_doctor,
     run_extract_sheets,
     run_extract_textbook_chapter,
+    run_generate_report_draft,
     run_generate_sheet,
     run_import_textbook,
     run_ingest_image,
     run_list_textbooks,
+    run_plot_experiment,
     run_render_markdown,
     run_repair_glyphs,
     run_search_textbook,
     run_sheet_coverage,
     run_status,
     run_train,
+    run_validate_report,
 )
 
 
@@ -400,6 +404,59 @@ def cmd_textbook_extract(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_exp_analyze(args: argparse.Namespace) -> int:
+    res = run_analyze_experiment(spec_path=args.spec, out_json=args.output, profile_path=args.profile)
+    if args.json:
+        _emit_json(res)
+    else:
+        print(f"[Experiment] 分析完成 ({res['status']}): {res['title']} -> {res.get('summary_path')}")
+        if res["missing_items"]:
+            print(f"  ⚠️ 缺测项: {res['missing_items']}")
+    return 0
+
+
+def cmd_exp_plot(args: argparse.Namespace) -> int:
+    res = run_plot_experiment(summary_path=args.summary, out_dir=args.out_dir, profile_path=args.profile)
+    if args.json:
+        _emit_json(res)
+    else:
+        print(f"[Experiment] 已生成 {res['count']} 张 300 DPI 中文图表 -> {res['out_dir']}")
+    return 0
+
+
+def cmd_exp_draft(args: argparse.Namespace) -> int:
+    res = run_generate_report_draft(
+        summary_path=args.summary,
+        out_md=args.output,
+        figures_dir=args.figures_dir,
+        include_sections_1_to_3=not args.only_4_to_7,
+        profile_path=args.profile,
+    )
+    if args.json:
+        _emit_json(res)
+    else:
+        print(f"[Experiment] 已生成实验报告草稿: {res['md_path']} (status={res['summary_status']})")
+    return 0
+
+
+def cmd_exp_validate(args: argparse.Namespace) -> int:
+    res = run_validate_report(
+        md_path=args.report,
+        summary_path=args.summary,
+        images_dir=args.images_dir,
+        profile_path=args.profile,
+    )
+    if args.json:
+        _emit_json(res)
+    else:
+        print(f"[Validate] {'PASS ✅' if res['passed'] else 'FAIL ❌'} · errors={len(res['errors'])}, warnings={len(res['warnings'])}")
+        for e in res["errors"]:
+            print(f"  [ERR] {e}")
+        for w in res["warnings"]:
+            print(f"  [WARN] {w}")
+    return 0 if res["passed"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="hwlab", description="HandwritingLab 个人手写笔迹数字化与科学排版工具")
     parser.add_argument("-V", "--version", action="version", version=f"hwlab {__version__}")
@@ -590,6 +647,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_tbe.add_argument("--profile", type=str, default=None)
     p_tbe.add_argument("--json", action="store_true")
     p_tbe.set_defaults(func=cmd_textbook_extract)
+
+    p_exp = sub.add_parser("exp", help="确定性物理实验引擎：数据分析、300 DPI 作图、报告草稿与一致性审计")
+    exp_sub = p_exp.add_subparsers(dest="exp_cmd", required=True)
+
+    p_ea = exp_sub.add_parser("analyze", help="解析结构化原始数据 JSON 并执行不确定度/拟合/误差传递")
+    p_ea.add_argument("spec", type=str)
+    p_ea.add_argument("-o", "--output", type=str, default=None)
+    p_ea.add_argument("--profile", type=str, default=None)
+    p_ea.add_argument("--json", action="store_true")
+    p_ea.set_defaults(func=cmd_exp_analyze)
+
+    p_ep = exp_sub.add_parser("plot", help="根据 analysis_summary.json 绘制 300 DPI 中文曲线图与三线表 PNG")
+    p_ep.add_argument("summary", type=str)
+    p_ep.add_argument("--out-dir", type=str, default=None)
+    p_ep.add_argument("--profile", type=str, default=None)
+    p_ep.add_argument("--json", action="store_true")
+    p_ep.set_defaults(func=cmd_exp_plot)
+
+    p_ed = exp_sub.add_parser("draft", help="基于 analysis_summary.json 生成可编辑 Markdown 报告草稿")
+    p_ed.add_argument("summary", type=str)
+    p_ed.add_argument("-o", "--output", type=str, default=None)
+    p_ed.add_argument("--figures-dir", type=str, default=None)
+    p_ed.add_argument("--only-4-to-7", action="store_true")
+    p_ed.add_argument("--profile", type=str, default=None)
+    p_ed.add_argument("--json", action="store_true")
+    p_ed.set_defaults(func=cmd_exp_draft)
+
+    p_ev = exp_sub.add_parser("validate", help="手写渲染前一致性与缺失字形审计闸门")
+    p_ev.add_argument("report", type=str)
+    p_ev.add_argument("--summary", type=str, default=None)
+    p_ev.add_argument("--images-dir", type=str, default=None)
+    p_ev.add_argument("--profile", type=str, default=None)
+    p_ev.add_argument("--json", action="store_true")
+    p_ev.set_defaults(func=cmd_exp_validate)
 
     return parser
 

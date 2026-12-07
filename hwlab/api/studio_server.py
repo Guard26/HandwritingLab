@@ -50,6 +50,7 @@ READ_ONLY_TOOLS: FrozenSet[str] = frozenset(
         "hwlab_app_image_preview",
         "hwlab_app_textbook_page",
         "hwlab_app_capture_queue",
+        "hwlab_validate_report",
     }
 )
 
@@ -71,6 +72,9 @@ FULL_WRITE_TOOLS: FrozenSet[str] = frozenset(
         "hwlab_render_markdown",
         "hwlab_build_qa_sheet",
         "hwlab_repair_glyphs",
+        "hwlab_analyze_experiment",
+        "hwlab_plot_experiment",
+        "hwlab_generate_report",
         "hwlab_app_save_md",
         "hwlab_app_export",
         "hwlab_app_materials",

@@ -2,6 +2,27 @@
 
 All notable changes to **HandwritingLab** are documented in this file.
 
+## [0.4.0] - 2026-12-06
+
+物理实验确定性引擎（Experiment Engine）与全链路质量闭环版。
+
+### Added
+- **确定性物理实验数据分析与不确定度引擎 (`hwlab/experiment/analyzer.py`)**：
+  - 全确定性 Python 算力替代大模型心算：单次/多次重复测量（$u_A / u_B / u_c$ 合成、Grubbs / $3\sigma$ 异常检测与剔除）、OLS 加权/无权线性回归、过原点比例拟合与二次多项式拟合（含残差与 `exclude_indices` 舍点重算）、中心差分数值偏导传递导出量不确定度与方差贡献度占比；
+  - 内置白名单 AST 安全数学表达式沙箱，彻底阻断非白名单函数/属性注入执行；
+  - 统一输出唯一数值真理源 `analysis_summary.json`；遇到 `MISSING` 缺测项或未定义变量时拒绝猜测或伪造数据，显式向上游传递缺失告警。
+- **300 DPI 中文曲线图与规范三线表引擎 (`hwlab/experiment/plotter.py`)**：
+  - 全简体中文 `matplotlib` 渲染（`Microsoft YaHei` / `SimHei` / `Noto Sans SC` + `Agg` 无头后端），自动将 `$...$` 数学模式内的中文下标清洗移出以避免缺字豆腐块；
+  - 支持实测点、误差棒、拟合/理论虚线（方程自动入图例）、舍去异常点（空心 `X` 标注），以及标准 2.0 pt / 1.2 pt 三线表（矮表自适应防标题遮挡、`*`/`†`/`‡`/`MISSING` 分色高亮与表底极简单行注记）。
+- **结构化草稿生成、强一致性校验与手写字覆盖预检 (`hwlab/experiment/report_builder.py`)**：
+  - 基于 `analysis_summary.json` 自动产出精简第 1–3 部分与完整第 4–7 部分 Markdown 草稿（缺测项标注 `【数据缺失待补充：...】`）；
+  - 提交/渲染前执行四重闸门校验（禁止 `MISSING` / `待补充` / `TODO` 等未补齐占位符、数值一致性比对、引用图表 PNG 存在性与非空校验、成对 `$` 与手写字库覆盖率/未录入符号预检）。
+- **MCP / CLI / Studio 全链路接入**：
+  - 新增 4 个 MCP 工具（`hwlab_analyze_experiment`、`hwlab_plot_experiment`、`hwlab_generate_report`、`hwlab_validate_report`）与标准化 SOP 提示词 `experiment_report_workflow`（含非可信图片/PDF/表格的 Prompt 注入隔离规范）；
+  - 新增 CLI 子命令 `hwlab exp {analyze, plot, draft, validate}`；
+  - `hwlab/api/studio_server.py` 将上述工具纳入 RBAC 分级白名单（`validate` 为只读，`analyze`/`plot`/`generate` 为完全写入）。
+- **5 类端到端回归测试 (`tests/test_experiment_e2e.py`)**：覆盖简单单次测量、多次重复与 Grubbs 异常值、线性拟合与 300 DPI 出图、钢丝杨氏模量复杂全链路直出 3 页手写 PDF，以及缺失值拦截、AST 沙箱防注入与 MCP 工具/Prompt 调用。
+
 ## [0.3.2] - 2026-12-06
 
 安全、供应链可复现性与多组件版本统一加固版。

@@ -181,7 +181,7 @@ def test_mcp_jsonrpc_handshake_tools_and_prompts():
 
     r_prompts = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 3, "method": "prompts/list"})
     prompt_names = {p["name"] for p in r_prompts["result"]["prompts"]}
-    assert {"glyph_visual_qa_prompt", "auto_ingest_images_prompt"} == prompt_names
+    assert {"experiment_report_workflow", "glyph_visual_qa_prompt", "auto_ingest_images_prompt"}.issubset(prompt_names)
 
     r_pget = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 4, "method": "prompts/get", "params": {"name": "glyph_visual_qa_prompt"}})
     assert "手写字形视觉质检官" in r_pget["result"]["messages"][0]["content"]["text"]

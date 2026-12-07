@@ -37,6 +37,7 @@ Agent 会自动读取 [AGENTS.md](AGENTS.md) 并运行一键部署脚本，全�
 - **🎲 汉字全 AI 动态多变体防重**：`Content-Perturbed Diffusion Sampling` + 无放回洗牌发牌机，出现 $\le 5$ 次的重复字 100% 零双胞胎；数字、字母、希腊符号与高频带角标变量（如 $f_{c0}, U_{\max}, R^2$）走亲笔原比例直出。
 - **🔍 仿真手写纸鼠标框选修字**：排版引擎导出精准单字坐标 `layout_boxes.json` 并自动初筛可疑字标红框；在画布上鼠标一框即可对比「标准宋体 vs AI 手写」，一键本机 GPU 高 CFG（`8.0~8.4`）手术重修并原地刷新。
 - **📖 图片版物理实验书按章极速切图**：基于 `PyMuPDF` 自动解析纯扫描 PDF 书签目录，0.4 秒按实验名切出对应章节高清 PNG 给多模态 AI 直接读公式与思考题，零 OCR 乱码。
+- **📊 确定性物理实验引擎 (`hwlab/experiment/`)**：纯 Python AST 安全沙箱完成测量误差分析（$u_A/u_B/u_c$、Grubbs 判别）、加权/普通线性与多项式拟合、中心差分不确定度传递与 300 DPI 中文曲线图/规范三线表绘制；自动校验报告数值一致性与手写字库覆盖率，缺测项严格标注 `MISSING` 绝不伪造数据。
 - **🧩 跨平台双通道架构（零 API 绑架）**：
   - **Antigravity**：一键装成内置 **SEP-1865 MCP App** 插件，左侧直接用原有订阅对话，右侧辅助栏 2.5 秒自动同步画布、框选修字与导出；
   - **Codex CLI / DeepSeek Harness / Claude / Cursor / 网页 AI**：接入标准 `hwlab mcp` + 运行 `hwlab studio` 在浏览器打开完全一致的画布（零 Node.js 运行依赖）。
@@ -94,6 +95,7 @@ HandwritingLab/
 │   ├── config.py           # 跨平台字体与自适应配置模型
 │   ├── hardware.py         # 跨硬件探测与自适配引擎（NVIDIA 全系/MPS/CPU + 驱动诊断）
 │   ├── data/               # Unicode IDS 引擎、采字表、透视切片、图片版教材切图、资产归档
+│   ├── experiment/         # 确定性实验数据分析、AST 安全表达式、300 DPI 中文作图/三线表、报告校验
 │   ├── model/              # SDPA 加速扩散推理、特征缓存与全硬件梯度累积微调
 │   ├── glyph/              # 忠实原笔触校准、多变体洗牌池、保真度缓存与高 CFG 修字
 │   ├── render/             # LaTeX 公式 AST、手绘符号、Markdown 解析与多线程多页排版
@@ -104,7 +106,7 @@ HandwritingLab/
 ├── plugins/                # 各平台原生图形插件（含 DeepSeek Harness Cordis 侧栏插件）
 ├── configs/                # 通用纸张模板、自适应示例配置与 MCP 模板（零个人隐私）
 ├── skills/                 # 跨平台 Agent 技能包（物理实验全链路 & 手写审字）
-├── tests/                  # 自动化核心单元测试
+├── tests/                  # 自动化核心单元与实验全链路端到端测试（33 项）
 ├── setup_windows.ps1       # Windows 全硬件自动匹配一键安装脚本
 ├── setup_unix.sh           # macOS (MPS) / Linux (CUDA/CPU) 一键安装脚本
 ├── AGENTS.md               # 通用 Agent 自动执行规范
