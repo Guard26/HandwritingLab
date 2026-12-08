@@ -830,3 +830,98 @@ def test_v061_p0_gate_frozen_snapshot_header_and_isolation_guards():
         )
         assert good_exp["appended_pages"] == 1 and Path(good_exp["appended_files"][0]).name == "att_a1.png"
 
+
+def test_alpha_approval_version_and_export_receipt():
+    from unittest import TestCase
+    check = TestCase()
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        prof = str(_make_isolated_profile(root))
+        ws = run_create_workspace("alpha", profile_path=prof)
+        directory = Path(ws["workspace_dir"])
+        state = directory / "experiment_state.json"
+        report = directory / "reports" / "period.md"
+        workflow = ExperimentWorkflow.load_or_create(state, spec={
+            "title": "周期测量", "measurements": [
+                {"name": "周期", "symbol": "T", "unit": "s", "values": [0.50], "instrument_error": 0.005}
+            ],
+        })
+        workflow.run_analysis(out_json=directory / "analysis_summary.json")
+        figure = _make_sample_png(directory / "figures" / "period.png", (220, 240, 250), "period")
+        workflow.build_draft(out_md=report, figures=[{"name": figure.name, "path": str(figure), "caption": "周期"}],
+                             include_sections_1_to_3=False)
+        scope = {"workspace_id": ws["workspace_id"], "profile_path": prof}
+        checked = run_read_markdown(str(report), **scope)["content_hash"]
+        attachment = _make_sample_png(root / "original.png", (250, 250, 250), "period")
+        materials = run_manage_materials(action="add_paths", kind="raw_data", paths=[str(attachment)], **scope)
+        item_id = materials["materials"][0]["id"]
+        options = dict(md_path=str(report), paper="blank_a4", **scope)
+        with check.assertRaisesRegex(ValueError, "FILE_CONFLICT"):
+            run_exp_approve_report(expected_hash="obsolete", **options)
+
+        first = run_exp_approve_report(expected_hash=checked, **options)["approval"]
+        second = run_exp_approve_report(expected_hash=checked, **options)["approval"]
+        assert (Path(second["snapshot_figures_dir"]) / figure.name).is_file()
+        assert first["snapshot_dir"] != second["snapshot_dir"]
+        assert Path(first["snapshot_md_path"]).is_file()
+        render = dict(input_md=str(report), paper="blank_a4", no_gpu=True, no_preview=True, **scope)
+        body = Path(run_render_markdown(**render)["pdf_path"])
+        assert body.is_relative_to(directory)
+        result = run_export_output(src_pdf=str(body), **scope)
+        assert result["appended_pages"] == 1
+        original_body = body.read_bytes()
+        body.write_bytes(original_body + b"changed")
+        with check.assertRaisesRegex(ValueError, "审批记录"):
+            run_export_output(src_pdf=str(body), **scope)
+        body.write_bytes(original_body)
+        run_manage_materials(action="toggle_append", item_id=item_id, append_to_pdf=False, **scope)
+        assert not run_studio_state(**scope)["workflow_status"]["approval_valid"]
+        with check.assertRaises(ValueError):
+            run_export_output(src_pdf=str(body), **scope)
+        run_manage_materials(action="toggle_append", item_id=item_id, append_to_pdf=True, **scope)
+        current = run_exp_approve_report(expected_hash=checked, **options)["approval"]
+        Path(current["snapshot_md_path"]).unlink()
+        with check.assertRaisesRegex(ValueError, "快照"):
+            run_render_markdown(**render)
+
+
+def test_alpha_workspace_editor_and_heartbeat():
+    from unittest import TestCase
+    check = TestCase()
+    with tempfile.TemporaryDirectory() as td:
+        prof = str(_make_isolated_profile(Path(td)))
+        a = run_create_workspace("A", profile_path=prof)
+        b = run_create_workspace("B", profile_path=prof)
+        md = Path(a["workspace_dir"]) / "reports" / "alpha.md"
+        md.write_text("report A", encoding="utf-8")
+        scope = dict(workspace_id=b["workspace_id"], profile_path=prof)
+        for operation in (lambda: run_read_markdown(str(md), **scope),
+                          lambda: run_save_markdown(str(md), "changed", **scope),
+                          lambda: run_sync_check(md_path=str(md), **scope)):
+            with check.assertRaises(PermissionError):
+                operation()
+        assert md.read_text(encoding="utf-8") == "report A"
+        checked = run_read_markdown(str(md), profile_path=prof, workspace_id=a["workspace_id"])["content_hash"]
+        md.unlink()
+        with check.assertRaisesRegex(ValueError, "FILE_CONFLICT"):
+            run_save_markdown(str(md), "changed", expected_hash=checked, profile_path=prof, workspace_id=a["workspace_id"])
+        assert not md.exists()
+
+
+def test_alpha_ocr_revert_restores_single_measurement_cell():
+    with tempfile.TemporaryDirectory() as td:
+        workflow = ExperimentWorkflow.load_or_create(Path(td) / "experiment_state.json", spec={
+            "title": "读数校订",
+            "measurements": [{"name": "周期", "symbol": "T", "unit": "s", "values": [0.5, 0.51]}],
+            "ocr_records": [
+                {"index": i, "target_symbol": "T", "value_index": i, "value": v}
+                for i, v in enumerate([0.5, 0.51])
+            ],
+        })
+        workflow.update_data({"ocr_updates": [{"index": 1, "target_symbol": "T", "final_value": 0.52}]},
+                             auto_reanalyze=False)
+        assert workflow.spec["measurements"][0]["values"] == [0.5, 0.52]
+        assert len(workflow.modifications) == 1
+        workflow.revert_modification(workflow.modifications[0]["id"], auto_reanalyze=False)
+        assert workflow.spec["measurements"][0]["values"] == [0.5, 0.51]
+        assert workflow.spec["ocr_records"] == workflow.original_spec["ocr_records"]

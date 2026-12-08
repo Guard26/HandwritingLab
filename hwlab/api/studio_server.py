@@ -30,7 +30,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from hwlab import __version__
 from hwlab.api.mcp_server import dispatch_tool, load_studio_html
 from hwlab.config import ProfileConfig
-from hwlab.service import enable_persistent_backend_cache
+from hwlab.service import enable_persistent_backend_cache, run_manage_materials
 
 # ===================== 工具权限分级白名单 =====================
 
@@ -320,8 +320,8 @@ def create_studio_app(
                 body = {}
         except Exception:
             body = {}
-        if profile_path and "profile" not in body:
-            body["profile"] = profile_path
+        # The Studio instance owns its profile and workspace registry.
+        body["profile"] = profile_path
 
         heavy = tool_name in (
             "hwlab_render_markdown",
@@ -391,6 +391,11 @@ def create_studio_app(
             raise HTTPException(status_code=403, detail="当前局域网采字模式禁止上传实验材料")
 
         profile = ProfileConfig.load(profile_path)
+        try:
+            materials = run_manage_materials(action="list", workspace_id=workspace_id, profile_path=profile_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        workspace_id = materials["workspace_id"]
         dst_dir = profile.paths.output_dir.parent / "studio_materials" / (workspace_id or "inbox")
         dst = await _stream_save_upload(
             file=file,

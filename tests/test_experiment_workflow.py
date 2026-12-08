@@ -358,7 +358,10 @@ def test_e2e_scene2_youngs_modulus_stale_invalidation_and_pdf_gate():
         wf.build_draft(out_md=t / "youngs.md", include_sections_1_to_3=False)
         assert wf.run_validate()["passed"] is True
         wf.approve_report(approved_by="user")
+        profile_path = t / "render_profile.yaml"
+        profile_path.write_text(json.dumps({"paths": {"output_dir": str(t / "output")}}), encoding="utf-8")
         r_res = run_render_markdown(
+            profile_path=str(profile_path),
             input_md=draft["md_path"],
             output_pdf=str(t / "ok.pdf"),
             paper="blank_a4",

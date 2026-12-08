@@ -105,6 +105,7 @@ def parse_markdown(
     images_dir: Optional[Path] = None,
     embed_images: bool = True,
     skip_draft_notes: bool = True,
+    frozen_images: bool = False,
 ) -> List[DocBlock]:
     """将 Markdown 全文解析为结构化 DocBlock 列表。"""
     md_text = md_text.lstrip("\ufeff")
@@ -207,6 +208,10 @@ def parse_markdown(
                     cand_list.append(md_dir / rel)
                 if images_dir is not None:
                     cand_list.append(images_dir / Path(rel).name)
+                if frozen_images:
+                    cand_list = [images_dir / Path(rel).name] if images_dir else []
+                    if not any(p.is_file() for p in cand_list):
+                        raise ValueError(f"审批快照中缺少图表: {rel}")
                 img_p = next((c.resolve() for c in cand_list if c.exists()), None)
                 if img_p is not None and img_p not in used_images:
                     used_images.add(img_p)

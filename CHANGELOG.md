@@ -2,6 +2,14 @@
 
 All notable changes to **HandwritingLab** are documented in this file.
 
+## [0.6.2-alpha.1] - 2026-12-07
+
+- Bind formal rendering and PDF export to the approved report, assets, and attachment selection.
+- Preserve unsaved drafts on refresh and synchronize newly rendered previews across Studio windows.
+- Route finalization through the available GPU or CPU renderer and show font fallback counts before export.
+- Improve clipboard recovery, attachment selection, approval feedback, and keyboard and narrow-window access.
+- Keep PNG previews and exports aligned with the latest render when a report becomes shorter.
+
 ## [0.6.1] - 2026-12-07
 
 ### Security & Consistency Hardening

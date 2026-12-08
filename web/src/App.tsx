@@ -90,9 +90,20 @@ export const App: React.FC = () => {
     editorDirtyRef.current = d;
   }, []);
 
+  const changeTab = (next: TabId) => {
+    if (next === tab) return;
+    if (editorDirtyRef.current && !window.confirm('离开将丢弃当前未保存的修改，继续吗？')) return;
+    editorDirtyRef.current = false;
+    setTab(next);
+  };
+
+  const stateRequest = useRef(0);
   const loadState = useCallback(async () => {
+    const request = ++stateRequest.current;
     try {
       const s = await bridge.callTool<StudioState>('hwlab_app_state', {});
+      if (request !== stateRequest.current) return;
+      if (editorDirtyRef.current && lastLoadedWsId.current !== s.active_workspace_id) return;
       setState(s);
       const wsChanged = lastLoadedWsId.current !== undefined && lastLoadedWsId.current !== s.active_workspace_id;
       lastLoadedWsId.current = s.active_workspace_id;
@@ -107,7 +118,7 @@ export const App: React.FC = () => {
           return prev;
         });
       }
-      setHeader((prev) => (Object.keys(prev).length > 0 ? prev : { ...(s.session.last_header || s.default_header || {}) }));
+      setHeader((prev) => (!wsChanged && Object.keys(prev).length > 0 ? prev : { ...(s.session.last_header || s.default_header || {}) }));
     } catch (e: any) {
       notify(e.message || '初始化状态失败', 'err');
     }
@@ -146,7 +157,7 @@ export const App: React.FC = () => {
         loadState().then(() => {
           setRefreshToken((n) => n + 1);
           setSyncTick((n) => n + 1);
-          if (payload?.pdf_path) {
+          if (payload?.pdf_path && !editorDirtyRef.current) {
             setTab('render');
             notify('检测到左侧 AI 完成手写渲染，已自动刷新仿真纸', 'ok');
           }
@@ -170,6 +181,7 @@ export const App: React.FC = () => {
           md_path: activeMd || undefined,
           workspace_id: state?.active_workspace_id || undefined,
         });
+        if (!alive) return;
         const sig = `${res.active_workspace_id || ''}|${res.session_mtime}|${res.md_hash || ''}|${res.figures_sig || res.figures_count}|${res.state_revision || 0}|${res.last_preview_dir || ''}`;
         if (lastSyncSig.current && sig !== lastSyncSig.current) {
           lastSyncSig.current = sig;
@@ -243,22 +255,22 @@ export const App: React.FC = () => {
           {railExpanded && <span className="brand-title">HandwritingLab</span>}
         </div>
 
-        <button className={`nav-btn ${tab === 'prepare' ? 'active' : ''}`} onClick={() => setTab('prepare')} title="1. 配置与材料">
+        <button className={`nav-btn ${tab === 'prepare' ? 'active' : ''}`} onClick={() => changeTab('prepare')} title="1. 配置与材料">
           <SlidersHorizontal size={18} />
           {railExpanded && <span>配置</span>}
         </button>
 
-        <button className={`nav-btn ${tab === 'workspace' ? 'active' : ''}`} onClick={() => setTab('workspace')} title="2. 工作区审稿">
+        <button className={`nav-btn ${tab === 'workspace' ? 'active' : ''}`} onClick={() => changeTab('workspace')} title="2. 工作区审稿">
           <FileEdit size={18} />
           {railExpanded && <span>工作区</span>}
         </button>
 
-        <button className={`nav-btn ${tab === 'render' ? 'active' : ''}`} onClick={() => setTab('render')} title="3. 渲染与框选修字">
+        <button className={`nav-btn ${tab === 'render' ? 'active' : ''}`} onClick={() => changeTab('render')} title="3. 渲染与框选修字">
           <Sparkles size={18} />
           {railExpanded && <span>渲染导出</span>}
         </button>
 
-        <button className={`nav-btn ${tab === 'capture' ? 'active' : ''}`} onClick={() => setTab('capture')} title="在线压感手写采字板">
+        <button className={`nav-btn ${tab === 'capture' ? 'active' : ''}`} onClick={() => changeTab('capture')} title="在线压感手写采字板">
           <PenTool size={18} />
           {railExpanded && <span>在线采字</span>}
         </button>
@@ -270,7 +282,7 @@ export const App: React.FC = () => {
           {railExpanded && <span>{themeMode === 'system' ? '跟随系统' : resolvedTheme === 'dark' ? '深色' : '浅色'}</span>}
         </button>
 
-        <button className={`nav-btn ${tab === 'settings' ? 'active' : ''}`} onClick={() => setTab('settings')} title="设置与字库体检">
+        <button className={`nav-btn ${tab === 'settings' ? 'active' : ''}`} onClick={() => changeTab('settings')} title="设置与字库体检">
           <Settings size={18} />
           {railExpanded && <span>设置</span>}
         </button>
@@ -288,7 +300,7 @@ export const App: React.FC = () => {
           <button
             className={`pill ${!missingHandwriting && !missingPersonalModel ? 'ok' : 'warn'}`}
             style={{ cursor: 'pointer' }}
-            onClick={() => setTab('capture')}
+            onClick={() => changeTab('capture')}
             title="点击打开在线压感手写采字板"
           >
             <span className="dot" />
@@ -410,7 +422,7 @@ export const App: React.FC = () => {
                 ? '硬性提示：你尚未录入任何手写字库数据！请先在内置画布直接书写采字后再渲染个人手写报告。'
                 : '硬性提示：已录入亲笔字但尚未微调个人笔迹模型（personal_ckpt 缺失），无法用 AI 生成你的专属手写汉字。'}
             </span>
-            <button className="btn sm primary" onClick={() => setTab('capture')}>
+            <button className="btn sm primary" onClick={() => changeTab('capture')}>
               <PenTool size={13} /> 立即去手写录入 / 微调
             </button>
           </div>
@@ -437,6 +449,7 @@ export const App: React.FC = () => {
             activeMd={activeMd}
             activeWorkspaceId={state.active_workspace_id}
             activeWorkspaceDir={state.active_workspace?.workspace_dir}
+            paper={state.session.last_paper || state.render_defaults.paper}
             header={header}
             workflowStatus={state.workflow_status}
             materials={state.materials || []}
@@ -453,6 +466,7 @@ export const App: React.FC = () => {
 
         {tab === 'render' && (
           <RenderTab
+            key={state.active_workspace_id || "default"}
             state={state}
             activeMd={activeMd}
             activeWorkspaceId={state.active_workspace_id}
@@ -461,6 +475,7 @@ export const App: React.FC = () => {
             syncTick={syncTick}
             refreshToken={refreshToken}
             autoGpuTrigger={autoGpuTrigger}
+            onConsumeTrigger={() => setAutoGpuTrigger(0)}
             onRefreshState={loadState}
             onDirtyChange={handleEditorDirtyChange}
             notify={notify}
@@ -519,7 +534,7 @@ export const App: React.FC = () => {
                       )}
 
                       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                        <button className="btn sm primary" onClick={() => setTab('capture')}>
+                        <button className="btn sm primary" onClick={() => changeTab('capture')}>
                           <PenTool size={13} /> 打开在线手写采字板
                         </button>
                         <button

@@ -456,6 +456,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "user_quote": {"type": "string", "description": "学生在聊天中明确同意定稿渲染的原话"},
+                "expected_hash": {"type": "string"},
                 "md_path": {"type": "string"},
                 "images_dir": {"type": "string"},
                 "paper": {"type": "string"},
@@ -481,6 +482,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "preview_dir": {"type": "string"},
+                "workspace_id": {"type": "string"},
                 "page_num": {"type": "integer"},
                 "max_width": {"type": "integer"},
                 "suspect_threshold": {"type": "number"},
@@ -505,7 +507,11 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
     {
         "name": "hwlab_app_read_md",
         "description": "[App-Only] 读取 Markdown 原文及关联图表清单。",
-        "inputSchema": {"type": "object", "properties": {"md_path": {"type": "string"}}, "required": ["md_path"]},
+        "inputSchema": {
+            "type": "object",
+            "properties": {"workspace_id": {"type": "string"}, "md_path": {"type": "string"}},
+            "required": ["md_path"],
+        },
         "_meta": APP_ONLY_META,
     },
     {
@@ -514,6 +520,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "workspace_id": {"type": "string"},
                 "md_path": {"type": "string"},
                 "content": {"type": "string"},
                 "expected_hash": {"type": "string"},
@@ -544,6 +551,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "expected_hash": {"type": "string"},
                 "md_path": {"type": "string"},
                 "images_dir": {"type": "string"},
                 "paper": {"type": "string"},
@@ -598,7 +606,10 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "description": "[App-Only] 预览工作区图表 PNG 或原始数据照片。",
         "inputSchema": {
             "type": "object",
-            "properties": {"image_path": {"type": "string"}, "max_width": {"type": "integer"}},
+            "properties": {
+                "image_path": {"type": "string"}, "max_width": {"type": "integer"},
+                "workspace_id": {"type": "string"},
+            },
             "required": ["image_path"],
         },
         "_meta": APP_ONLY_META,
@@ -954,6 +965,7 @@ def dispatch_tool(
             operation_source=eff_source,
             decision_basis=eff_basis,
             user_quote=str(a.get("user_quote") or ""),
+            expected_hash=a.get("expected_hash"),
             md_path=a.get("md_path"),
             images_dir=a.get("images_dir"),
             attachments=a.get("attachments"),
@@ -974,6 +986,7 @@ def dispatch_tool(
     if name == "hwlab_app_page":
         return run_get_render_page(
             preview_dir=a.get("preview_dir"),
+            workspace_id=a.get("workspace_id"),
             page_num=int(a.get("page_num", 1)),
             max_width=int(a.get("max_width", 1120)),
             suspect_threshold=float(a.get("suspect_threshold", 0.42)),
@@ -982,13 +995,14 @@ def dispatch_tool(
     if name == "hwlab_app_glyph_compare":
         return run_get_glyph_compare(items=list(a.get("items", [])), profile_path=a.get("profile"))
     if name == "hwlab_app_read_md":
-        return run_read_markdown(str(a["md_path"]), profile_path=a.get("profile"))
+        return run_read_markdown(str(a["md_path"]), profile_path=a.get("profile"), workspace_id=a.get("workspace_id"))
     if name == "hwlab_app_save_md":
         return run_save_markdown(
             str(a["md_path"]),
             str(a["content"]),
             expected_hash=a.get("expected_hash"),
             force=bool(a.get("force", False)),
+            workspace_id=a.get("workspace_id"),
             profile_path=a.get("profile"),
         )
     if name == "hwlab_app_export":
@@ -1017,6 +1031,7 @@ def dispatch_tool(
     if name == "hwlab_app_image_preview":
         return run_preview_local_image(
             image_path=str(a["image_path"]),
+            workspace_id=a.get("workspace_id"),
             max_width=int(a.get("max_width", 960)),
             profile_path=a.get("profile"),
         )

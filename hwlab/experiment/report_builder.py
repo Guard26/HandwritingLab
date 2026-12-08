@@ -194,8 +194,10 @@ def generate_report_draft(
             lines.append(f"- {q}")
         lines.append("")
 
-    lines.append("## 七、附件\n")
-    lines.append("- 附原始实验测量数据及教师签字记录。\n")
+    attachment_note = meta.get("attachment_note")
+    if attachment_note:
+        lines.append("## 七、附件\n")
+        lines.append(f"- {attachment_note}\n")
 
     out_p = Path(out_md).resolve()
     out_p.parent.mkdir(parents=True, exist_ok=True)

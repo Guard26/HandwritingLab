@@ -5,7 +5,7 @@ HandwritingLab 多轮交互实验助教工作流状态机 (Workflow State Machin
 1. Blocker 禁止手动强关，只能靠修复根因并重新检查通过由引擎自动转为 `auto_resolved`（保留完整历史，复发自动重开）；
 2. 真通道身份盖章与原始数据不可变：`original_spec` 永久冻结；每次人工/Agent 修改记录带 `operation_source` / `decision_basis` 的可撤回变更链 (`modifications`)；
 3. 原子写盘 + 跨进程文件锁 + `revision` 乐观并发锁：防止多线程/多客户端写花或互相盲覆盖 `experiment_state.json`；
-4. 完整 `approval_manifest` + `.approved_snapshot.md` 不可变渲染快照：审核通过后任意关联文件/数据/图表/附件/模板变化均使批准失效，且渲染直读已审快照杜绝 TOCTOU 竞态。
+4. 完整 `approval_manifest` + `.approved_snapshots/` 不可变渲染快照：审核通过后任意关联文件/数据/图表/附件/模板变化均使批准失效，且渲染直读已审快照杜绝 TOCTOU 竞态。
 """
 
 from __future__ import annotations
@@ -296,6 +296,7 @@ class ExperimentWorkflow:
             raise FileNotFoundError("未找到待校验的 Markdown 报告，请先生成或传入 md_path")
         sum_p = (self.artifacts.get("summary") or {}).get("path")
         eff_img = images_dir or (self.artifacts.get("figures") or {}).get("dir")
+        validated_hash = sha256_text(eff_md.read_text(encoding="utf-8-sig"))
 
         # 避免 validate_report 读到旧 state 文件未更新时的 stale，自身已由本方法负责刷新 validation
         val = validate_report(
@@ -331,6 +332,7 @@ class ExperimentWorkflow:
         )
         self.artifacts["validation"] = {
             "passed": eff_passed,
+            "report_md_hash": validated_hash,
             "spec_hash": self.spec_hash,
             "stale": False,
             "updated_at": _utc_now(),
@@ -446,7 +448,8 @@ class ExperimentWorkflow:
                 idx = upd.get("index")
                 sym = upd.get("target_symbol")
                 for rec in recs:
-                    if (idx is not None and rec.get("index") == idx) or (sym and rec.get("target_symbol") == sym):
+                    matches = rec.get("index") == idx if idx is not None else sym and rec.get("target_symbol") == sym
+                    if matches:
                         old_ocr = copy.deepcopy(rec)
                         rec.update(copy.deepcopy(upd))
                         self._record_modification(
@@ -464,6 +467,10 @@ class ExperimentWorkflow:
                                     v_idx = int(rec["value_index"])
                                     vals = list(m.get("values") or [])
                                     if 0 <= v_idx < len(vals):
+                                        self.modifications[-1]["measurement_cell"] = {
+                                            "symbol": rec["target_symbol"], "index": v_idx,
+                                            "before": vals[v_idx], "after": upd["final_value"],
+                                        }
                                         vals[v_idx] = upd["final_value"]
                                         m["values"] = vals
 
@@ -487,6 +494,8 @@ class ExperimentWorkflow:
         target_mod = next((m for m in self.modifications if m.get("id") == mod_id), None)
         if target_mod is None:
             raise KeyError(f"找不到对应变更记录: {mod_id}")
+        if target_mod.get("reverted"):
+            raise ValueError("此修改已经撤回")
         if not target_mod.get("reversible", True):
             raise ValueError(f"变更 {mod_id} 不支持撤回")
 
@@ -510,6 +519,17 @@ class ExperimentWorkflow:
                 if (f.get("name") == fname or f.get("alias") == fname) and isinstance(orig_v, dict):
                     f.update(copy.deepcopy(orig_v))
         elif kind == "ocr_update" and isinstance(orig_v, dict):
+            cell = target_mod.get("measurement_cell")
+            if cell:
+                measurement = next((m for m in new_spec.get("measurements", [])
+                                    if (m.get("symbol") or m.get("name")) == cell["symbol"]), None)
+                index = cell["index"]
+                if (measurement is None or index >= len(measurement["values"])
+                        or measurement["values"][index] != cell["after"]):
+                    raise ValueError("测量值已再次修改，请先撤回较新的修正")
+                measurement["values"][index] = cell["before"]
+            elif orig_v.get("value_index") is not None:
+                raise ValueError("历史记录缺少联动测量值的原值，请对照原始数据修正")
             recs = new_spec.get("ocr_records") or []
             for idx, rec in enumerate(recs):
                 if rec.get("index") == orig_v.get("index"):
@@ -597,8 +617,10 @@ class ExperimentWorkflow:
             target_sym = str(issue.evidence.get("target_symbol") or "")
             parsed_num = _try_parse_float(dec_s)
             for rec in new_spec.get("ocr_records") or []:
-                if rec.get("index") == rec_idx or (target_sym and rec.get("target_symbol") == target_sym):
+                matches = rec.get("index") == rec_idx if rec_idx is not None else target_sym and rec.get("target_symbol") == target_sym
+                if matches:
                     old_rec = copy.deepcopy(rec)
+                    measurement_cell = None
                     rec["confirmed"] = True
                     if parsed_num is not None:
                         rec["final_value"] = parsed_num
@@ -609,6 +631,8 @@ class ExperimentWorkflow:
                                 if (m.get("symbol") or m.get("name")) == target_sym:
                                     vals = list(m.get("values") or [])
                                     if 0 <= int(v_idx) < len(vals):
+                                        measurement_cell = {"symbol": target_sym, "index": int(v_idx),
+                                                            "before": vals[int(v_idx)], "after": parsed_num}
                                         vals[int(v_idx)] = parsed_num
                                         m["values"] = vals
                     self._record_modification(
@@ -620,6 +644,8 @@ class ExperimentWorkflow:
                         decision_basis=eff_basis,
                         reason=rationale or user_instruction or f"OCR 确认: {dec_s}",
                     )
+                    if measurement_cell:
+                        self.modifications[-1]["measurement_cell"] = measurement_cell
                     spec_mutated = True
 
         elif issue.code == "INSTRUMENT_ERROR_REQUIRED":
@@ -715,10 +741,15 @@ class ExperimentWorkflow:
 
         # 纸张模板 Hash
         tpl_hash = ""
+        background_hash = ""
         if template_path:
             tp = Path(template_path).expanduser().resolve()
             if tp.exists() and tp.is_file():
                 tpl_hash = sha256_file(tp)
+                from hwlab.config import PaperConfig
+                background = PaperConfig.load(tp).background_image
+                if background:
+                    background_hash = sha256_file(background)
 
         # 页眉核心信息 Hash（实验名、姓名、学号、日期属于报告实质内容；视觉粗细/随机种子不纳入）
         header_hash = ""
@@ -735,6 +766,7 @@ class ExperimentWorkflow:
             "attachments_manifest_hash": attachments_manifest_hash,
             "template_hash": tpl_hash,
             "header_hash": header_hash,
+            "background_hash": background_hash,
         }
         approval_hash = sha256_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
         return manifest, approval_hash
@@ -792,18 +824,21 @@ class ExperimentWorkflow:
         header: Optional[Dict[str, Any]] = None,
         strict_ui_approval: bool = False,
         approved_by: Optional[str] = None,
+        expected_hash: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         最终手写渲染前的正式审核批准（v0.6.1 单锁防 TOCTOU）：
-        - 在同一把跨进程 `file_lock` 内单次读取报告文本、计算 `approval_manifest`，并冻结完整不可变快照目录 `.approved_snapshot/`；
+        - 在同一把跨进程 `file_lock` 内单次读取报告文本、计算 `approval_manifest`，并冻结完整不可变快照目录 `.approved_snapshots/<id>/`；
         - 写完快照后回读 `report.md` 核验 SHA-256 与 `report_md_hash` 严格一致；
-        - 若开启 `strict_ui_approval=True`，仅允许 `studio_ui`、`lan_capture` 或 `cli` 批准，拒绝 `mcp_agent` 委托批准。
+        - 若开启 `strict_ui_approval=True`，仅接受 Studio、本地 CLI 或授权采集通道。
         """
         eff_source = str(operation_source or "studio_ui").strip().lower()
         eff_basis = str(decision_basis or _default_basis(eff_source)).strip().lower()
         if approved_by and str(approved_by).strip().lower() != "user":
             raise PermissionError("最终实验报告确认闸门不可由非用户主体代行")
-        if strict_ui_approval and eff_source == "mcp_agent":
+        if eff_source == "mcp_agent" and not user_quote.strip() and not strict_ui_approval:
+            raise PermissionError("聊天委托审批需要记录明确的定稿指令")
+        if strict_ui_approval and eff_source not in {"studio_ui", "cli", "lan_capture"}:
             raise PermissionError("已开启严格人工审核模式 (strict_ui_approval=true)，请在 Studio 画布点击或终端执行批准。")
 
         # 审批前严格要求无未决 Blocker/Confirmation、产物未过期、校验必须已通过
@@ -819,12 +854,16 @@ class ExperimentWorkflow:
             else None
         )
 
-        snap_dir = self.workspace_dir / ".approved_snapshot"
+        snap_dir = self.workspace_dir / ".approved_snapshots" / secrets.token_hex(16)
         snap_tmp = self.workspace_dir / ".approved_snapshot.tmp"
-        snap_md_compat = self.workspace_dir / ".approved_snapshot.md"
 
         with file_lock(self.state_path):
             md_text = eff_md.read_text(encoding="utf-8-sig")
+            current_hash = sha256_text(md_text)
+            if expected_hash is not None and expected_hash != current_hash:
+                raise ValueError("FILE_CONFLICT: 报告已更新，请审阅最新正文")
+            if self.artifacts["validation"].get("report_md_hash") != current_hash:
+                raise ValueError("校验后的报告已更改，请重新校验")
             manifest, approval_hash = self.compute_approval_manifest(
                 md_path=eff_md,
                 images_dir=eff_img,
@@ -835,13 +874,18 @@ class ExperimentWorkflow:
                 md_text_override=md_text,
             )
 
-            # 在锁保护下构建单份不可变快照目录（覆盖式替换，杜绝多版本膨胀）
+            # 每次批准使用独立目录，已启动的渲染可继续读取旧版本。
             if snap_tmp.exists():
                 shutil.rmtree(snap_tmp, ignore_errors=True)
             snap_tmp.mkdir(parents=True, exist_ok=True)
             frozen_md = snap_tmp / "report.md"
             atomic_write_text(frozen_md, md_text, encoding="utf-8")
 
+            if manifest["analysis_summary_hash"]:
+                summary = self.artifacts["summary"]["path"]
+                shutil.copy2(summary, snap_tmp / "analysis_summary.json")
+                if sha256_file(snap_tmp / "analysis_summary.json") != manifest["analysis_summary_hash"]:
+                    raise ValueError("创建快照期间分析摘要发生变化")
             frozen_fig_dir = snap_tmp / "figures"
             if eff_img and eff_img.exists() and eff_img.is_dir():
                 figs = sorted([p for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp") for p in eff_img.glob(ext)], key=lambda x: x.name)
@@ -862,22 +906,21 @@ class ExperimentWorkflow:
                         frozen_att_rel.append(str(snap_dir / "attachments" / dst_att.name))
 
             frozen_tpl_path = ""
+            frozen_background = None
             if template_path:
                 tp = Path(template_path).expanduser().resolve()
                 if tp.exists() and tp.is_file():
                     shutil.copy2(tp, snap_tmp / f"template{tp.suffix}")
                     frozen_tpl_path = str(snap_dir / f"template{tp.suffix}")
+                    if manifest["background_hash"]:
+                        from hwlab.config import PaperConfig
+                        bg = PaperConfig.load(tp).background_image
+                        frozen_background = "background" + bg.suffix
+                        shutil.copy2(bg, snap_tmp / frozen_background)
 
-            # 写入后立即二次回读校验，彻底封死读写窗 TOCTOU
-            rechecked_hash = sha256_text(frozen_md.read_text(encoding="utf-8-sig"))
-            if rechecked_hash != manifest["report_md_hash"]:
-                shutil.rmtree(snap_tmp, ignore_errors=True)
-                raise RuntimeError("快照完整性校验失败：写入前后 Markdown 内容不一致，请重试。")
-
-            if snap_dir.exists():
-                shutil.rmtree(snap_dir, ignore_errors=True)
+            self._verify_snapshot(snap_tmp, manifest, frozen_att_rel, frozen_tpl_path, frozen_background)
+            snap_dir.parent.mkdir(exist_ok=True)
             snap_tmp.rename(snap_dir)
-            atomic_write_text(snap_md_compat, md_text, encoding="utf-8")
 
             final_snap_md = snap_dir / "report.md"
             final_snap_figs = snap_dir / "figures"
@@ -896,6 +939,7 @@ class ExperimentWorkflow:
                 "snapshot_figures_dir": str(final_snap_figs) if final_snap_figs.exists() else None,
                 "snapshot_attachments": frozen_att_rel,
                 "snapshot_template_path": frozen_tpl_path or None,
+                "snapshot_background": frozen_background,
                 "approved_at": now,
                 "invalidated": False,
                 "context": {
@@ -919,6 +963,22 @@ class ExperimentWorkflow:
             self.save()
         return self.snapshot()
 
+    @staticmethod
+    def _verify_snapshot(directory, manifest, attachments, template, background):
+        def digest(items):
+            return sha256_text(json.dumps(items, ensure_ascii=False))
+
+        report = directory / "report.md"
+        figures = sorted((p for p in (directory / "figures").glob("*") if p.is_file()), key=lambda p: p.name)
+        frozen = [directory / "attachments" / Path(p).name for p in attachments]
+        if (not report.is_file()
+                or sha256_text(report.read_text(encoding="utf-8-sig")) != manifest["report_md_hash"]
+                or digest([(p.name, sha256_file(p)) for p in figures]) != manifest["figures_manifest_hash"]
+                or digest([(p.name.split("_", 1)[1], sha256_file(p)) for p in frozen]) != manifest["attachments_manifest_hash"]
+                or (sha256_file(directory / background) if background else "") != manifest.get("background_hash", "")
+                or (sha256_file(directory / Path(template).name) if template else "") != manifest["template_hash"]):
+            raise ValueError("审批快照不完整或内容发生变化，请重新审核")
+
     def assert_ready_for_render(
         self,
         require_validation: bool = True,
@@ -929,6 +989,7 @@ class ExperimentWorkflow:
         template_path: Optional[Union[str, Path]] = None,
         raw_material_paths: Optional[Sequence[Union[str, Path]]] = None,
         header: Optional[Dict[str, Any]] = None,
+        invalidate_stale: bool = True,
     ) -> Optional[Path]:
         if self.issue_manager.has_open_blockers() or self.issue_manager.has_open_confirmations():
             raise ValueError(
@@ -955,17 +1016,22 @@ class ExperimentWorkflow:
                 header=header,
             )
             if not ok:
-                self._invalidate_approval(reason or "批准失效")
-                self.save()
-                raise ValueError(f"最终报告尚未通过审核或审核已失效：{reason}")
-            snap_p = Path((self.approval or {}).get("snapshot_md_path") or "")
-            if snap_p.exists():
-                expected_md_h = ((self.approval or {}).get("approval_manifest") or {}).get("report_md_hash")
-                if expected_md_h and sha256_text(snap_p.read_text(encoding="utf-8-sig")) != expected_md_h:
-                    self._invalidate_approval("冻结快照文本哈希不匹配")
+                if invalidate_stale:
+                    self._invalidate_approval(reason or "批准失效")
                     self.save()
-                    raise ValueError("冻结的已审快照文件已损坏或被篡改，请重新审核批准。")
-                return snap_p
+                raise ValueError(f"最终报告尚未通过审核或审核已失效：{reason}")
+            snapshot = self.approval
+            if not snapshot.get("snapshot_dir") or "background_hash" not in snapshot["approval_manifest"]:
+                raise ValueError("缺少完整审批快照，请重新审核")
+            directory = Path(snapshot["snapshot_dir"])
+            summary_hash = snapshot["approval_manifest"].get("analysis_summary_hash")
+            if summary_hash and (not (directory / "analysis_summary.json").is_file()
+                                 or sha256_file(directory / "analysis_summary.json") != summary_hash):
+                raise ValueError("快照分析摘要校验失败，请重新审核")
+            self._verify_snapshot(directory, snapshot["approval_manifest"],
+                                  snapshot.get("snapshot_attachments", []), snapshot.get("snapshot_template_path"),
+                                  snapshot.get("snapshot_background"))
+            return directory / "report.md"
         return None
 
     def snapshot(self) -> Dict[str, Any]:

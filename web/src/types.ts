@@ -111,6 +111,7 @@ export interface WorkflowStatusSummary {
 
 export interface StudioState {
   doctor: DoctorInfo;
+  default_export_dir?: string;
   papers: PaperOption[];
   default_header: Record<string, string>;
   render_defaults: {
@@ -171,6 +172,7 @@ export interface RenderPageData {
   boxes: GlyphBox[];
   fidelity_map: Record<string, FidelityEntry>;
   flagged_count: number;
+  fallback_count?: number | null;
 }
 
 export interface GlyphCompareItem {

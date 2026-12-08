@@ -20,6 +20,7 @@ interface Props {
   activeMd: string;
   activeWorkspaceId?: string | null;
   activeWorkspaceDir?: string | null;
+  paper?: string;
   header?: Record<string, string>;
   workflowStatus?: WorkflowStatusSummary | null;
   materials: ExperimentMaterial[];
@@ -41,6 +42,7 @@ export const WorkspaceTab: React.FC<Props> = ({
   activeMd,
   activeWorkspaceId,
   activeWorkspaceDir,
+  paper,
   header,
   workflowStatus,
   materials,
@@ -58,13 +60,21 @@ export const WorkspaceTab: React.FC<Props> = ({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [approving, setApproving] = useState(false);
-  const [showSidebar, setShowSidebar] = useState(true);
+  const [approvalError, setApprovalError] = useState('');
+  const [showSidebar, setShowSidebar] = useState(() => window.innerWidth >= 600);
   const [previewFig, setPreviewFig] = useState<{ name: string; path: string; version?: string; data_url: string } | null>(null);
   const [loadingFig, setLoadingFig] = useState(false);
 
   // 冲突与未保存切换拦截态
   const [externalConflict, setExternalConflict] = useState<{ diskContent: string; diskHash: string } | null>(null);
   const [pendingSwitchPath, setPendingSwitchPath] = useState<string | null>(null);
+  const readSequence = useRef(0);
+  const attachments = materials.filter((item) => item.append_to_pdf);
+  const unresolvedIssues = workflowStatus?.issues.filter(
+    (issue) => issue.status === 'open' && ['blocker', 'confirmation'].includes(issue.severity),
+  ) || [];
+
+  useEffect(() => setApprovalError(''), [activeMd]);
   const dirtyRef = useRef(false);
   dirtyRef.current = dirty;
   useEffect(() => {
@@ -72,6 +82,7 @@ export const WorkspaceTab: React.FC<Props> = ({
   }, [dirty, onDirtyChange]);
 
   const fetchDoc = async (targetPath: string, silent = false, forceReplace = false) => {
+    const sequence = ++readSequence.current;
     if (!targetPath) {
       setDoc(null);
       setContent('');
@@ -83,7 +94,8 @@ export const WorkspaceTab: React.FC<Props> = ({
     }
     if (!silent) setLoading(true);
     try {
-      const res = await bridge.callTool<MarkdownDocData>('hwlab_app_read_md', { md_path: targetPath });
+      const res = await bridge.callTool<MarkdownDocData>('hwlab_app_read_md', { md_path: targetPath, workspace_id: activeWorkspaceId || undefined });
+      if (sequence !== readSequence.current) return;
       setDoc(res);
       const newHash = res.content_hash || '';
       const isSameFile = loadedPath === targetPath;
@@ -113,7 +125,7 @@ export const WorkspaceTab: React.FC<Props> = ({
     } catch (e: any) {
       if (!silent) notify(e.message || '读取 Markdown 失败', 'err');
     } finally {
-      if (!silent) setLoading(false);
+      if (sequence === readSequence.current) setLoading(false);
     }
   };
 
@@ -138,12 +150,13 @@ export const WorkspaceTab: React.FC<Props> = ({
     }
   }, [syncTick]);
 
-  const handleSave = async (force = false): Promise<boolean> => {
+  const handleSave = async (force = false): Promise<string | false> => {
     const saveTarget = loadedPath || activeMd;
     if (!saveTarget) return false;
     setSaving(true);
     try {
       const res = await bridge.callTool('hwlab_app_save_md', {
+        workspace_id: activeWorkspaceId || undefined,
         md_path: saveTarget,
         content,
         expected_hash: force ? undefined : (baseHash || undefined),
@@ -153,13 +166,13 @@ export const WorkspaceTab: React.FC<Props> = ({
       setDirty(false);
       setExternalConflict(null);
       notify('Markdown 报告已保存', 'ok');
-      return true;
+      return res.content_hash || false;
     } catch (e: any) {
       const msg = String(e.message || '保存失败');
       if (msg.includes('FILE_CONFLICT')) {
         // 拉取磁盘最新版本提示冲突
         try {
-          const disk = await bridge.callTool<MarkdownDocData>('hwlab_app_read_md', { md_path: saveTarget });
+          const disk = await bridge.callTool<MarkdownDocData>('hwlab_app_read_md', { md_path: saveTarget, workspace_id: activeWorkspaceId || undefined });
           setExternalConflict({ diskContent: disk.content || '', diskHash: disk.content_hash || '' });
         } catch {
           // ignore
@@ -177,7 +190,7 @@ export const WorkspaceTab: React.FC<Props> = ({
   const handlePreviewFigure = async (fig: MarkdownFigureItem) => {
     setLoadingFig(true);
     try {
-      const res = await bridge.callTool('hwlab_app_image_preview', { image_path: fig.path, max_width: 1100 });
+      const res = await bridge.callTool('hwlab_app_image_preview', { image_path: fig.path, max_width: 1100, workspace_id: activeWorkspaceId || undefined });
       setPreviewFig({ name: fig.name, path: fig.path, version: fig.version, data_url: res.data_url });
     } catch (e: any) {
       notify(e.message || '预览图表失败', 'err');
@@ -187,27 +200,36 @@ export const WorkspaceTab: React.FC<Props> = ({
   };
 
   const handleConfirmAndRender = async () => {
-    if (!activeMd) return;
+    if (!activeMd || loadedPath !== activeMd || !baseHash || pendingSwitchPath) {
+      notify('请等当前报告加载完毕后再确认定稿', 'err');
+      return;
+    }
     if (externalConflict) {
       notify('请先处理上方报告文件冲突，再确认定稿', 'err');
       return;
     }
+    setApprovalError('');
+    let reviewedHash = baseHash;
     if (dirty) {
       const saved = await handleSave(false);
-      if (!saved) return; // 保存失败严禁继续渲染！
+      if (!saved) return;
+      reviewedHash = saved;
     }
     if (workflowStatus) {
       setApproving(true);
       try {
         await bridge.callTool('hwlab_app_approve_report', {
           md_path: activeMd,
+          expected_hash: reviewedHash,
+          paper,
           header,
           workspace_dir: activeWorkspaceDir || undefined,
           workspace_id: activeWorkspaceId || undefined,
         });
         await onRefreshState();
       } catch (e: any) {
-        notify(e.message || '最终校验或审核未通过，已阻止渲染', 'err');
+        setApprovalError(e.message || '最终校验未通过，请检查报告和实验材料。');
+        await onRefreshState();
         return;
       } finally {
         setApproving(false);
@@ -220,8 +242,8 @@ export const WorkspaceTab: React.FC<Props> = ({
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       <div
         style={{
-          height: 48,
-          padding: '0 14px',
+          minHeight: 48,
+          padding: '6px 14px',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
@@ -229,6 +251,7 @@ export const WorkspaceTab: React.FC<Props> = ({
           borderBottom: '1px solid var(--border)',
           background: 'var(--bg-surface)',
           flexShrink: 0,
+          flexWrap: 'wrap',
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
@@ -260,8 +283,8 @@ export const WorkspaceTab: React.FC<Props> = ({
           )}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <button className="btn sm" onClick={() => fetchDoc(activeMd, false, true)} disabled={loading || !activeMd}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <button className="btn sm" onClick={() => fetchDoc(activeMd)} disabled={loading || !activeMd || !!pendingSwitchPath}>
             <RefreshCw size={13} className={loading ? 'spin' : ''} /> 刷新
           </button>
           <button className="btn sm" onClick={() => handleSave(false)} disabled={saving || !dirty || !activeMd}>
@@ -274,10 +297,35 @@ export const WorkspaceTab: React.FC<Props> = ({
           >
             <span className="step-badge" style={{ width: 17, height: 17, fontSize: 10.5 }}>2</span>
             {approving ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
-            确认定稿 · GPU 渲染手写 <ArrowRight size={13} />
+            确认定稿并渲染 <ArrowRight size={13} />
           </button>
         </div>
       </div>
+
+      {(approvalError || unresolvedIssues.length > 0) && (
+        <section className="review-checks" aria-label="定稿检查">
+          {approvalError && <div role="alert">{approvalError}</div>}
+          {unresolvedIssues.length > 0 && (
+            <ul>
+              {unresolvedIssues.map((issue) => (
+                <li key={issue.id}>
+                  <strong>{issue.title}</strong> {issue.message} {issue.suggested_action}
+                </li>
+              ))}
+            </ul>
+          )}
+          <div>处理后，再点击「确认定稿并渲染」重新检查。</div>
+        </section>
+      )}
+      {activeMd && (
+        <details className="review-checks">
+          <summary>定稿附件（{attachments.length} 份）</summary>
+          {attachments.length ? (
+            <ul>{attachments.map((item) => <li key={item.id}>{item.name}</li>)}</ul>
+          ) : <div>当前没有勾选随 PDF 导出的附件。</div>}
+          <div>可在「配置与材料」调整附件，定稿时会冻结附件清单。</div>
+        </details>
+      )}
 
       {/* 审批失效及时提示条 */}
       {workflowStatus && !workflowStatus.approval_valid && workflowStatus.approval_stale_reason && (
@@ -387,7 +435,7 @@ export const WorkspaceTab: React.FC<Props> = ({
         {showSidebar && (
           <div
             style={{
-              width: 248,
+              width: 'min(248px, 42%)',
               flexShrink: 0,
               borderRight: '1px solid var(--border)',
               background: 'var(--bg-surface)',
@@ -475,7 +523,7 @@ export const WorkspaceTab: React.FC<Props> = ({
               />
               <div style={{ marginTop: 6, display: 'flex', justifyContent: 'space-between', fontSize: 11.5, color: 'var(--text-muted)' }}>
                 <span className="tabular">字符数：{content.length} · 行数：{content ? content.split('\n').length : 0}</span>
-                <span>左侧 AI 改稿与同名覆盖自动刷新 · 满意后点「② 确认定稿 · GPU 渲染手写」</span>
+                <span>左侧 AI 改稿与同名覆盖自动刷新 · 满意后点「② 确认定稿并渲染」</span>
               </div>
             </>
           )}

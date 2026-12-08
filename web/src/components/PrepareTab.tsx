@@ -62,6 +62,8 @@ export const PrepareTab: React.FC<Props> = ({
   const [manualPaths, setManualPaths] = useState('');
   const [uploadingBook, setUploadingBook] = useState(false);
   const [starting, setStarting] = useState(false);
+  const [manualPrompt, setManualPrompt] = useState('');
+  const [promptCopied, setPromptCopied] = useState(false);
   const [newWsName, setNewWsName] = useState('');
   const [creatingWs, setCreatingWs] = useState(false);
 
@@ -199,6 +201,9 @@ export const PrepareTab: React.FC<Props> = ({
   // 第 ① 次点击：混丢的全部材料交给 AI 自动视觉分拣（讲义/PPT vs 原始数据照），按规范跑图写稿
   const handleStep1StartExperiment = async () => {
     setStarting(true);
+    setManualPrompt('');
+    setPromptCopied(false);
+    let prompt = '';
     try {
       const expTitle = header.title || extractedChapter?.chapter_title || '物理实验';
       const lines: string[] = [
@@ -221,16 +226,21 @@ export const PrepareTab: React.FC<Props> = ({
       lines.push(
         '\n请严格按我们的大学物理实验标准执行（零 TeX Live、自行分拣讲义与原始数据、先做数据物理一致性体检、用 Python 出 300 DPI 中文图与三线表并逐张目视复查、精简 1-3 部分 + 严谨 4-7 部分 Markdown 报告），完成后停在人类审核闸门等我审稿；最终导出 PDF 末尾将自动附原始实验数据记录页！',
       );
-      const mode = await bridge.sendToAgent(lines.join('\n'));
+      prompt = lines.join('\n');
+      const mode = await bridge.sendToAgent(prompt);
+      if (mode === 'copied') {
+        setPromptCopied(true);
+        return;
+      }
       notify(
         mode === 'sent'
           ? '第 ① 步完成：已将全部材料交给左侧 AI 自动分拣与处理！'
-          : mode === 'context'
-            ? '第 ① 步完成：已将全部材料附加为 AI 上下文'
-            : '第 ① 步完成：已复制启动指令包，直接粘贴给 DeepSeek Harness / Codex 即可！',
+          : '第 ① 步完成：已将全部材料附加为 AI 上下文',
         'ok',
       );
       onGoTab('workspace');
+    } catch {
+      setManualPrompt(prompt);
     } finally {
       setStarting(false);
     }
@@ -456,7 +466,7 @@ export const PrepareTab: React.FC<Props> = ({
                 >
                   <div>
                     把<strong>课堂自编 PPT / 讲义</strong>与<strong>手机拍的原始数据照 / 签字记录</strong>一起拖进来即可<br />
-                    无需手动区分类型 — AI 会自动视觉识别分拣；且原始实验数据记录将在导出时自动无损附在最终 PDF 末尾！
+                    AI 会识别材料类型。定稿前请勾选要随 PDF 导出的原始记录。
                   </div>
                 </div>
               ) : (
@@ -472,6 +482,24 @@ export const PrepareTab: React.FC<Props> = ({
                       <span className="pill tabular" style={{ padding: '1px 7px', fontSize: 11 }}>
                         {m.size_kb} KB
                       </span>
+                      {['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.pdf'].includes(m.ext) && (
+                        <label>
+                          <input type="checkbox" checked={m.append_to_pdf} aria-label={`附入 PDF：${m.name}`}
+                            onChange={async (event) => {
+                              try {
+                                await bridge.callTool('hwlab_app_materials', {
+                                  action: 'toggle_append',
+                                  item_id: m.id,
+                                  append_to_pdf: event.target.checked,
+                                  workspace_id: state.active_workspace_id,
+                                });
+                                await onRefreshState();
+                              } catch (error: any) {
+                                notify(error.message || '更新附件选择失败', 'err');
+                              }
+                            }} /> 附入 PDF
+                        </label>
+                      )}
                       <button className="btn sm ghost" style={{ padding: 2 }} onClick={() => handleRemoveMaterial(m.id)}>
                         <Trash2 size={12} />
                       </button>
@@ -508,8 +536,15 @@ export const PrepareTab: React.FC<Props> = ({
               {starting ? <Loader2 size={15} className="spin" /> : <Send size={15} />}
               {bridge.caps.canSendMessage
                 ? '开始实验 · 交给左侧 AI 自动分拣与处理 →'
-                : '开始实验 · 复制材料启动包给 AI 并进入工作区 →'}
+                : '复制实验指令，然后粘贴到 AI 对话'}
             </button>
+            {promptCopied && <p role="status">已复制实验指令。请粘贴到 AI 对话并发送，然后回到工作区审稿。</p>}
+            {manualPrompt && (
+              <label>
+                未能发送或复制指令。请手动复制下方文字，粘贴到 AI 对话。
+                <textarea className="textarea" readOnly rows={6} value={manualPrompt} onFocus={(event) => event.target.select()} />
+              </label>
+            )}
           </div>
         </div>
 

@@ -27,7 +27,7 @@ VALID_CATEGORIES = ("filled_sheet", "paper_template", "figure", "table", "raw_da
 def create_workspace(base_dir: Path, name: str) -> Dict[str, Any]:
     """创建规范化单次实验/文档工作区目录结构。"""
     safe_name = re.sub(r'[<>:"/\\|?*]+', "_", name).strip()
-    if not safe_name:
+    if not safe_name.rstrip(". "):
         raise ValueError("工作区名称不能为空。")
     ws_dir = Path(base_dir).resolve() / safe_name
     subdirs = {

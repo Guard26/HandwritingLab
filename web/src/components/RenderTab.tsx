@@ -8,7 +8,6 @@ import {
   Loader2,
   Paperclip,
   PenTool,
-  Plus,
   RefreshCw,
   Save,
   Send,
@@ -31,6 +30,7 @@ interface Props {
   syncTick?: number;
   refreshToken: number;
   autoGpuTrigger: number;
+  onConsumeTrigger: () => void;
   onRefreshState: () => Promise<void>;
   onDirtyChange?: (dirty: boolean) => void;
   notify: (msg: string, kind?: 'ok' | 'err' | 'info') => void;
@@ -52,6 +52,7 @@ export const RenderTab: React.FC<Props> = ({
   syncTick = 0,
   refreshToken,
   autoGpuTrigger,
+  onConsumeTrigger,
   onRefreshState,
   onDirtyChange,
   notify,
@@ -98,8 +99,21 @@ export const RenderTab: React.FC<Props> = ({
   const [exportFilename, setExportFilename] = useState('实验报告_手写版');
   const [exportFormat, setExportFormat] = useState<'pdf' | 'png_dir'>('pdf');
   const [exportDir, setExportDir] = useState('');
-  const [extraAppendPath, setExtraAppendPath] = useState('');
   const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState('');
+  const exportDialog = useRef<HTMLDialogElement>(null);
+  const exportButton = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    const dialog = exportDialog.current;
+    if (!showExport || !dialog) return;
+    const trigger = exportButton.current;
+    dialog.showModal();
+    return () => {
+      dialog.close();
+      trigger?.focus();
+    };
+  }, [showExport]);
 
   const appendCandidates = useMemo(
     () =>
@@ -110,47 +124,52 @@ export const RenderTab: React.FC<Props> = ({
   );
 
   useEffect(() => {
-    if (state.session.last_preview_dir && !previewDir) {
-      setPreviewDir(state.session.last_preview_dir);
-    }
-    if (state.session.last_pdf && !pdfPath) {
-      setPdfPath(state.session.last_pdf);
+    setPreviewDir(state.session.last_preview_dir || '');
+    setPdfPath(state.session.last_pdf || '');
+    setPageData(null);
+    setPageNum(1);
+    setShowExport(false);
+    if (state.session.last_pdf) {
       const base = state.session.last_pdf.split(/[\\/]/).pop()?.replace(/\.pdf$/i, '');
-      if (base) setExportFilename(base);
+      if (base) setExportFilename(base + "_final");
     }
   }, [state.session.last_preview_dir, state.session.last_pdf]);
 
+  const pageRequest = useRef(0);
   const loadPage = async (dir: string, num: number) => {
+    const request = ++pageRequest.current;
     if (!dir) return;
     setLoadingPage(true);
     try {
       const res = await bridge.callTool<RenderPageData>('hwlab_app_page', {
         preview_dir: dir,
+        workspace_id: activeWorkspaceId || undefined,
         page_num: num,
         max_width: 1120,
       });
+      if (request !== pageRequest.current) return;
       setPageData(res);
       setPageNum(res.page_num);
     } catch (e: any) {
-      notify(e.message || '加载手写预览页失败', 'err');
+      if (request === pageRequest.current) notify(e.message || '加载手写预览页失败', 'err');
     } finally {
-      setLoadingPage(false);
+      if (request === pageRequest.current) setLoadingPage(false);
     }
   };
 
   useEffect(() => {
-    const dir = previewDir || state.session.last_preview_dir || '';
-    if (dir) {
-      loadPage(dir, pageNum);
-    }
+    if (previewDir) loadPage(previewDir, pageNum);
+    return () => { pageRequest.current++; };
   }, [previewDir, pageNum, refreshToken]);
 
   useEffect(() => {
     if (!showMdSplit || !activeMd) return;
+    let cancelled = false;
     const isSameFile = mdLoadedPathRef.current === activeMd;
     bridge
-      .callTool('hwlab_app_read_md', { md_path: activeMd })
+      .callTool('hwlab_app_read_md', { md_path: activeMd, workspace_id: activeWorkspaceId || undefined })
       .then((res) => {
+        if (cancelled) return;
         const diskHash = res.content_hash || '';
         const diskText = res.content || '';
         if (!isSameFile || !mdBaseHash) {
@@ -171,12 +190,14 @@ export const RenderTab: React.FC<Props> = ({
         }
       })
       .catch(() => {});
+    return () => { cancelled = true; };
   }, [showMdSplit, activeMd, syncTick]);
 
   const saveSplitMd = async (force = false): Promise<boolean> => {
-    if (!activeMd) return false;
+    if (!activeMd || mdLoadedPathRef.current !== activeMd || !mdBaseHash) return false;
     try {
       const saved = await bridge.callTool('hwlab_app_save_md', {
+        workspace_id: activeWorkspaceId || undefined,
         md_path: activeMd,
         content: mdText,
         expected_hash: force ? undefined : mdBaseHash || undefined,
@@ -191,7 +212,7 @@ export const RenderTab: React.FC<Props> = ({
       const msg = e?.message || '分屏保存失败';
       if (msg.includes('FILE_CONFLICT')) {
         try {
-          const latest = await bridge.callTool('hwlab_app_read_md', { md_path: activeMd });
+          const latest = await bridge.callTool('hwlab_app_read_md', { md_path: activeMd, workspace_id: activeWorkspaceId || undefined });
           setMdConflict({ diskContent: latest.content || '', diskHash: latest.content_hash || '' });
         } catch {
           // ignore
@@ -214,9 +235,9 @@ export const RenderTab: React.FC<Props> = ({
       return;
     }
     setRendering(true);
-    setRenderLabel(noGpu ? '极速重排中（免GPU）...' : 'RTX GPU 补全全部新字并渲染中...');
+    setRenderLabel(noGpu ? '极速重排中（免GPU）...' : 'GPU 补字并渲染中...');
     try {
-      if (showMdSplit && mdDirty) {
+      if (mdDirty) {
         const savedOk = await saveSplitMd(false);
         if (!savedOk) {
           setRendering(false);
@@ -239,11 +260,12 @@ export const RenderTab: React.FC<Props> = ({
           : previewDir;
       setPdfPath(newPdf);
       setPreviewDir(newPrev);
+      setPageData(null);
+      setPageNum(1);
       if (newPdf) {
         const base = newPdf.split(/[\\/]/).pop()?.replace(/\.pdf$/i, '');
-        if (base) setExportFilename(base);
+        if (base) setExportFilename(base + "_final");
       }
-      await loadPage(newPrev, Math.min(pageNum, res.pages || 1));
       await onRefreshState();
       notify(
         `渲染完成：共 ${res.pages} 页（耗时 ${res.total_seconds}s，GPU 新补字 ${res.gpu_stats?.generated_images || 0} 张）`,
@@ -262,7 +284,8 @@ export const RenderTab: React.FC<Props> = ({
   useEffect(() => {
     if (autoGpuTrigger > 0 && autoGpuTrigger !== lastHandledTrigger.current) {
       lastHandledTrigger.current = autoGpuTrigger;
-      triggerRender(false);
+      onConsumeTrigger();
+      triggerRender(!state.doctor.gpu.available);
     }
   }, [autoGpuTrigger]);
 
@@ -398,24 +421,19 @@ export const RenderTab: React.FC<Props> = ({
   const handleSendBoxesToAI = async () => {
     const chars = Array.from(new Set(activeTokens.map((t) => t.split(':')[0]))).join('');
     const prompt = `我在手写报告第 ${pageNum} 页框选了以下字符需要核查/调整：[${activeTokens.join(', ')}]（汉字：${chars}），报告文件：${activeMd}`;
-    const mode = await bridge.sendToAgent(prompt);
-    notify(mode === 'copied' ? '已复制框选批注指令至剪贴板' : '已将框选批注发回 AI 对话', 'ok');
+    try {
+      const mode = await bridge.sendToAgent(prompt);
+      notify(mode === 'copied' ? '已复制框选批注指令至剪贴板' : '已将框选批注发回 AI 对话', 'ok');
+    } catch {
+      notify('未能发送或复制批注，请重试。', 'err');
+    }
   };
 
-  const handleAddExtraAppend = async () => {
-    if (!extraAppendPath.trim()) return;
-    await bridge.callTool('hwlab_app_materials', {
-      action: 'add_paths',
-      kind: 'raw_data',
-      paths: [extraAppendPath.trim()],
-      append_to_pdf: true,
-      workspace_id: activeWorkspaceId || undefined,
-    });
-    setExtraAppendPath('');
-    await onRefreshState();
-  };
-
+  const canExport = Boolean(pageData && pageData.preview_dir === previewDir && !rendering && !loadingPage);
+  const needsApproval = exportFormat === 'pdf' && state.workflow_status?.approval_valid === false;
   const handleExport = async () => {
+    if (!canExport || needsApproval) return;
+    setExportError('');
     setExporting(true);
     try {
       const appendIds = exportFormat === 'pdf' ? appendCandidates.map((m) => m.id) : [];
@@ -432,7 +450,7 @@ export const RenderTab: React.FC<Props> = ({
       notify(`第 ③ 步导出完成：${res.exported_path} ${tailMsg}`, 'ok');
       setShowExport(false);
     } catch (e: any) {
-      notify(e.message || '导出失败', 'err');
+      setExportError(e.message || '导出失败');
     } finally {
       setExporting(false);
     }
@@ -525,7 +543,13 @@ export const RenderTab: React.FC<Props> = ({
             可疑字 ({pageData?.flagged_count ?? 0})
           </button>
           {/* 三步极简理念：第 ③ 次点击按钮 */}
-          <button className="btn sm primary" onClick={() => setShowExport(true)} disabled={!pageData}>
+          <button
+            className="btn sm primary"
+            ref={exportButton}
+            onClick={() => { setExportError(''); setShowExport(true); }}
+            disabled={!canExport}
+            title={rendering ? '渲染完成后可导出' : undefined}
+          >
             <span className="step-badge" style={{ width: 17, height: 17, fontSize: 10.5 }}>3</span>
             <Download size={13} /> 导出 PDF
           </button>
@@ -565,7 +589,7 @@ export const RenderTab: React.FC<Props> = ({
           }}
         >
           <span>
-            💡 检测到本页有 <strong>{fallbackCount}</strong> 处新字（此前用了免补字快速预览，暂以楷体占位）——不是你的字库不全，点右侧按钮用本机 AI 引擎补齐即可全部转为你的手写！
+            本页有 <strong>{fallbackCount}</strong> 处字形使用楷体回退。
           </span>
           <button className="btn sm primary" onClick={() => triggerRender(false)}>
             <Sparkles size={12} /> 立即 GPU 补齐全部新字
@@ -868,18 +892,21 @@ export const RenderTab: React.FC<Props> = ({
 
       {/* 第 ③ 步集成导出悬浮弹窗（含自动将原始数据记录附在 PDF 末尾！） */}
       {showExport && (
-        <div className="modal-backdrop" onClick={() => setShowExport(false)}>
-          <div className="modal-box" style={{ width: 'min(480px, calc(100vw - 32px))' }} onClick={(e) => e.stopPropagation()}>
+        <dialog ref={exportDialog} className="modal-box export-dialog" aria-labelledby="export-title"
+          onCancel={(event) => { event.preventDefault(); setShowExport(false); }}>
             <div className="card-header">
-              <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span id="export-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Download size={16} color="var(--accent)" />
                 导出最终手写实验报告
               </span>
-              <button className="btn sm ghost" onClick={() => setShowExport(false)}>
+              <button className="btn sm ghost" aria-label="关闭导出窗口" onClick={() => setShowExport(false)}>
                 <X size={14} />
               </button>
             </div>
             <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
+              {pageData?.fallback_count != null && (
+                <span style={{ fontSize: 12 }}>正文楷体回退：{pageData.fallback_count} 处</span>
+              )}
               <label style={{ fontSize: 12, color: 'var(--text-sub)' }}>
                 文件名
                 <input
@@ -902,11 +929,11 @@ export const RenderTab: React.FC<Props> = ({
                 </select>
               </label>
               <label style={{ fontSize: 12, color: 'var(--text-sub)' }}>
-                保存位置（留空默认保存到 local/output）
+                保存位置（留空使用默认位置）
                 <input
                   className="input"
                   style={{ marginTop: 4 }}
-                  placeholder="例如：D:\Desktop"
+                  placeholder={state.default_export_dir || '当前工作区的输出目录'}
                   value={exportDir}
                   onChange={(e) => setExportDir(e.target.value)}
                 />
@@ -926,7 +953,7 @@ export const RenderTab: React.FC<Props> = ({
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, fontWeight: 600 }}>
                     <Paperclip size={13} color="var(--accent)" />
-                    PDF 末尾固定附原始实验数据记录 ({appendCandidates.length} 份)
+                    随 PDF 导出的附件（{appendCandidates.length} 份）
                   </div>
                   {appendCandidates.length > 0 ? (
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
@@ -938,37 +965,26 @@ export const RenderTab: React.FC<Props> = ({
                     </div>
                   ) : (
                     <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                      尚未检测到原始数据记录页。可在「配置」页拖入，或在下方直接补充原始记录照片/PDF 路径：
+                      当前清单没有附件。
                     </div>
                   )}
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <input
-                      className="input"
-                      style={{ fontSize: 11.5, padding: '5px 8px' }}
-                      placeholder="补充原始实验数据记录 JPG/PNG/PDF 路径..."
-                      value={extraAppendPath}
-                      onChange={(e) => setExtraAppendPath(e.target.value)}
-                      onKeyDown={(e) => e.key === 'Enter' && handleAddExtraAppend()}
-                    />
-                    <button className="btn sm" onClick={handleAddExtraAppend}>
-                      <Plus size={12} /> 添加
-                    </button>
-                  </div>
+                  <div>如需调整附件，请回到「配置与材料」，修改后重新定稿。</div>
                 </div>
               )}
 
+              {needsApproval && <div role="alert">当前报告需要重新定稿并渲染后才能导出 PDF。</div>}
+              {exportError && <div role="alert">{exportError}</div>}
               <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
                 <button className="btn" style={{ flex: 1 }} onClick={() => setShowExport(false)}>
                   取消
                 </button>
-                <button className="btn primary" style={{ flex: 1 }} disabled={exporting} onClick={handleExport}>
+                <button className="btn primary" style={{ flex: 1 }} disabled={exporting || !canExport || needsApproval} onClick={handleExport}>
                   {exporting ? <Loader2 size={14} className="spin" /> : <Download size={14} />}
                   确认导出
                 </button>
               </div>
             </div>
-          </div>
-        </div>
+        </dialog>
       )}
     </div>
   );

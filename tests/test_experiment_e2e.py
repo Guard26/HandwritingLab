@@ -228,7 +228,10 @@ def test_exp_complex_youngs_modulus_full_pipeline_to_pdf():
 
         # 2) 真实端到端渲染为多页 A4 手写 PDF（用 no_gpu=True + blank_a4 跑通完整排版与图嵌入流水线）
         pdf_p = t / "youngs_handwritten.pdf"
+        profile_path = t / "render_profile.yaml"
+        profile_path.write_text(json.dumps({"paths": {"output_dir": str(t / "output")}}), encoding="utf-8")
         r_res = run_render_markdown(
+            profile_path=str(profile_path),
             input_md=str(md_p),
             output_pdf=str(pdf_p),
             paper="blank_a4",
