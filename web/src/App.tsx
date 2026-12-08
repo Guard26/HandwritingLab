@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   BookCheck,
   Cpu,
+  Download,
   FileCheck2,
   FileEdit,
   Loader2,
@@ -59,6 +60,27 @@ export const App: React.FC = () => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3600);
   }, []);
+
+  const [exportingDiagnostics, setExportingDiagnostics] = useState(false);
+  const exportDiagnostics = async () => {
+    setExportingDiagnostics(true);
+    try {
+      const report = await bridge.callTool('hwlab_app_diagnostics', {});
+      const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'handwritinglab-diagnostics.json';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error: any) {
+      notify(error.message || '导出诊断日志失败', 'err');
+    } finally {
+      setExportingDiagnostics(false);
+    }
+  };
 
   // 跟随系统 / 宿主亮暗主题
   useEffect(() => {
@@ -488,6 +510,17 @@ export const App: React.FC = () => {
 
         {tab === 'settings' && (
           <div className="page-scroll">
+            <div className="card" style={{ marginBottom: 14 }}>
+              <div className="card-header">
+                <span>本地诊断日志</span>
+                <button className="btn sm" onClick={exportDiagnostics} disabled={exportingDiagnostics}>
+                  <Download size={13} /> 导出诊断日志
+                </button>
+              </div>
+              <div className="card-body">
+                保存最近的操作结果和耗时。导出的 JSON 不含报告内容、笔迹、文件路径或令牌。
+              </div>
+            </div>
             <div className="grid-2">
               <div className="card">
                 <div className="card-header">

@@ -2,6 +2,10 @@
 
 All notable changes to **HandwritingLab** are documented in this file.
 
+## [0.6.2-alpha.2] - 2026-12-07
+
+- Add bounded local diagnostics and sanitized JSON export in Studio and the CLI for tester feedback.
+
 ## [0.6.2-alpha.1] - 2026-12-07
 
 - Bind formal rendering and PDF export to the approved report, assets, and attachment selection.

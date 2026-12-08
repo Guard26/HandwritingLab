@@ -27,6 +27,8 @@ import sys
 from typing import Dict, List, Optional
 
 from hwlab import __version__
+from hwlab.diagnostics import diagnostics_report, run_recorded
+from hwlab.storage import atomic_write_json
 from hwlab.config import find_project_root
 from hwlab.data.ingest import VALID_CATEGORIES
 from hwlab.service import (
@@ -215,6 +217,12 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         ckpt_url=args.ckpt_url,
         link_ckpt=args.link_ckpt,
     )
+    run_recorded("bootstrap.models", "cli", None, lambda: int(not res["base_models"]["ready"]))
+    if args.apply_host:
+        for host in ("codex", "deepseek_harness"):
+            state = res["agent_hosts"]["hosts"][host]
+            if state.get("detected"):
+                run_recorded(f"bootstrap.{host}", "cli", None, lambda: int(not state.get("configured")))
     if args.json:
         _emit_json(res)
         return 0
@@ -592,6 +600,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-V", "--version", action="version", version=f"hwlab {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    diagnostics = sub.add_parser("diagnostics", help="导出本地脱敏诊断日志")
+    diagnostics.add_argument("--profile", default=None)
+    diagnostics.add_argument("-o", "--output", default=None, help="JSON 输出路径；省略时打印至终端")
+    diagnostics.set_defaults(func=cmd_diagnostics)
+
     p_doc = sub.add_parser("doctor", help="体检全硬件(CUDA/XPU/MPS/CPU)、底模、个人权重、字库与字体环境")
     p_doc.add_argument("--profile", type=str, default=None)
     p_doc.add_argument("--json", action="store_true")
@@ -880,9 +893,24 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def cmd_diagnostics(args: argparse.Namespace) -> int:
+    report = diagnostics_report(args.profile)
+    if args.output:
+        atomic_write_json(args.output, report)
+        print(args.output)
+    else:
+        _emit_json(report)
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command in {"bootstrap", "setup-models", "doctor", "sheet", "train", "render", "ingest", "exp"}:
+        return run_recorded(
+            args.func.__name__.removeprefix("cmd_"), "cli", getattr(args, "profile", None),
+            lambda: int(args.func(args)),
+        )
     return int(args.func(args))
 
 

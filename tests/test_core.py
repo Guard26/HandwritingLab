@@ -751,6 +751,40 @@ def test_all_component_versions_aligned():
     assert web_pkg["version"] == ver
 
 
+def test_diagnostics_export_is_bounded_and_omits_private_input():
+    import json
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    from hwlab.api.mcp_server import dispatch_tool
+    from hwlab.cli import main
+
+    with TemporaryDirectory() as tmp, patch("hwlab.diagnostics.MAX_EVENTS", 2):
+        root = Path(tmp)
+        profile = root / "profile.yaml"
+        profile.write_text(f"paths:\n  output_dir: '{(root / 'output').as_posix()}'\n", encoding="utf-8")
+        for marker in ("private-first.md", "private-second.md", "private-third.md"):
+            try:
+                dispatch_tool("hwlab_app_save_md", {
+                    "profile": str(profile), "md_path": str(root / marker),
+                    "content": "private report content", "expected_hash": "invalid",
+                }, caller_source="studio_ui")
+            except (ValueError, PermissionError):
+                pass
+            else:
+                raise AssertionError("The missing report must fail")
+        report = dispatch_tool("hwlab_app_diagnostics", {"profile": str(profile)})
+        assert len(report["events"]) == 2
+        assert all(event["outcome"] == "failed" for event in report["events"])
+        assert all(event["channel"] == "studio_ui" for event in report["events"])
+        assert "private-" not in json.dumps(report)
+        assert "private report content" not in json.dumps(report)
+        assert str(root) not in json.dumps(report)
+        target = root / "share.json"
+        assert main(["diagnostics", "--profile", str(profile), "--output", str(target)]) == 0
+        assert json.loads(target.read_text(encoding="utf-8")) == report
+
+
 
 
 

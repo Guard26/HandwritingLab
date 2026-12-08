@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from hwlab import __version__
+from hwlab.diagnostics import TOOL_OPERATIONS, diagnostics_report, run_recorded
 from hwlab.data.ingest import VALID_CATEGORIES
 from hwlab.service import (
     enable_persistent_backend_cache,
@@ -470,6 +471,12 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
     },
     # ===== App-Only 工具（仅前端画布 UI 调用，对模型隐藏，绝不占用上下文 token）=====
     {
+        "name": "hwlab_app_diagnostics",
+        "description": "[App-Only] 导出本地脱敏诊断事件。",
+        "inputSchema": {"type": "object", "properties": {"profile": {"type": "string"}}},
+        "_meta": APP_ONLY_META,
+    },
+    {
         "name": "hwlab_app_state",
         "description": "[App-Only] 拉取画布初始化聚合状态（健康灯、实验书列表、纸张列表、最近报告与会话）。",
         "inputSchema": {"type": "object", "properties": {"md_path": {"type": "string"}, "profile": {"type": "string"}}},
@@ -752,6 +759,22 @@ def dispatch_tool(
     a: Dict[str, Any],
     caller_source: str = "mcp_agent",
 ) -> Dict[str, Any]:
+    if name not in TOOL_OPERATIONS:
+        return _execute_tool(name, a, caller_source)
+    channel = caller_source if caller_source in {"studio_ui", "lan_capture", "cli"} else "mcp_agent"
+    mode = None
+    if name == "hwlab_render_markdown":
+        mode = "cpu" if a.get("no_gpu") else "auto"
+    return run_recorded(
+        name, channel, a.get("profile"), lambda: _execute_tool(name, a, caller_source), mode=mode,
+    )
+
+
+def _execute_tool(
+    name: str,
+    a: Dict[str, Any],
+    caller_source: str,
+) -> Dict[str, Any]:
     """统一工具路由（强制依据真实调用通道 caller_source 盖章，绝不采信外部伪造的身份参数）。"""
     eff_source = str(caller_source or "mcp_agent").strip().lower()
     if eff_source == "studio_ui":
@@ -764,6 +787,8 @@ def dispatch_tool(
         eff_source = "mcp_agent"
         eff_basis = "agent_relayed_chat"
 
+    if name == "hwlab_app_diagnostics":
+        return diagnostics_report(a.get("profile"))
     if name in ("hwlab_open_studio", "hwlab_app_state"):
         return run_studio_state(
             md_path=a.get("md_path"),

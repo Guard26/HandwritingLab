@@ -87,6 +87,7 @@ FULL_WRITE_TOOLS: FrozenSet[str] = frozenset(
         "hwlab_app_rules",
         "hwlab_app_papers",
         "hwlab_app_train",
+        "hwlab_app_diagnostics",
     }
 )
 
@@ -303,6 +304,8 @@ def create_studio_app(
     @app.post("/api/tool/{tool_name}")
     async def call_tool(tool_name: str, request: Request) -> JSONResponse:
         role = _verify_auth(request)
+        if tool_name == "hwlab_app_diagnostics" and role != "local":
+            raise HTTPException(status_code=403, detail="请在本机 Studio 导出诊断日志")
         if tool_name not in ALL_ALLOWED_TOOLS:
             raise HTTPException(status_code=403, detail=f"禁止调用未授权工具: {tool_name}")
 
