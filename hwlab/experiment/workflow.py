@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import secrets
 import shutil
 from datetime import datetime, timezone
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from hwlab.experiment.analyzer import analyze_experiment, compute_spec_hash, load_experiment_spec
+from hwlab.experiment.uncertainty import UNCERTAINTY_MODEL_VERSION
 from hwlab.experiment.issues import (
     SEVERITY_BLOCKER,
     SEVERITY_CONFIRMATION,
@@ -196,6 +198,9 @@ class ExperimentWorkflow:
             raise ValueError("工作流缺少结构化实验规格 spec，无法执行分析")
 
         eff_out = Path(out_json).resolve() if out_json else (self.workspace_dir / "analysis_summary.json")
+        prior = self.artifacts.get("summary") or {}
+        if prior.get("path") and prior.get("uncertainty_model_version") != UNCERTAINTY_MODEL_VERSION:
+            self._invalidate_downstream("uncertainty_model_updated", self.spec_hash, self.spec_hash)
         summary = analyze_experiment(self.spec, out_json=eff_out)
 
         # 不删除历史：对分析阶段问题执行 auto_resolved / reopened 同步
@@ -208,6 +213,7 @@ class ExperimentWorkflow:
         self.spec_hash = summary["spec_hash"]
         self.artifacts["summary"] = {
             "path": str(eff_out),
+            "uncertainty_model_version": UNCERTAINTY_MODEL_VERSION,
             "spec_hash": self.spec_hash,
             "stale": False,
             "updated_at": _utc_now(),
@@ -567,6 +573,16 @@ class ExperimentWorkflow:
         """
         eff_source = str(operation_source or "cli").strip().lower()
         eff_basis = str(decision_basis or _default_basis(eff_source)).strip().lower()
+        dec_s = str(decision).strip()
+        pending = self.issue_manager.get(issue_id)
+        instrument_codes = {"INSTRUMENT_ERROR_REQUIRED", "INSTRUMENT_ERROR_MISSING"}
+        instrument_value = None
+        omit_instrument = False
+        if pending and pending.code in instrument_codes:
+            instrument_value = _try_parse_float(dec_s)
+            omit_instrument = pending.code == "INSTRUMENT_ERROR_MISSING" and dec_s.lower() in {"ignore", "zero", "use_zero"}
+            if not omit_instrument and (instrument_value is None or not math.isfinite(instrument_value) or instrument_value < 0):
+                raise ValueError("请输入可核实的非负仪器误差；非严格模式可明确选择 ignore")
 
         issue = self.issue_manager.resolve(
             issue_id=issue_id,
@@ -583,7 +599,6 @@ class ExperimentWorkflow:
 
         spec_mutated = False
         new_spec = copy.deepcopy(self.spec)
-        dec_s = str(decision).strip()
 
         if issue.code == "OUTLIER_DETECTED":
             sym = str(issue.evidence.get("symbol") or "")
@@ -648,21 +663,22 @@ class ExperimentWorkflow:
                         self.modifications[-1]["measurement_cell"] = measurement_cell
                     spec_mutated = True
 
-        elif issue.code == "INSTRUMENT_ERROR_REQUIRED":
+        elif issue.code in instrument_codes:
             sym = str(issue.evidence.get("symbol") or "")
-            parsed_err = _try_parse_float(dec_s)
             for m in new_spec.get("measurements") or []:
                 if (m.get("symbol") or m.get("name")) == sym:
-                    old_sub = {"instrument_error": m.get("instrument_error")}
-                    if parsed_err is not None:
-                        m["instrument_error"] = abs(parsed_err)
-                    elif dec_s.lower() in ("zero", "0", "ignore", "use_zero"):
-                        m["instrument_error"] = 0.0
+                    keys = ("instrument_error", "ignore_instrument_error")
+                    old_sub = {key: m.get(key) for key in keys}
+                    if omit_instrument:
+                        m["ignore_instrument_error"] = True
+                    else:
+                        m["instrument_error"] = instrument_value
+                        m.pop("ignore_instrument_error", None)
                     self._record_modification(
                         kind="measurement_update",
                         target=f"measurement:{sym}",
                         original_value=old_sub,
-                        corrected_value={"instrument_error": m.get("instrument_error")},
+                        corrected_value={key: m.get(key) for key in keys},
                         operation_source=eff_source,
                         decision_basis=eff_basis,
                         reason=rationale or user_instruction or f"仪器误差确认: {dec_s}",
@@ -997,6 +1013,8 @@ class ExperimentWorkflow:
                 + self.issue_manager.format_concise_report()
             )
         sum_art = self.artifacts.get("summary") or {}
+        if sum_art.get("path") and sum_art.get("uncertainty_model_version") != UNCERTAINTY_MODEL_VERSION:
+            raise ValueError("不确定度计算模型已更新，请重新分析、更新草稿并重新定稿。")
         if sum_art.get("stale"):
             raise ValueError("实验原始数据已修改且分析结果已过期 (stale=True)，请先重新运行分析并更新报告草稿后再渲染。")
         rep_art = self.artifacts.get("report") or {}

@@ -2461,7 +2461,7 @@ def run_analyze_experiment(
     state_path: Optional[str] = None,
     profile_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """运行确定性物理实验数据处理（含工作流状态追踪、B类默认0提示、异常值双对照、量纲检查与 OCR 溯源）。"""
+    """运行确定性物理实验数据处理，记录不确定度依据、异常值比较、量纲和 OCR 溯源。"""
     from hwlab.experiment import ExperimentWorkflow, analyze_experiment, load_experiment_spec
 
     profile = ProfileConfig.load(profile_path)

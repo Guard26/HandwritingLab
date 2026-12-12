@@ -4,7 +4,7 @@
 设计原则（v0.5.0）：
 1. 纯 NumPy / SciPy 确定性数值计算，绝不依赖 LLM 心算；
 2. 遇到缺测数据（null / "" / "MISSING" / "?" / NaN）严格标记 `MISSING`，提交 Blocker 绝不脑补；
-3. 未提供仪器误差或分度值时，B 类不确定度默认按 0 处理并发出简短提醒（仅显式要求时升级为确认项）；
+3. 缺少仪器依据时保留读数和均值，不用零代替未知的 B 类或合成不确定度；
 4. 异常值默认只标记不自动剔除，同步输出「保留 vs 剔除」完整对比结果交由学生确认；
 5. 严格自由度与方法守护：`poly2` 至少 4 点 (`df >= 1`)；`weighted_linear` 缺误差棒禁止静默退化为普通 OLS；
 6. 集成轻量 SI 换算、AST 静态量纲分析、协方差误差传递、定义域/非物理值诊断与 OCR 数据溯源。
@@ -34,6 +34,7 @@ from hwlab.experiment.units import (
     evaluate_expr_dimensions,
     parse_unit,
 )
+from hwlab.experiment.uncertainty import CovarianceModel, UNCERTAINTY_MODEL_VERSION, UncertaintySource
 from hwlab.storage import atomic_write_json
 
 # ===================== 安全 AST 数学表达式沙箱 =====================
@@ -263,17 +264,19 @@ def _detect_grubbs_outliers(vals: List[float], alpha: float = 0.05) -> List[int]
     return outliers
 
 
-def _summarize_sample(vals: List[float], u_b: float) -> Dict[str, Any]:
+def _summarize_sample(vals: List[float], u_b: Optional[float]) -> Dict[str, Any]:
     n_eff = len(vals)
     mean_v = float(np.mean(vals))
     if n_eff >= 2:
         std_v = float(np.std(vals, ddof=1))
         u_a = std_v / math.sqrt(n_eff)
     else:
-        std_v = 0.0
-        u_a = 0.0
-    u_c = math.hypot(u_a, u_b)
-    fmt = format_value_with_uncertainty(mean_v, u_c)
+        std_v = None
+        u_a = None
+    u_c = math.hypot(u_a if u_a is not None else 0.0, u_b) if u_b is not None else None
+    fmt = format_value_with_uncertainty(mean_v, u_c) if u_c is not None else {
+        "value_str": f"{mean_v:.10g}", "unc_str": None, "decimals": None, "formatted": f"{mean_v:.10g}",
+    }
     return {
         "n": n_eff,
         "mean": mean_v,
@@ -359,36 +362,40 @@ def _analyze_measurement(
     raw_mean = float(np.mean(valid_vals))
     raw_std = float(np.std(valid_vals, ddof=1)) if len(valid_vals) >= 2 else 0.0
 
-    # 仪器 B 类不确定度（按用户约定：未提供时默认按 0 处理，并发出简短提醒，仅显式要求时升级确认）
+    # 未知与按课程明确忽略的 B 类分量使用不同的值和溯源。
     inst_err = _parse_optional_float(spec.get("instrument_error"))
     resolution = _parse_optional_float(spec.get("resolution"))
     require_inst = bool(spec.get("require_instrument_error", global_require_inst_err))
+    omitted_b = inst_err is None and resolution is None and spec.get("ignore_instrument_error") is True and not require_inst
     if inst_err is not None:
         delta_inst = abs(inst_err) * scale_factor
         inst_source = f"直接给定仪器极限误差 Δ_仪 = {delta_inst:g}"
     elif resolution is not None:
         delta_inst = (abs(resolution) * scale_factor) / 2.0
         inst_source = f"按最小分度值一半估算 Δ_仪 = {abs(resolution)*scale_factor:g} / 2 = {delta_inst:g}"
-    else:
+    elif omitted_b:
         delta_inst = 0.0
-        inst_source = "当前暂未单独计入 B 类不确定度（默认按 0 处理）"
-        tip = "当前暂未单独计入 B 类不确定度。如采用多次测量取平均值，或需要考虑仪器误差，请告知。"
+        inst_source = "根据实验规格明确忽略 B 类不确定度"
+    else:
+        delta_inst = None
+        inst_source = "缺少仪器误差或分度值，B 类不确定度未知"
+        tip = "B 类及合成不确定度待补充。已知读数与均值仍保留。"
         diagnostics.append(tip)
         issue_mgr.add(
             stage="analyze",
-            code="INSTRUMENT_ERROR_REQUIRED" if require_inst else "INSTRUMENT_ERROR_DEFAULT_ZERO",
-            severity=SEVERITY_CONFIRMATION if require_inst else SEVERITY_SUGGESTION,
+            code="INSTRUMENT_ERROR_REQUIRED" if require_inst else "INSTRUMENT_ERROR_MISSING",
+            severity=SEVERITY_CONFIRMATION,
             title=f"{name} ({symbol}) 未提供仪器误差信息",
             message=tip,
-            evidence={"symbol": symbol, "n_valid": len(valid_vals), "u_b_default": 0.0},
-            suggested_action="若需计入仪器误差，请补充 instrument_error 或最小分度值 resolution；单次默认按 0 即可忽略。",
-            requires_user=require_inst,
+            evidence={"symbol": symbol, "n_valid": len(valid_vals)},
+            suggested_action="请补充 instrument_error 或 resolution；如课程明确忽略，可在非严格模式显式设置 ignore_instrument_error。",
+            requires_user=True,
             source_reference=f"measurement:{symbol}",
         )
 
     dist_name = str(spec.get("distribution") or "uniform").strip().lower()
     divisor = _DIST_DIVISORS.get(dist_name, math.sqrt(3.0))
-    u_b = delta_inst / divisor
+    u_b = delta_inst / divisor if delta_inst is not None else None
 
     # 异常点检测（v0.5.0：默认 flag_only 只标记不自动剔除，并提供「保留 vs 剔除」完整对比）
     outlier_method = str(spec.get("outlier_method") or "grubbs").strip().lower()
@@ -487,15 +494,24 @@ def _analyze_measurement(
             )
 
     clean_vals = kept_final if kept_final else valid_vals
-    active_stats = _summarize_sample(clean_vals, u_b)
+    no_available_component = omitted_b and len(clean_vals) == 1
+    active_stats = _summarize_sample(clean_vals, None if no_available_component else u_b)
+    if no_available_component:
+        issue_mgr.add(
+            stage="analyze", code="SINGLE_READING_NO_UNCERTAINTY", severity=SEVERITY_BLOCKER,
+            title=f"{name} ({symbol}) 缺少可用的不确定度分量",
+            message="单次读数不能估计 A 类分量；明确忽略 B 类后也没有可用于合成的分量。",
+            suggested_action="请增加独立读数，或使用有依据的仪器误差或分度值。",
+            source_reference=f"measurement:{symbol}",
+        )
     mean_val = active_stats["mean"]
     std_val = active_stats["std_sample"]
     u_a = active_stats["u_a"]
     u_c = active_stats["u_c"]
-    rel_u = (u_c / abs(mean_val)) if abs(mean_val) > 1e-15 else None
+    rel_u = u_c / abs(mean_val) if u_c is not None and abs(mean_val) > 1e-15 else None
 
-    if len(raw_values) == 1:
-        diagnostics.append(f"{symbol} 为单次测量 (n=1)，A 类不确定度 u_A = 0，总不确定度等于 u_B。")
+    if active_stats["n"] == 1:
+        diagnostics.append(f"{symbol} 只有一次有效读数，A 类不确定度无法由样本估计；可报告有依据的 B 类分量。")
     elif active_stats["n"] >= 2 and active_stats["std_sample"] <= 1e-15:
         same_tip = (
             f"{symbol} 多次重复读数完全相同导致样本 A 类不确定度 u_A = 0，"
@@ -514,7 +530,9 @@ def _analyze_measurement(
             source_reference=f"measurement:{symbol}",
         )
 
-    status = "incomplete" if missing_indices else ("warning" if outliers_detail else "ok")
+    status = "incomplete" if missing_indices else (
+        "incomplete_uncertainty" if u_c is None else ("warning" if outliers_detail else "ok")
+    )
 
     return {
         "name": name,
@@ -546,9 +564,9 @@ def _analyze_measurement(
         "formatted": active_stats["formatted"],
         "provenance": {
             "inst_source": inst_source,
-            "formula_u_a": "s / sqrt(n)" if active_stats["n"] >= 2 else "0 (single measurement)",
+            "formula_u_a": "s / sqrt(n)" if active_stats["n"] >= 2 else "not estimable (single measurement)",
             "formula_u_b": f"Δ_仪 / {divisor:.4f} ({dist_name})",
-            "formula_u_c": "sqrt(u_A^2 + u_B^2)",
+            "formula_u_c": "sqrt(u_A^2 + u_B^2)" if u_a is not None else "u_B (Type A unavailable)",
             "unit_conversion": {
                 "converted": abs(scale_factor - 1.0) > 1e-12,
                 "orig_unit": orig_unit,
@@ -903,25 +921,15 @@ def _analyze_fit(
 
 # ===================== 间接测量量中心差分误差传递与量纲分析 =====================
 
-def _lookup_cov(
-    covariances: Dict[Tuple[str, str], float],
-    a: str,
-    b: str,
-) -> float:
-    if (a, b) in covariances:
-        return covariances[(a, b)]
-    if (b, a) in covariances:
-        return covariances[(b, a)]
-    return 0.0
-
-
 def _analyze_derived(
     spec: Dict[str, Any],
     env_vals: Dict[str, float],
-    env_uncs: Dict[str, float],
+    env_uncs: Dict[str, Optional[float]],
     env_units: Dict[str, str],
     missing_vars: Set[str],
-    global_covs: Dict[Tuple[str, str], float],
+    gradients: Dict[str, Dict[str, float]],
+    covariance: Optional[CovarianceModel],
+    constant_sources: Dict[str, str],
     issue_mgr: IssueManager,
 ) -> Dict[str, Any]:
     name = str(spec.get("name") or spec.get("symbol") or "间接测量量")
@@ -947,24 +955,19 @@ def _analyze_derived(
     local_vals = dict(env_vals)
     local_uncs = dict(env_uncs)
     local_units = dict(env_units)
+    local_gradients = dict(gradients)
     for ck, cv in (spec.get("constants") or {}).items():
+        key = str(ck)
+        local_gradients[key] = {constant_sources[key]: 1.0}
+        local_units[key] = ""
         if isinstance(cv, dict):
-            local_vals[str(ck)] = float(cv["value"])
-            local_uncs[str(ck)] = float(cv.get("uncertainty", 0.0))
+            local_vals[key] = float(cv["value"])
+            local_uncs[key] = float(cv.get("uncertainty", 0.0))
             if cv.get("unit") is not None:
-                local_units[str(ck)] = str(cv.get("unit") or "")
+                local_units[key] = str(cv.get("unit") or "")
         else:
-            local_vals[str(ck)] = float(cv)
-            local_uncs[str(ck)] = 0.0
-
-    # 合并局部协方差表
-    local_covs: Dict[Tuple[str, str], float] = dict(global_covs)
-    raw_local_covs = spec.get("covariances") or {}
-    if isinstance(raw_local_covs, dict):
-        for pair_key, cov_v in raw_local_covs.items():
-            parts = [p.strip() for p in str(pair_key).replace(",", ":").split(":") if p.strip()]
-            if len(parts) == 2:
-                local_covs[(parts[0], parts[1])] = float(cov_v)
+            local_vals[key] = float(cv)
+            local_uncs[key] = 0.0
 
     missing_deps = sorted(v for v in req_vars if v in missing_vars or v not in local_vals)
     if missing_deps:
@@ -1109,7 +1112,7 @@ def _analyze_derived(
     var_sq_terms: List[Tuple[str, float, float, float]] = []
     sum_sq = 0.0
     for v in sorted(req_vars):
-        u_v = float(local_uncs.get(v, 0.0))
+        u_v = local_uncs.get(v)
         x0 = local_vals[v]
         h = max(1e-6 * abs(x0), 1e-9)
         env_hi = dict(local_vals)
@@ -1117,7 +1120,9 @@ def _analyze_derived(
         env_hi[v] = x0 + h
         env_lo[v] = x0 - h
         try:
-            df_dx = (_safe_eval_expr(expr, env_hi) - _safe_eval_expr(expr, env_lo)) / (2.0 * h)
+            df_dx = (_safe_eval_expr(expr, env_hi) - _safe_eval_expr(expr, env_lo)) / (env_hi[v] - env_lo[v])
+            if not math.isfinite(df_dx):
+                raise ValueError("偏导数不是有限数值")
         except (ZeroDivisionError, ValueError, OverflowError) as exc:
             msg = f"计算 {symbol} 对 {v} 的偏导数失败 ({exc})"
             issue_mgr.add(
@@ -1141,34 +1146,47 @@ def _analyze_derived(
                 "diagnostics": diags + [msg],
             }
         partials[v] = df_dx
-        if u_v > 0.0:
+        if u_v is not None and u_v > 0.0:
             comp = abs(df_dx) * u_v
             sum_sq += comp * comp
             var_sq_terms.append((v, df_dx, u_v, comp))
 
-    # 累加协方差交叉项: 2 * (∂f/∂x_i)(∂f/∂x_j) * cov(x_i, x_j)
+    gradient_terms: Dict[str, List[float]] = {}
+    for variable, partial in partials.items():
+        for source, sensitivity in local_gradients[variable].items():
+            gradient_terms.setdefault(source, []).append(partial * sensitivity)
+    gradient = {source: math.fsum(terms) for source, terms in gradient_terms.items()}
     cov_terms: List[Dict[str, Any]] = []
-    cov_sum = 0.0
     req_sorted = sorted(req_vars)
-    for i in range(len(req_sorted)):
-        vi = req_sorted[i]
-        for j in range(i + 1, len(req_sorted)):
-            vj = req_sorted[j]
-            cov_ij = _lookup_cov(local_covs, vi, vj)
-            if abs(cov_ij) > 0.0:
-                term = 2.0 * partials[vi] * partials[vj] * cov_ij
-                cov_sum += term
-                cov_terms.append({"vars": [vi, vj], "cov": cov_ij, "variance_term": term})
+    unknown = [var for var in req_sorted if local_uncs.get(var) is None]
+    u_c = None
+    if covariance is not None and not unknown:
+        try:
+            u_c = covariance.standard(gradient)
+            for i, left in enumerate(req_sorted):
+                for right in req_sorted[i + 1:]:
+                    cov = math.fsum(covariance.cross_terms(local_gradients[left], local_gradients[right]))
+                    if cov:
+                        cov_terms.append({"vars": [left, right], "cov": cov,
+                                          "variance_term": 2 * partials[left] * partials[right] * cov})
+        except (ValueError, OverflowError) as exc:
+            u_c = None
+            diags.append(str(exc))
+            issue_mgr.add(stage="derived", code="INVALID_PROPAGATION", severity=SEVERITY_BLOCKER,
+                          title=f"{symbol} 的不确定度传播失败", message=str(exc), source_reference=f"derived:{symbol}")
+    elif unknown:
+        msg = f"{symbol} 的输入量 {', '.join(unknown)} 缺少不确定度依据"
+        diags.append(msg)
+        issue_mgr.add(stage="derived", code="UNCERTAINTY_DEPENDENCY", severity=SEVERITY_BLOCKER,
+                      title=f"{symbol} 的不确定度待补充", message=msg, source_reference=f"derived:{symbol}")
+    rel_u = u_c / abs(val) if u_c is not None and abs(val) > 1e-15 else None
+    fmt = format_value_with_uncertainty(val, u_c) if u_c is not None else {
+        "value_str": f"{val:.10g}", "unc_str": None, "decimals": None, "formatted": f"{val:.10g}",
+    }
 
-    total_var = max(0.0, sum_sq + cov_sum)
-    u_c = math.sqrt(total_var)
-    rel_u = (u_c / abs(val)) if abs(val) > 1e-15 else None
-    fmt = format_value_with_uncertainty(val, u_c)
-
-    denom_var = total_var if total_var > 1e-30 else (sum_sq if sum_sq > 1e-30 else 0.0)
     contributions = []
     for v, df_dx, u_v, comp in sorted(var_sq_terms, key=lambda t: t[3], reverse=True):
-        share = (comp * comp / denom_var) if denom_var > 0.0 else 0.0
+        share = comp * comp / sum_sq if u_c is not None and not cov_terms and sum_sq else None
         contributions.append({
             "var": v,
             "partial_deriv": df_dx,
@@ -1176,7 +1194,7 @@ def _analyze_derived(
             "input_unc": u_v,
             "input_unit": local_units.get(v, ""),
             "component_unc": comp,
-            "variance_share": round(share, 4),
+            "variance_share": round(share, 4) if share is not None else None,
         })
 
     ref_val = _parse_optional_float(spec.get("reference_value"))
@@ -1187,7 +1205,7 @@ def _analyze_derived(
         "symbol": symbol,
         "unit": unit,
         "expr": expr,
-        "status": "warning" if non_phys_msg else "ok",
+        "status": "incomplete_uncertainty" if u_c is None else ("warning" if non_phys_msg else "ok"),
         "value": val,
         "u_c": u_c,
         "rel_uncertainty": rel_u,
@@ -1205,10 +1223,12 @@ def _analyze_derived(
                 v: {"value": local_vals[v], "unc": local_uncs.get(v, 0.0), "unit": local_units.get(v, "")}
                 for v in req_sorted
             },
-            "propagation_method": "numerical_central_difference_quadrature",
-            "independence_assumed": len(cov_terms) == 0,
+            "propagation_method": "central_difference_chain_rule_covariance",
+            "sensitivity_by_source": gradient,
+            "independence_assumed": not cov_terms if u_c is not None else None,
             "independence_note": (
-                "已计入输入量协方差交叉项" if cov_terms else "默认假设各输入量统计独立（协方差为 0）"
+                "不确定度待补充或协方差校验未通过" if u_c is None else
+                ("已计入输入量协方差交叉项" if cov_terms else "未声明的基础输入协方差按零处理")
             ),
             "covariance_terms": cov_terms,
         },
@@ -1296,36 +1316,36 @@ def analyze_experiment(
     ocr_records = _collect_ocr_provenance(spec, issue_mgr)
 
     env_vals: Dict[str, float] = {}
-    env_uncs: Dict[str, float] = {}
+    env_uncs: Dict[str, Optional[float]] = {}
     env_units: Dict[str, str] = {}
     missing_vars: Set[str] = set()
-    global_covs: Dict[Tuple[str, str], float] = {}
+    covariance = CovarianceModel()
+    base_names: Dict[str, str] = {}
+    fitted_pairs = []
 
-    raw_global_covs = spec.get("covariances") or {}
-    if isinstance(raw_global_covs, dict):
-        for pair_key, cov_v in raw_global_covs.items():
-            parts = [p.strip() for p in str(pair_key).replace(",", ":").split(":") if p.strip()]
-            if len(parts) == 2:
-                global_covs[(parts[0], parts[1])] = float(cov_v)
+    def add_input(name: str, value: float, uncertainty: Optional[float], unit: str, scale: float = 1.0):
+        env_vals[name] = value
+        env_uncs[name] = uncertainty
+        env_units[name] = unit
+        base_names[name] = name
+        covariance.sources[name] = UncertaintySource(uncertainty, unit, scale)
 
     for ck, cv in (spec.get("constants") or {}).items():
         if isinstance(cv, dict):
             val_c = float(cv["value"])
             unc_c = float(cv.get("uncertainty", 0.0))
             u_c_str = str(cv.get("unit") or "")
+            scale = 1.0
             if auto_convert_si and u_c_str:
                 sp_u = parse_unit(u_c_str)
                 if sp_u is not None and not sp_u.is_si:
-                    val_c *= sp_u.scale_to_si
-                    unc_c *= sp_u.scale_to_si
+                    scale = sp_u.scale_to_si
+                    val_c *= scale
+                    unc_c *= scale
                     u_c_str = sp_u.si_symbol or u_c_str
-            env_vals[str(ck)] = val_c
-            env_uncs[str(ck)] = unc_c
-            env_units[str(ck)] = u_c_str
+            add_input(str(ck), val_c, unc_c, u_c_str, scale)
         else:
-            env_vals[str(ck)] = float(cv)
-            env_uncs[str(ck)] = 0.0
-            env_units[str(ck)] = ""
+            add_input(str(ck), float(cv), 0.0, "")
 
     measurements_out: List[Dict[str, Any]] = []
     for m_spec in (spec.get("measurements") or []):
@@ -1340,9 +1360,8 @@ def analyze_experiment(
         if m_res["status"] == "MISSING" or m_res["mean"] is None:
             missing_vars.add(sym)
         else:
-            env_vals[sym] = float(m_res["mean"])
-            env_uncs[sym] = float(m_res["u_c"] or 0.0)
-            env_units[sym] = str(m_res.get("unit") or "")
+            scale = m_res["provenance"]["unit_conversion"]["scale_factor"]
+            add_input(sym, float(m_res["mean"]), m_res["u_c"], str(m_res.get("unit") or ""), scale)
 
     fits_out: List[Dict[str, Any]] = []
     for f_idx, f_spec in enumerate(spec.get("fits") or [], 1):
@@ -1350,8 +1369,9 @@ def analyze_experiment(
         fits_out.append(f_res)
         alias_prefix = str(f_spec.get("alias") or (f"fit{f_idx}" if len(spec.get("fits") or []) > 1 else "fit"))
         if f_res["status"] in ("MISSING", "ERROR"):
-            missing_vars.add(f"{alias_prefix}_slope")
-            missing_vars.add("slope")
+            missing_vars.update({f"{alias_prefix}_slope", f"{alias_prefix}_intercept"})
+            if f_idx == 1:
+                missing_vars.update({"slope", "intercept"})
         else:
             s_val = float(f_res["slope"])
             s_err = float(f_res["slope_err"] or 0.0)
@@ -1361,34 +1381,64 @@ def analyze_experiment(
             i_unit = str(f_res.get("intercept_unit") or "")
             cov_si = float(f_res.get("cov_slope_intercept") or 0.0)
 
-            env_vals[f"{alias_prefix}_slope"] = s_val
-            env_uncs[f"{alias_prefix}_slope"] = s_err
-            env_units[f"{alias_prefix}_slope"] = s_unit
-            env_vals[f"{alias_prefix}_intercept"] = i_val
-            env_uncs[f"{alias_prefix}_intercept"] = i_err
-            env_units[f"{alias_prefix}_intercept"] = i_unit
-            if cov_si != 0.0:
-                global_covs[(f"{alias_prefix}_slope", f"{alias_prefix}_intercept")] = cov_si
+            slope_key, intercept_key = f"{alias_prefix}_slope", f"{alias_prefix}_intercept"
+            orig_x, eff_x = parse_unit(f_res["orig_x_unit"]), parse_unit(f_res["x_unit"])
+            orig_y, eff_y = parse_unit(f_res["orig_y_unit"]), parse_unit(f_res["y_unit"])
+            x_scale = orig_x.scale_to_si / eff_x.scale_to_si if orig_x and eff_x else 1.0
+            y_scale = orig_y.scale_to_si / eff_y.scale_to_si if orig_y and eff_y else 1.0
+            add_input(slope_key, s_val, s_err, s_unit, y_scale / x_scale)
+            add_input(intercept_key, i_val, i_err, i_unit, y_scale)
+            fitted_pairs.append((slope_key, intercept_key, cov_si))
 
             if f_idx == 1:
-                env_vals.setdefault("slope", s_val)
-                env_uncs.setdefault("slope", s_err)
-                env_units.setdefault("slope", s_unit)
-                env_vals.setdefault("intercept", i_val)
-                env_uncs.setdefault("intercept", i_err)
-                env_units.setdefault("intercept", i_unit)
-                if cov_si != 0.0:
-                    global_covs.setdefault(("slope", "intercept"), cov_si)
+                for alias, key in (("slope", slope_key), ("intercept", intercept_key)):
+                    if alias not in env_vals:
+                        env_vals[alias] = env_vals[key]
+                        env_uncs[alias] = env_uncs[key]
+                        env_units[alias] = env_units[key]
+                        base_names[alias] = key
+
+    derived_specs = spec.get("derived") or []
+    local_sources = []
+    for index, node in enumerate(derived_specs, 1):
+        names = {}
+        for name, value in (node.get("constants") or {}).items():
+            key = f"derived[{index}].{name}"
+            names[name] = key
+            covariance.sources[key] = UncertaintySource(
+                float(value.get("uncertainty", 0.0)) if isinstance(value, dict) else 0.0,
+                str(value.get("unit") or "") if isinstance(value, dict) else "",
+            )
+        local_sources.append(names)
+    valid_covariance = covariance
+    try:
+        for a, b, cov in fitted_pairs:
+            covariance.set_pair(a, b, cov)
+        covariance.add_declared(spec.get("covariances") or {}, base_names)
+        for node, names in zip(derived_specs, local_sources):
+            covariance.add_declared(node.get("covariances") or {}, {**base_names, **names})
+        covariance.validate()
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        valid_covariance = None
+        issue_mgr.add(
+            stage="derived", code="INVALID_COVARIANCE", severity=SEVERITY_BLOCKER,
+            title="协方差模型不合法", message=str(exc),
+            suggested_action="核对单位、协方差矩阵和各基础输入的标准不确定度。",
+            source_reference="covariances",
+        )
 
     derived_out: List[Dict[str, Any]] = []
-    for d_spec in (spec.get("derived") or []):
+    gradients = {name: {key: 1.0} for name, key in base_names.items()}
+    for d_spec, names in zip(derived_specs, local_sources):
         d_res = _analyze_derived(
             d_spec,
             env_vals=env_vals,
             env_uncs=env_uncs,
             env_units=env_units,
             missing_vars=missing_vars,
-            global_covs=global_covs,
+            gradients=gradients,
+            covariance=valid_covariance,
+            constant_sources=names,
             issue_mgr=issue_mgr,
         )
         derived_out.append(d_res)
@@ -1397,8 +1447,9 @@ def analyze_experiment(
             missing_vars.add(sym)
         else:
             env_vals[sym] = float(d_res["value"])
-            env_uncs[sym] = float(d_res["u_c"] or 0.0)
+            env_uncs[sym] = d_res["u_c"]
             env_units[sym] = str(d_res.get("unit") or "")
+            gradients[sym] = d_res["provenance"]["sensitivity_by_source"]
 
     all_diags: List[str] = []
     missing_items: List[str] = []
@@ -1425,6 +1476,7 @@ def analyze_experiment(
     summary: Dict[str, Any] = {
         "title": title,
         "spec_hash": compute_spec_hash(spec),
+        "uncertainty_model_version": UNCERTAINTY_MODEL_VERSION,
         "status": overall_status,
         "can_render": issue_mgr.can_render(),
         "missing_items": missing_items,

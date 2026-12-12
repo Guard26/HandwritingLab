@@ -53,7 +53,7 @@ def test_exp_simple_single_measurement():
     assert m["status"] == "ok"
     assert m["n_used"] == 1
     assert abs(m["mean"] - 0.502) < 1e-12
-    assert m["u_a"] == 0.0
+    assert m["u_a"] is None
     assert abs(m["u_b"] - expected_ub) < 1e-12
     assert abs(m["u_c"] - expected_ub) < 1e-12
 

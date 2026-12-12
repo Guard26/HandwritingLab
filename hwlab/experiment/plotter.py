@@ -241,13 +241,13 @@ def plot_experiment_assets(
                 f"{m['name']} ({m['symbol']}){tag}",
                 m.get("unit") or "-",
                 str(m.get("n_used", m.get("n_valid", 0))),
-                f"{m['value_str']} ± {m['unc_str']}",
-                f"{m['u_a']:.4g} / {m['u_b']:.4g}",
+                f"{m['value_str']} ± {m['unc_str']}" if m.get("u_c") is not None else f"{m['value_str']}（不确定度待补充）",
+                " / ".join(f"{m[key]:.4g}" if m.get(key) is not None else "未评估" for key in ("u_a", "u_b")),
                 rel_s,
             ])
 
     for d in (summary.get("derived") or []):
-        if d.get("status") == "MISSING":
+        if d.get("status") in ("MISSING", "ERROR"):
             has_missing = True
             rows.append([f"{d['name']} ({d['symbol']})", d.get("unit", "-"), "-", "MISSING", "合成传递", "MISSING"])
         else:
@@ -256,7 +256,7 @@ def plot_experiment_assets(
                 f"{d['name']} ({d['symbol']})",
                 d.get("unit") or "-",
                 "-",
-                f"{d['value_str']} ± {d['unc_str']}",
+                f"{d['value_str']} ± {d['unc_str']}" if d.get("u_c") is not None else f"{d['value_str']}（不确定度待补充）",
                 "误差传递合成",
                 rel_s,
             ])

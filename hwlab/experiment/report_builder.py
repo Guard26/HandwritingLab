@@ -5,7 +5,7 @@
 1. generate_report_draft():
    直接读取确定性的 `analysis_summary.json` 生成精简 Markdown（附不可见 `<!-- hwlab:val ... -->` 溯源锚点）：
    - 精简 1–3 部分；4–7 部分严格呈现代入数值、不确定度合成占比与图表贴图位；
-   - 如实写明异常值处理方式（默认保留全样本 vs 已按确认剔除）及未提供仪器误差时 `u_B=0` 说明；
+   - 如实写明异常值处理方式、未知的不确定度和课程明确忽略的 B 类分量；
    - 严禁脑补：任何 `MISSING` 数据显式插入 `【数据缺失待补充：...】` 并阻止误交付。
 2. validate_report():
    在渲染手写 PDF 前执行结构化一致性和质量审计（返回向后兼容字段 + 统一 IssueManager 输出）：
@@ -33,6 +33,7 @@ from hwlab.experiment.issues import (
     IssueManager,
 )
 from hwlab.experiment.units import dimensions_compatible, parse_unit
+from hwlab.experiment.uncertainty import UNCERTAINTY_MODEL_VERSION
 from hwlab.glyph.pool import GlyphPool
 
 
@@ -109,10 +110,20 @@ def generate_report_draft(
                         )
                 part_note = f"（存在 {len(m['missing_indices'])} 处缺测）" if m.get("missing_indices") else ""
                 unit_tex = f"\\text{{ {unit}}}" if unit else ""
+                if m.get("u_c") is None:
+                    reason = "缺少可用分量" if m.get("u_b") is not None else "缺少仪器误差或分度值"
+                    lines.append(
+                        f"- **{m['name']} ${sym}$**：均值 ${m['mean']:.10g}{unit_tex}$。"
+                        f"【不确定度待补充：{reason}】。{out_note}{part_note}"
+                    )
+                    continue
+                type_a = f"$u_A={m['u_a']:.4g}$" if m.get("u_a") is not None else "单次读数，A 类无法由样本估计"
+                source = (m.get("provenance") or {}).get("inst_source", "")
+                inst_note = f"（{source}）" if "明确忽略" in source else ""
                 lines.append(
                     f"- **{m['name']} ${sym}$**：有效测量 $n={m['n_used']}$ 次，"
                     f"均值与不确定度为 ${sym} = {m['formatted']}{unit_tex}$"
-                    f"（$u_A={m['u_a']:.4g}$，$u_B={m['u_b']:.4g}$，$u_c={m['u_c']:.4g}$）。{out_note}{part_note}"
+                    f"（{type_a}，$u_B={m['u_b']:.4g}$，$u_c={m['u_c']:.4g}$）。{inst_note}{out_note}{part_note}"
                 )
                 lines.append(
                     f"<!-- hwlab:val symbol=\"{_safe_html_attr(sym)}\" value={m['mean']:.10g} "
@@ -147,11 +158,18 @@ def generate_report_draft(
                 deps = "、".join(d.get("missing_dependencies") or [])
                 detail = f"缺少依赖量 {deps}" if deps else "计算或量纲检查异常"
                 lines.append(f"- **{d['name']} ${sym}$**：【数据缺失待补充：{detail}（{st}）】")
+            elif d.get("u_c") is None:
+                unit_tex = f"\\text{{ {unit}}}" if unit else ""
+                lines.append(
+                    f"- **{d['name']} ${sym}$**：公式 `{d['expr']}` 给出名义值 ${d['value']:.10g}{unit_tex}$。"
+                    "【不确定度待补充：检查输入依据与协方差】。"
+                )
             else:
                 rel_s = f"{d['rel_uncertainty']*100:.2f}%" if d.get("rel_uncertainty") is not None else "-"
                 contrib_s = "，".join(
                     f"${c['var']}$ 贡献 {c['variance_share']*100:.1f}%"
                     for c in (d.get("contributions") or [])[:3]
+                    if c.get("variance_share") is not None
                 )
                 unit_tex = f"\\text{{ {unit}}}" if unit else ""
                 lines.append(f"- 计算公式：`{d['expr']}`")
@@ -164,6 +182,8 @@ def generate_report_draft(
                 )
                 if contrib_s:
                     lines.append(f"- 不确定度来源占比：{contrib_s}。")
+                elif (d.get("provenance") or {}).get("covariance_terms"):
+                    lines.append("- 合成方差已计入相关输入的协方差交叉项。")
                 if d.get("relative_error_vs_ref") is not None:
                     lines.append(
                         f"- 与参考值 ${d['reference_value']}$ 相比，相对偏差为 ${abs(d['relative_error_vs_ref'])*100:.2f}\\%$。"
@@ -179,8 +199,8 @@ def generate_report_draft(
     else:
         top_errs = []
         for d in summary.get("derived") or []:
-            if d.get("contributions"):
-                c0 = d["contributions"][0]
+            c0 = next((c for c in d.get("contributions") or [] if c.get("variance_share") is not None), None)
+            if c0 is not None:
                 top_errs.append(f"{d['symbol']} 的最主要误差源为 {c0['var']}（方差贡献 {c0['variance_share']*100:.1f}%）")
         hint = "；".join(top_errs) if top_errs else "结合主要误差贡献分量分析物理原因与操作改进措施"
         lines.append(f"- **误差分析与改进**：{hint}。")
@@ -460,6 +480,13 @@ def validate_report(
             )
         else:
             loaded_summary = json.loads(sp.read_text(encoding="utf-8-sig"))
+            if loaded_summary.get("spec_hash") and loaded_summary.get("uncertainty_model_version") != UNCERTAINTY_MODEL_VERSION:
+                _add_err("OUTDATED_UNCERTAINTY_MODEL", "分析摘要需要重新计算",
+                         "计算模型已更新，请重新分析并核对报告，再重新定稿。")
+            if any(item.get("status") == "incomplete_uncertainty"
+                   for key in ("measurements", "derived") for item in loaded_summary.get(key, [])):
+                _add_err("INCOMPLETE_UNCERTAINTY", "分析结果缺少不确定度依据",
+                         "请补充已测得的仪器依据或明确课程约定，然后重新分析。")
             # 若草稿中带有 meta spec_hash 锚点，校验是否与当前 summary 一致
             meta_claims = claims.get("__meta_spec_hash__") or []
             if meta_claims and loaded_summary.get("spec_hash"):

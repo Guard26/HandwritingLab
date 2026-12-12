@@ -96,8 +96,7 @@ def test_wf_poly2_dof_and_weighted_linear_no_downgrade():
     assert any(i["code"] == "WEIGHTED_FIT_MISSING_ERRORS" and i["severity"] == "blocker" for i in s_w_bad["issues"])
 
 
-def test_wf_instrument_error_default_zero_and_strict_mode():
-    # 按用户明确要求：未给仪器误差/分度值时 u_B 默认为 0，仅发 Suggestion 提醒，不阻断！
+def test_wf_instrument_error_missing_and_strict_mode():
     s_default = analyze_experiment(
         {
             "title": "单次测量未给仪器误差",
@@ -105,12 +104,11 @@ def test_wf_instrument_error_default_zero_and_strict_mode():
         }
     )
     m = s_default["measurements"][0]
-    assert m["u_b"] == 0.0 and m["u_c"] == 0.0
-    assert s_default["can_render"] is True
-    assert any(i["code"] == "INSTRUMENT_ERROR_DEFAULT_ZERO" and i["severity"] == "suggestion" for i in s_default["issues"])
-    assert "多次测量" in s_default["issues"][0]["message"]
+    assert m["u_b"] is None and m["u_c"] is None
+    assert s_default["can_render"] is False
+    assert any(i["code"] == "INSTRUMENT_ERROR_MISSING" and i["severity"] == "confirmation" for i in s_default["issues"])
 
-    # 显式开启 require_instrument_error=True 时升级为 Confirmation 阻塞等待用户确认
+    # 严格模式仍要求提供仪器依据。
     s_strict = analyze_experiment(
         {
             "title": "严格模式要求仪器误差",
