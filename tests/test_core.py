@@ -130,11 +130,11 @@ def test_paper_blank_a4_dynamic():
     assert page.shape == (cfg.page_size[1], cfg.page_size[0], 3)
 
 
-def test_ai_only_variant_budget_and_deck_shuffle():
+def test_ai_only_variant_budget_and_deck_shuffle(synthetic_glyph_profile):
     from hwlab.config import ProfileConfig
     from hwlab.glyph.pool import GlyphPool
 
-    profile = ProfileConfig.load()
+    profile = ProfileConfig.load(synthetic_glyph_profile)
     profile.model.hanzi_mode = "ai_only"
     profile.model.min_variants = 1
     profile.model.max_variants = 5
@@ -506,12 +506,12 @@ def test_deform_conv_bf16_safe_guard():
     assert torch.allclose(y_fp32, y_bf16.float(), atol=5e-2)
 
 
-def test_cpu_hybrid_auto_cuts_ai_tasks():
+def test_cpu_hybrid_auto_cuts_ai_tasks(synthetic_glyph_profile):
     from hwlab.config import ModelConfig, ProfileConfig
     from hwlab.glyph.pool import GlyphPool
     from hwlab.hardware import build_profile_from_specs
 
-    profile = ProfileConfig.load()
+    profile = ProfileConfig.load(synthetic_glyph_profile)
     sample_text = list("实验测量电流电压磁场光学干涉衍射偏振的是一了在有")
     # 同一文档在 CPU 档 (auto -> hybrid) 需生成的 AI 变体数应远少于 GPU 档 (auto -> ai_only)
     cfg_auto = ModelConfig(hanzi_mode="auto", max_variants=0)

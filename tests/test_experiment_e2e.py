@@ -140,7 +140,7 @@ def test_exp_linear_fit_and_300dpi_plots():
             assert (arr < 240).sum() > 5000  # 非空白图
 
 
-def test_exp_complex_youngs_modulus_full_pipeline_to_pdf():
+def test_exp_complex_youngs_modulus_full_pipeline_to_pdf(synthetic_glyph_profile):
     # 完整大学物理《杨氏模量测量》端到端闭环 -> 渲染可交付多页手写 PDF（免 GPU 快速排版）
     spec = {
         "title": "拉伸法测定钢丝的杨氏模量",
@@ -228,10 +228,8 @@ def test_exp_complex_youngs_modulus_full_pipeline_to_pdf():
 
         # 2) 真实端到端渲染为多页 A4 手写 PDF（用 no_gpu=True + blank_a4 跑通完整排版与图嵌入流水线）
         pdf_p = t / "youngs_handwritten.pdf"
-        profile_path = t / "render_profile.yaml"
-        profile_path.write_text(json.dumps({"paths": {"output_dir": str(t / "output")}}), encoding="utf-8")
         r_res = run_render_markdown(
-            profile_path=str(profile_path),
+            profile_path=synthetic_glyph_profile,
             input_md=str(md_p),
             output_pdf=str(pdf_p),
             paper="blank_a4",
