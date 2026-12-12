@@ -463,7 +463,10 @@ def cmd_exp_analyze(args: argparse.Namespace) -> int:
 
 
 def cmd_exp_plot(args: argparse.Namespace) -> int:
-    res = run_plot_experiment(summary_path=args.summary, out_dir=args.out_dir, profile_path=args.profile)
+    res = run_plot_experiment(
+        summary_path=args.summary, out_dir=args.out_dir, profile_path=args.profile,
+        workspace_dir=args.workspace_dir, state_path=args.state,
+    )
     if args.json:
         _emit_json(res)
     else:
@@ -478,6 +481,8 @@ def cmd_exp_draft(args: argparse.Namespace) -> int:
         figures_dir=args.figures_dir,
         include_sections_1_to_3=not args.only_4_to_7,
         profile_path=args.profile,
+        workspace_dir=args.workspace_dir,
+        state_path=args.state,
     )
     if args.json:
         _emit_json(res)
@@ -823,6 +828,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ep = exp_sub.add_parser("plot", help="根据 analysis_summary.json 绘制 300 DPI 中文曲线图与三线表 PNG")
     p_ep.add_argument("summary", type=str)
     p_ep.add_argument("--out-dir", type=str, default=None)
+    p_ep.add_argument("--workspace-dir")
+    p_ep.add_argument("--state")
     p_ep.add_argument("--profile", type=str, default=None)
     p_ep.add_argument("--json", action="store_true")
     p_ep.set_defaults(func=cmd_exp_plot)
@@ -831,6 +838,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ed.add_argument("summary", type=str)
     p_ed.add_argument("-o", "--output", type=str, default=None)
     p_ed.add_argument("--figures-dir", type=str, default=None)
+    p_ed.add_argument("--workspace-dir")
+    p_ed.add_argument("--state")
     p_ed.add_argument("--only-4-to-7", action="store_true")
     p_ed.add_argument("--profile", type=str, default=None)
     p_ed.add_argument("--json", action="store_true")

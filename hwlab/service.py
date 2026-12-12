@@ -2290,6 +2290,44 @@ def run_export_output(
 
 # ===================== 确定性物理实验引擎 (Experiment Engine) 统一服务入口 =====================
 
+def _experiment_root(
+    profile: ProfileConfig,
+    workspace_dir: Optional[str],
+    anchor: Optional[str],
+    *paths: Optional[str],
+) -> Path:
+    resolved = [Path(path).expanduser().resolve() for path in (anchor, *paths) if path]
+    explicit = Path(workspace_dir).expanduser().resolve() if workspace_dir else None
+    candidates = ([explicit] if explicit else []) + resolved
+    claimed = {wid for path in candidates if (wid := _resolve_workspace_for_path(profile, path))}
+    if len(claimed) > 1:
+        raise ValueError("实验参数指向不同工作区")
+    root = explicit
+    if claimed:
+        _, workspace = _resolve_active_workspace(profile, workspace_id=claimed.pop())
+        registered = Path(workspace["workspace_dir"]).resolve()
+        if explicit and explicit != registered:
+            raise ValueError("指定实验目录与已注册工作区不一致")
+        root = registered
+    if root is None and anchor:
+        root = Path(anchor).expanduser().resolve().parent
+    if root is not None and any(not path.is_relative_to(root) for path in resolved):
+        raise ValueError("实验输入或输出路径不属于同一工作区")
+    return root if root is not None else profile.paths.output_dir
+
+
+def _workflow_for_summary(state: Path, summary_path: str):
+    from hwlab.experiment import ExperimentWorkflow
+
+    if not state.is_file():
+        return None
+    workflow = ExperimentWorkflow.load_or_create(state)
+    current = (workflow.artifacts.get("summary") or {}).get("path")
+    if not current or Path(current).resolve() != Path(summary_path).resolve():
+        raise ValueError("分析摘要与该实验的状态记录不一致，请先重新分析")
+    return workflow
+
+
 def run_analyze_experiment(
     spec: Optional[Dict[str, Any]] = None,
     spec_path: Optional[str] = None,
@@ -2305,14 +2343,13 @@ def run_analyze_experiment(
     src = spec if spec is not None else spec_path
     if src is None:
         raise ValueError("必须提供结构化 spec 字典或 spec_path 文件路径")
-    dst = Path(out_json).resolve() if out_json else (
-        (Path(workspace_dir).resolve() / "analysis_summary.json") if workspace_dir else (profile.paths.output_dir / "analysis_summary.json")
-    )
+    root = _experiment_root(profile, workspace_dir, state_path or (spec_path if spec is None else None),
+                            spec_path if spec is None else None, out_json)
+    dst = Path(out_json).resolve() if out_json else root / "analysis_summary.json"
     eff_state: Optional[Path] = Path(state_path).resolve() if state_path else None
-    if eff_state is None and workspace_dir:
-        eff_state = Path(workspace_dir).resolve() / "experiment_state.json"
-    elif eff_state is None and (dst.parent / "experiment_state.json").exists():
-        eff_state = dst.parent / "experiment_state.json"
+    if eff_state is None and (workspace_dir or _resolve_workspace_for_path(profile, root)
+                              or (root / "experiment_state.json").is_file()):
+        eff_state = root / "experiment_state.json"
 
     if eff_state is not None:
         loaded = load_experiment_spec(src)
@@ -2326,19 +2363,27 @@ def run_plot_experiment(
     summary_path: Optional[str] = None,
     out_dir: Optional[str] = None,
     profile_path: Optional[str] = None,
+    workspace_dir: Optional[str] = None,
+    state_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """根据 analysis_summary.json 绘制 300 DPI 中文曲线图与标准学术三线表 PNG。"""
     from hwlab.experiment import plot_experiment_assets
 
     profile = ProfileConfig.load(profile_path)
+    root = _experiment_root(profile, workspace_dir, state_path or summary_path, summary_path, out_dir)
     src = summary if summary is not None else summary_path
     if src is None:
-        default_sum = profile.paths.output_dir / "analysis_summary.json"
+        default_sum = root / "analysis_summary.json"
         if default_sum.exists():
             src = str(default_sum)
         else:
             raise ValueError("必须提供 summary 或 summary_path（未找到默认 analysis_summary.json）")
-    dst = Path(out_dir).resolve() if out_dir else (profile.paths.output_dir / "figures")
+    dst = Path(out_dir).resolve() if out_dir else root / "figures"
+    if isinstance(src, str):
+        state = Path(state_path).resolve() if state_path else root / "experiment_state.json"
+        workflow = _workflow_for_summary(state, src)
+        if workflow is not None:
+            return workflow.run_plots(out_dir=dst)
     return plot_experiment_assets(src, out_dir=dst)
 
 
@@ -2351,14 +2396,16 @@ def run_generate_report_draft(
     include_sections_1_to_3: bool = True,
     state_path: Optional[str] = None,
     profile_path: Optional[str] = None,
+    workspace_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """基于唯一数值真理源生成结构化、数值可追溯的 Markdown 报告草稿（缺测项标记待补充）。"""
-    from hwlab.experiment import ExperimentWorkflow, generate_report_draft
+    from hwlab.experiment import generate_report_draft
 
     profile = ProfileConfig.load(profile_path)
+    root = _experiment_root(profile, workspace_dir, state_path or summary_path, summary_path, out_md, figures_dir)
     src = summary if summary is not None else summary_path
     if src is None:
-        default_sum = profile.paths.output_dir / "analysis_summary.json"
+        default_sum = root / "analysis_summary.json"
         if not default_sum.exists():
             raise ValueError("必须提供 summary 或 summary_path")
         src = str(default_sum)
@@ -2370,12 +2417,10 @@ def run_generate_report_draft(
             for p in sorted(fd.glob("*.png")):
                 figs.append({"name": p.name, "path": str(p), "caption": p.stem})
 
-    dst_md = Path(out_md).resolve() if out_md else (profile.paths.output_dir / "experiment_report_draft.md")
-    eff_state: Optional[Path] = Path(state_path).resolve() if state_path else None
-    if eff_state is None and (dst_md.parent / "experiment_state.json").exists():
-        eff_state = dst_md.parent / "experiment_state.json"
-    if eff_state is not None and eff_state.exists() and summary is None:
-        wf = ExperimentWorkflow.load_or_create(eff_state)
+    dst_md = Path(out_md).resolve() if out_md else root / "experiment_report_draft.md"
+    eff_state = Path(state_path).resolve() if state_path else root / "experiment_state.json"
+    wf = _workflow_for_summary(eff_state, src) if isinstance(src, str) else None
+    if wf is not None:
         return wf.build_draft(
             out_md=dst_md,
             figures=figs if figures_dir else None,

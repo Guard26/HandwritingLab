@@ -356,6 +356,8 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 "summary": {"type": "object"},
                 "summary_path": {"type": "string"},
                 "out_dir": {"type": "string"},
+                "workspace_dir": {"type": "string"},
+                "state_path": {"type": "string"},
                 "profile": {"type": "string"},
             },
         },
@@ -370,6 +372,8 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 "summary_path": {"type": "string"},
                 "out_md": {"type": "string"},
                 "figures_dir": {"type": "string"},
+                "workspace_dir": {"type": "string"},
+                "state_path": {"type": "string"},
                 "experiment_meta": {"type": "object"},
                 "include_sections_1_to_3": {"type": "boolean"},
                 "profile": {"type": "string"},
@@ -930,6 +934,8 @@ def _execute_tool(
             summary_path=a.get("summary_path"),
             out_dir=a.get("out_dir"),
             profile_path=a.get("profile"),
+            workspace_dir=a.get("workspace_dir"),
+            state_path=a.get("state_path"),
         )
     if name == "hwlab_generate_report":
         return run_generate_report_draft(
@@ -939,6 +945,7 @@ def _execute_tool(
             figures_dir=a.get("figures_dir"),
             experiment_meta=a.get("experiment_meta"),
             include_sections_1_to_3=bool(a.get("include_sections_1_to_3", True)),
+            workspace_dir=a.get("workspace_dir"),
             state_path=a.get("state_path"),
             profile_path=a.get("profile"),
         )
