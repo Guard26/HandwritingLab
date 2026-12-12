@@ -120,10 +120,16 @@ export const App: React.FC = () => {
   };
 
   const stateRequest = useRef(0);
+  const selectedMarkdown = useRef(activeMd);
+  selectedMarkdown.current = activeMd;
   const loadState = useCallback(async () => {
     const request = ++stateRequest.current;
     try {
-      const s = await bridge.callTool<StudioState>('hwlab_app_state', {});
+      let s = await bridge.callTool<StudioState>('hwlab_app_state', {});
+      const selected = selectedMarkdown.current;
+      if (!s.active_workspace_id && /\.md$/i.test(selected) && selected !== s.session.active_md) {
+        s = await bridge.callTool<StudioState>('hwlab_app_state', { md_path: selected });
+      }
       if (request !== stateRequest.current) return;
       if (editorDirtyRef.current && lastLoadedWsId.current !== s.active_workspace_id) return;
       setState(s);
@@ -134,7 +140,7 @@ export const App: React.FC = () => {
       } else {
         setActiveMd((prev) => {
           if (!prev) return s.session.active_md || '';
-          if (s.session.active_md && s.session.active_md !== prev && !editorDirtyRef.current) {
+          if (s.active_workspace_id && s.session.active_md && s.session.active_md !== prev && !editorDirtyRef.current) {
             return s.session.active_md;
           }
           return prev;
@@ -145,6 +151,10 @@ export const App: React.FC = () => {
       notify(e.message || '初始化状态失败', 'err');
     }
   }, [notify]);
+
+  useEffect(() => {
+    if (/\.md$/i.test(activeMd) && !lastLoadedWsId.current) void loadState();
+  }, [activeMd, loadState]);
 
   const handleSwitchWorkspace = useCallback(
     async (wsId: string) => {

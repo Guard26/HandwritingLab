@@ -1031,6 +1031,9 @@ export const RenderTab: React.FC<Props> = ({
                     </div>
                   )}
                   <div>如需调整附件，请回到「配置与材料」，修改后重新定稿。</div>
+                  {!!state.pending_materials_count && (
+                    <div>还有 {state.pending_materials_count} 份材料尚未绑定。要附在本报告，请先到「配置与材料」绑定。</div>
+                  )}
                 </div>
               )}
 

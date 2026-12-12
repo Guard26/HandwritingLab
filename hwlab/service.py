@@ -545,12 +545,7 @@ def run_render_markdown(
     if eff_state_p and not eff_state_p.is_file():
         raise ValueError("正式渲染需要有效的实验状态文件，请先完成实验分析与审批")
     if eff_state_p is None:
-        candidates = [md_path.parent / "output" / "experiment_state.json"]
-        candidates.extend(parent / "experiment_state.json" for parent in md_path.parents)
-        for cand in candidates:
-            if cand.exists():
-                eff_state_p = cand
-                break
+        eff_state_p = _state_for_markdown(md_path)
 
     eff_sum_p: Optional[Path] = Path(summary_path).resolve() if summary_path else None
     if eff_sum_p is None and (enforce_validation is True or eff_state_p is not None):
@@ -593,7 +588,12 @@ def run_render_markdown(
                 workspace_id=eff_ws_for_gate,
                 explicit_attachments=attachments,
                 fallback_to_active=False,
+                md_path=md_path,
             )
+            if not eff_ws_for_gate and attachments is None and not ws_raw_mats:
+                context = (wf.approval or {}).get("context") or {}
+                ws_atts = context.get("attachments", ws_atts)
+                ws_raw_mats = context.get("raw_material_paths", ws_raw_mats)
             approved_snapshot_path = wf.assert_ready_for_render(
                 require_validation=True,
                 require_approval=True,
@@ -703,6 +703,7 @@ def run_render_markdown(
         **save_info,
         "body_hash": body_hash,
         "approval_hash": wf.approval["approval_hash"] if approved_snapshot_path else None,
+        "state_path": str(eff_state_p) if approved_snapshot_path else None,
         "input_md": str(md_path),
         "paper": paper_cfg.name,
         "stroke_weight": sw,
@@ -873,6 +874,20 @@ def _load_studio_session(profile: ProfileConfig) -> Dict[str, Any]:
     return read_json_safe(_session_file(profile), {})
 
 
+def _document_material_key(md_path: Union[str, Path]) -> str:
+    return os.path.normcase(str(Path(md_path).expanduser().resolve()))
+
+
+def _document_materials(session: Dict[str, Any], md_path: Optional[Union[str, Path]]) -> List[Dict[str, Any]]:
+    return (session.get("materials_by_document") or {}).get(_document_material_key(md_path), []) if md_path else []
+
+
+def _state_for_markdown(markdown: Path) -> Optional[Path]:
+    candidates = [markdown.parent / "output" / "experiment_state.json"]
+    candidates.extend(parent / "experiment_state.json" for parent in markdown.parents)
+    return next((path for path in candidates if path.is_file()), None)
+
+
 def _load_workspace_registry(profile: ProfileConfig) -> Dict[str, Any]:
     reg = read_json_safe(_workspaces_file(profile), {"active_workspace_id": None, "workspaces": {}})
     if not isinstance(reg.get("workspaces"), dict):
@@ -986,11 +1001,12 @@ def _collect_workspace_approval_paths(
     workspace_id: Optional[str] = None,
     explicit_attachments: Optional[Sequence[str]] = None,
     fallback_to_active: bool = False,
+    md_path: Optional[Path] = None,
 ) -> Tuple[List[str], List[str]]:
     ws: Optional[Dict[str, Any]] = None
     if workspace_id or fallback_to_active:
         _, ws = _resolve_active_workspace(profile, workspace_id=workspace_id, strict_explicit=bool(workspace_id))
-    mats = ws.get("materials") if ws is not None else []
+    mats = ws.get("materials") if ws is not None else _document_materials(_load_studio_session(profile), md_path)
     raw_paths: List[str] = []
     att_paths: List[str] = []
     seen_raw: set[str] = set()
@@ -1017,12 +1033,12 @@ def _collect_workspace_approval_paths(
             if not (p.exists() and p.is_file()):
                 continue
             sp = str(p)
-            if ws is not None and sp.lower() not in allowed_att_keys:
+            if (ws is not None or mats) and sp.lower() not in allowed_att_keys:
                 raise PermissionError(f"拒绝未在当前工作区登记或未勾选追加的附件路径: {p.name}")
             if sp not in seen_exp:
                 seen_exp.add(sp)
                 checked_atts.append(sp)
-        if ws and checked_atts != att_paths:
+        if (ws is not None or mats) and checked_atts != att_paths:
             raise ValueError("附件列表与工作区勾选顺序不一致")
         att_paths = checked_atts
     return att_paths, raw_paths
@@ -1039,7 +1055,10 @@ def _save_studio_session(profile: ProfileConfig, render_res: Dict[str, Any], pre
             {
                 "last_md": render_res.get("input_md"),
                 "last_pdf": render_res.get("pdf_path"),
-                "last_preview_dir": str(preview_dir) if preview_dir else cur.get("last_preview_dir"),
+                "last_pdf_hash": render_res.get("body_hash"),
+                "last_approval_hash": render_res.get("approval_hash"),
+                "last_state_path": render_res.get("state_path"),
+                "last_preview_dir": str(preview_dir) if preview_dir else None,
                 "last_layout_boxes": render_res.get("layout_boxes_path"),
                 "last_pages": render_res.get("pages", 0),
                 "last_paper": render_res.get("paper"),
@@ -1240,7 +1259,7 @@ def run_studio_state(
         eff_last_pages = active_ws.get("last_pages", 0)
     else:
         preview_dir = session.get("last_preview_dir")
-        if not preview_dir or not Path(preview_dir).exists():
+        if not session.get("last_md") and (not preview_dir or not Path(preview_dir).exists()):
             cand_dirs = sorted(
                 [d for d in profile.paths.output_dir.glob("*_pages") if d.is_dir() and (d / "page_01.png").exists()],
                 key=lambda x: x.stat().st_mtime,
@@ -1259,8 +1278,11 @@ def run_studio_state(
         recent_mds = _discover_recent_markdowns(profile, extra=[active_md] if active_md else session.get("recent_mds"))
         if not active_md and recent_mds:
             active_md = recent_mds[0]["path"]
-        raw_mats = session.get("materials") or []
+        raw_mats = _document_materials(session, active_md) if active_md else session.get("materials") or []
         eff_last_pdf = session.get("last_pdf")
+        if active_md and session.get("last_md") and _document_material_key(active_md) != _document_material_key(session["last_md"]):
+            eff_last_pdf = None
+            preview_dir = None
         if eff_last_pdf and not Path(eff_last_pdf).is_file():
             eff_last_pdf = None
         eff_last_pages = session.get("last_pages", 0) if eff_last_pdf else 0
@@ -1313,6 +1335,7 @@ def run_studio_state(
 
     return {
         "doctor": doctor,
+        "pending_materials_count": len(session.get("materials") or []) if active_ws is None and active_md else 0,
         "default_export_dir": str(Path(active_ws["workspace_dir"]) / "output" if active_ws else profile.paths.output_dir),
         "papers": _list_available_papers(profile),
         "default_header": profile.default_header,
@@ -1358,6 +1381,7 @@ def run_manage_materials(
     workspace_id: Optional[str] = None,
     ordered_ids: Optional[Sequence[str]] = None,
     profile_path: Optional[str] = None,
+    md_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """按当前实验工作区严格隔离管理实验材料与末尾 PDF 附件顺序。"""
     profile = ProfileConfig.load(profile_path)
@@ -1436,6 +1460,8 @@ def run_manage_materials(
             else:
                 eff_ws_id = None
         if eff_ws_id and eff_ws_id in wss:
+            if action == "bind_pending":
+                raise ValueError("请在注册工作区内重新选择要导入的材料")
             cur_ws = wss[eff_ws_id]
             new_items = _apply_ops(list(cur_ws.get("materials") or []))
             if action != "list":
@@ -1447,9 +1473,27 @@ def run_manage_materials(
     # 无注册工作区时的向后兼容回退
     with file_lock(sf):
         cur = _load_studio_session(profile)
-        new_items = _apply_ops(list(cur.get("materials") or []))
+        report = md_path if md_path is not None else cur.get("last_md")
+        if report:
+            p = Path(report).expanduser().resolve()
+            if not p.is_file() or p.suffix.lower() != ".md":
+                if md_path:
+                    raise ValueError("请先选择一份有效的 Markdown 报告")
+                report = None
+        if action == "bind_pending":
+            if not report:
+                raise ValueError("请先选择要绑定材料的 Markdown 报告")
+            new_items = list(_document_materials(cur, report))
+            seen = {item["path"] for item in new_items}
+            new_items.extend(item for item in cur.pop("materials", []) if item["path"] not in seen)
+        else:
+            current_items = _document_materials(cur, report) if report else cur.get("materials") or []
+            new_items = _apply_ops(list(current_items))
         if action != "list":
-            cur["materials"] = new_items
+            if report:
+                cur.setdefault("materials_by_document", {})[_document_material_key(report)] = new_items
+            else:
+                cur["materials"] = new_items
             atomic_write_json(sf, cur)
         return {"workspace_id": None, "materials": new_items}
 
@@ -2175,8 +2219,16 @@ def run_export_output(
             dst = dst_dir / (pdf_p.stem + "_final.pdf")
 
         raw_candidates: List[str] = []
-        if active_ws is not None:
-            ws_mats = [m for m in (active_ws.get("materials") or []) if m.get("path") and Path(str(m["path"])).exists()]
+        matched_document = (
+            active_ws is None and sess.get("last_pdf") and sess.get("last_md")
+            and pdf_p == Path(sess["last_pdf"]).resolve()
+        )
+        bound_materials = _document_materials(sess, sess["last_md"]) if matched_document else []
+        if bound_materials and sess.get("last_pdf_hash") != sha256_file(pdf_p):
+            raise ValueError("正文已变更，请重新渲染后导出对应报告的附件。")
+        if active_ws is not None or append_material_ids is not None or (bound_materials and append_files is None):
+            materials = active_ws.get("materials") if active_ws is not None else bound_materials
+            ws_mats = [m for m in (materials or []) if m.get("path")]
             allowed_by_id = {
                 str(m.get("id")): str(Path(str(m["path"])).resolve())
                 for m in ws_mats
@@ -2225,23 +2277,35 @@ def run_export_output(
 
         body = None
         merge_paths = valid_appends
-        if active_ws:
+        receipt = active_ws if active_ws is not None else sess
+        state = None
+        if active_ws is not None:
             state = Path(active_ws["workspace_dir"]) / "experiment_state.json"
-            if state.exists() or active_ws.get("last_approval_hash"):
-                from hwlab.experiment import ExperimentWorkflow
+        elif matched_document:
+            state = Path(sess["last_state_path"]) if sess.get("last_state_path") else _state_for_markdown(Path(sess["last_md"]))
+        if state is not None and (state.exists() or receipt.get("last_approval_hash")):
+            from hwlab.experiment import ExperimentWorkflow
 
-                wf = ExperimentWorkflow.load_or_create(state)
-                body = pdf_p.read_bytes()
-                if (str(pdf_p) != active_ws.get("last_pdf")
-                        or sha256_bytes(body) != active_ws.get("last_pdf_hash")
-                        or not wf.approval
-                        or wf.approval.get("approval_hash") != active_ws.get("last_approval_hash")):
-                    raise ValueError("导出正文与工作区审批记录不一致，请重新渲染")
-                selected, raw = _collect_workspace_approval_paths(profile, active_ws["id"])
-                wf.assert_ready_for_render(require_approval=True, attachments=selected, raw_material_paths=raw)
-                if valid_appends != selected:
-                    raise ValueError("导出附件及顺序须与审批清单一致")
-                merge_paths = wf.approval["snapshot_attachments"]
+            wf = ExperimentWorkflow.load_or_create(state)
+            body = pdf_p.read_bytes()
+            if (str(pdf_p) != receipt.get("last_pdf")
+                    or sha256_bytes(body) != receipt.get("last_pdf_hash")
+                    or not wf.approval
+                    or wf.approval.get("approval_hash") != receipt.get("last_approval_hash")):
+                raise ValueError("导出正文与工作区审批记录不一致，请重新渲染")
+            selected, raw = _collect_workspace_approval_paths(
+                profile, active_ws["id"] if active_ws is not None else None,
+                md_path=Path(sess["last_md"]) if matched_document else None,
+            )
+            if matched_document and not bound_materials:
+                context = wf.approval.get("context") or {}
+                selected, raw = context.get("attachments", []), context.get("raw_material_paths", [])
+                if append_files is None and append_material_ids is None:
+                    valid_appends = selected
+            wf.assert_ready_for_render(require_approval=True, attachments=selected, raw_material_paths=raw)
+            if valid_appends != selected:
+                raise ValueError("导出附件及顺序须与审批清单一致")
+            merge_paths = wf.approval["snapshot_attachments"]
         with file_lock(dst):
             if filename and dst.exists() and dst.samefile(pdf_p):
                 raise ValueError("导出文件不能覆盖已审正文，请指定其他文件名")
@@ -2633,6 +2697,7 @@ def run_exp_approve_report(
         workspace_id=eff_ws_id,
         explicit_attachments=attachments,
         fallback_to_active=False,
+        md_path=eff_md,
     )
     return wf.approve_report(
         operation_source=operation_source,

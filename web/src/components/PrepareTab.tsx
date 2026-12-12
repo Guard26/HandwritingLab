@@ -140,7 +140,7 @@ export const PrepareTab: React.FC<Props> = ({
     setUploading(true);
     try {
       for (const f of Array.from(files)) {
-        await bridge.uploadMaterial(f, 'auto', state.active_workspace_id);
+        await bridge.uploadMaterial(f, 'auto', state.active_workspace_id, activeMd);
       }
       await onRefreshState();
       notify(`已投递 ${files.length} 份实验材料（AI 将自动识别讲义与原始数据）`, 'ok');
@@ -163,6 +163,7 @@ export const PrepareTab: React.FC<Props> = ({
         kind: 'auto',
         paths: lines,
         workspace_id: state.active_workspace_id,
+        md_path: activeMd,
       });
       setManualPaths('');
       setShowPathInput(false);
@@ -178,6 +179,7 @@ export const PrepareTab: React.FC<Props> = ({
       action: 'remove',
       item_id: itemId,
       workspace_id: state.active_workspace_id,
+      md_path: activeMd,
     });
     await onRefreshState();
   };
@@ -492,6 +494,7 @@ export const PrepareTab: React.FC<Props> = ({
                                   item_id: m.id,
                                   append_to_pdf: event.target.checked,
                                   workspace_id: state.active_workspace_id,
+                                  md_path: activeMd,
                                 });
                                 await onRefreshState();
                               } catch (error: any) {
@@ -508,6 +511,16 @@ export const PrepareTab: React.FC<Props> = ({
                 </div>
               )}
 
+              {!!state.pending_materials_count && (
+                <button className="btn sm" onClick={async () => {
+                  try {
+                    await bridge.callTool('hwlab_app_materials', { action: 'bind_pending', md_path: activeMd });
+                    await onRefreshState();
+                  } catch (error: any) {
+                    notify(error.message || '绑定材料失败', 'err');
+                  }
+                }}>将 {state.pending_materials_count} 份待归属材料绑定到当前报告</button>
+              )}
               {showPathInput && (
                 <div style={{ display: 'flex', gap: 6 }}>
                   <input

@@ -112,6 +112,7 @@ export interface WorkflowStatusSummary {
 export interface StudioState {
   doctor: DoctorInfo;
   default_export_dir?: string;
+  pending_materials_count?: number;
   papers: PaperOption[];
   default_header: Record<string, string>;
   render_defaults: {

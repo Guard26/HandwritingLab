@@ -1,13 +1,17 @@
 from pathlib import Path
 
 import pytest
+import pymupdf
 
 from hwlab.api.mcp_server import dispatch_tool
 from hwlab.service import (
     run_analyze_experiment,
     run_create_workspace,
+    run_export_output,
     run_generate_report_draft,
     run_plot_experiment,
+    run_manage_materials,
+    run_render_markdown,
 )
 
 
@@ -37,3 +41,29 @@ def test_interleaved_experiment_outputs_stay_in_their_workspaces(synthetic_glyph
         run_plot_experiment(
             summary_path=str(first / "analysis_summary.json"), out_dir=str(second / "figures"), profile_path=profile,
         )
+
+
+def test_standalone_export_binds_attachments_to_the_rendered_markdown(tmp_path, synthetic_glyph_profile):
+    profile = synthetic_glyph_profile
+    raw = tmp_path / "raw.pdf"
+    with pymupdf.open() as doc:
+        doc.new_page().insert_text((72, 72), "SYNTHETIC RAW RECORD")
+        doc.save(raw)
+    first = tmp_path / "first.md"
+    second = tmp_path / "second.md"
+    for report in (first, second):
+        report.write_text("# Test report\n\nSynthetic body.", encoding="utf-8")
+    render = dict(profile_path=profile, no_gpu=True, qa_enabled=False, no_preview=True)
+    first_body = run_render_markdown(input_md=str(first), **render)["pdf_path"]
+    items = run_manage_materials(action="add_paths", kind="raw_data", paths=[str(raw)], profile_path=profile)
+    mid = items["materials"][0]["id"]
+    for selector in ({}, {"append_material_ids": [mid]}):
+        result = run_export_output(src_pdf=first_body, profile_path=profile, **selector)
+        with pymupdf.open(result["exported_path"]) as doc:
+            assert len(doc) == result["body_pages"] + 1
+            assert "SYNTHETIC RAW RECORD" in doc[-1].get_text()
+    assert run_export_output(src_pdf=first_body, append_material_ids=[], profile_path=profile)["appended_pages"] == 0
+    second_body = run_render_markdown(input_md=str(second), **render)["pdf_path"]
+    assert run_export_output(src_pdf=second_body, profile_path=profile)["appended_pages"] == 0
+    with pytest.raises((ValueError, PermissionError)):
+        run_export_output(src_pdf=second_body, append_material_ids=[mid], profile_path=profile)

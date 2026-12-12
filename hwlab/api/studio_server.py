@@ -429,6 +429,7 @@ def create_studio_app(
         file: UploadFile = File(...),
         kind: str = Form("auto"),
         workspace_id: Optional[str] = Form(None),
+        md_path: Optional[str] = Form(None),
     ) -> JSONResponse:
         role = _verify_auth(request)
         if role == "lan" and eff_lan_scope != "full":
@@ -436,7 +437,8 @@ def create_studio_app(
 
         profile = ProfileConfig.load(profile_path)
         try:
-            materials = run_manage_materials(action="list", workspace_id=workspace_id, profile_path=profile_path)
+            materials = run_manage_materials(action="list", workspace_id=workspace_id, profile_path=profile_path,
+                                             md_path=md_path or "")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         workspace_id = materials["workspace_id"]
@@ -457,6 +459,7 @@ def create_studio_app(
                     "kind": kind,
                     "paths": [str(dst)],
                     "workspace_id": workspace_id,
+                    "md_path": md_path or "",
                     "profile": profile_path,
                 },
                 "studio_ui",

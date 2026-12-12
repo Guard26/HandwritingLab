@@ -603,13 +603,14 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "add_paths", "toggle_append", "remove", "reorder", "clear"]},
-                "kind": {"type": "string", "enum": ["handout", "raw_data", "all"]},
+                "action": {"type": "string", "enum": ["list", "add_paths", "toggle_append", "remove", "reorder", "clear", "bind_pending"]},
+                "kind": {"type": "string", "enum": ["handout", "raw_data", "auto", "all"]},
                 "paths": {"type": "array", "items": {"type": "string"}},
                 "item_id": {"type": "string"},
                 "append_to_pdf": {"type": "boolean"},
                 "workspace_id": {"type": "string"},
                 "ordered_ids": {"type": "array", "items": {"type": "string"}},
+                "md_path": {"type": "string"},
                 "profile": {"type": "string"},
             },
         },
@@ -1066,6 +1067,7 @@ def _execute_tool(
             workspace_id=a.get("workspace_id"),
             ordered_ids=a.get("ordered_ids"),
             profile_path=a.get("profile"),
+            md_path=a.get("md_path"),
         )
     if name == "hwlab_app_image_preview":
         return run_preview_local_image(

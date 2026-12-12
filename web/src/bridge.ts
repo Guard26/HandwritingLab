@@ -251,6 +251,7 @@ export class HwlabBridge {
     file: File,
     kind: 'auto' | 'handout' | 'raw_data' = 'auto',
     workspaceId?: string | null,
+    mdPath?: string,
   ): Promise<any> {
     const fd = new FormData();
     fd.append('file', file);
@@ -258,6 +259,7 @@ export class HwlabBridge {
     if (workspaceId) {
       fd.append('workspace_id', workspaceId);
     }
+    if (mdPath) fd.append('md_path', mdPath);
     const resp = await fetch('/api/upload/material', {
       method: 'POST',
       headers: this.authHeaders(),
