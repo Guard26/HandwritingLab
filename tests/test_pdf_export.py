@@ -11,11 +11,31 @@ from hwlab.config import PaperConfig, ProfileConfig
 from hwlab.glyph.pool import GlyphPool
 from hwlab.render.engine import HandwrittenReportEngine
 from hwlab.render.pdf_export import A4_LANDSCAPE, A4_PORTRAIT, _is_a4, write_image_pdf
-from hwlab.service import _append_attachments_to_pdf, run_preview_markdown
+from hwlab.service import _append_attachments_to_pdf, run_export_output, run_preview_markdown
 
 
 def _assert_a4(page, expected=A4_PORTRAIT):
     assert (page.rect.width, page.rect.height) == pytest.approx(expected, abs=0.02)
+
+
+def test_export_cannot_replace_original_or_existing_file(tmp_path, profile):
+    body, original = (tmp_path / name for name in ("body.pdf", "raw.pdf"))
+    for path in (body, original):
+        with pymupdf.open() as doc:
+            doc.new_page()
+            doc.save(path)
+    original_bytes = original.read_bytes()
+    args = dict(src_pdf=str(body), target_dir=str(tmp_path), append_files=[str(original)], profile_path=profile)
+    with pytest.raises((ValueError, FileExistsError)):
+        run_export_output(**args, filename=original.name)
+    assert original.read_bytes() == original_bytes
+    with pytest.raises((ValueError, FileExistsError)):
+        run_export_output(**args, filename=body.name)
+    first = run_export_output(**args)
+    second = run_export_output(**args)
+    assert first["exported_path"] != second["exported_path"]
+    assert original.read_bytes() == original_bytes
+    assert all(result["total_pages"] == 2 for result in (first, second))
 
 
 @pytest.fixture

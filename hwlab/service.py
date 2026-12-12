@@ -2123,7 +2123,7 @@ def _append_attachments_to_pdf(
     """Write a standard A4 export, appending the selected attachments in order."""
     from hwlab.render.pdf_export import export_pdf
 
-    return export_pdf(src_pdf, dst_pdf, append_files, body, max_pdf_mb, protect_source=body is not None)
+    return export_pdf(src_pdf, dst_pdf, append_files, body, max_pdf_mb)
 
 
 def run_export_output(
@@ -2171,7 +2171,7 @@ def run_export_output(
         if not stem.lower().endswith(".pdf"):
             stem += ".pdf"
         dst = dst_dir / stem
-        if active_ws and dst.resolve() == pdf_p and not filename:
+        if not filename:
             dst = dst_dir / (pdf_p.stem + "_final.pdf")
 
         raw_candidates: List[str] = []
@@ -2242,12 +2242,20 @@ def run_export_output(
                 if valid_appends != selected:
                     raise ValueError("导出附件及顺序须与审批清单一致")
                 merge_paths = wf.approval["snapshot_attachments"]
-                if dst.resolve() == pdf_p and merge_paths:
-                    raise ValueError("含附件的导出文件不能覆盖已审正文，请指定其他文件名")
-        merge_info = _append_attachments_to_pdf(
-            pdf_p, dst, merge_paths, body,
-            max_pdf_mb=profile.render.max_pdf_mb if max_pdf_mb is None else max_pdf_mb,
-        )
+        with file_lock(dst):
+            if filename and dst.exists() and dst.samefile(pdf_p):
+                raise ValueError("导出文件不能覆盖已审正文，请指定其他文件名")
+            if filename and (dst.exists() or dst.is_symlink()):
+                raise FileExistsError("导出目标已存在，请选择其他文件名")
+            base = dst
+            index = 2
+            while dst.exists() or dst.is_symlink():
+                dst = base.with_name(f"{base.stem}_{index}{base.suffix}")
+                index += 1
+            merge_info = _append_attachments_to_pdf(
+                pdf_p, dst, merge_paths, body,
+                max_pdf_mb=profile.render.max_pdf_mb if max_pdf_mb is None else max_pdf_mb,
+            )
         return {
             "format": "pdf",
             "exported_path": str(dst),
@@ -2264,12 +2272,17 @@ def run_export_output(
         page_names = {page.name for page in page_files}
         if any(page.name not in page_names for page in dst_folder.glob("page_*.png")):
             raise ValueError("目标目录包含旧的预览页，请指定新的导出目录")
+        if dst_folder.resolve() != prev_p and any(
+            (dst_folder / page.name).exists() or (dst_folder / page.name).is_symlink() for page in page_files
+        ):
+            raise FileExistsError("导出目标已包含同名图片，请选择新目录")
         dst_folder.mkdir(parents=True, exist_ok=True)
         copied = []
         for fp in page_files:
             target_fp = dst_folder / fp.name
             if target_fp.resolve() != fp.resolve():
-                shutil.copy2(fp, target_fp)
+                with fp.open("rb") as source, target_fp.open("xb") as target:
+                    shutil.copyfileobj(source, target)
             copied.append(str(target_fp))
         return {"format": "png_dir", "exported_path": str(dst_folder), "pages": len(copied)}
     raise ValueError(f"不支持的导出格式: {export_format}")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import math
+import os
 import shutil
 import tempfile
 from contextlib import ExitStack, contextmanager
@@ -273,8 +274,18 @@ def _metadata(
     return result
 
 
+def _publish_pdf(candidate: Path, destination: Path, overwrite: bool) -> None:
+    if overwrite:
+        candidate.replace(destination)
+    elif os.name == "nt":
+        candidate.rename(destination)  # Windows rename fails if the target already exists.
+    else:
+        os.link(candidate, destination)  # Publish atomically without replacing an existing file.
+
+
 def _finish_pdf(
     baseline: Path, destination: Path, body_pages: int, max_mb: float, initial_quality: int | None = None,
+    *, overwrite: bool = True,
 ) -> dict[str, Any]:
     import pymupdf
 
@@ -285,7 +296,7 @@ def _finish_pdf(
     warning = None
     with ExitStack() as temporary_files:
         if hard_limit is None or original < hard_limit:
-            baseline.replace(destination)
+            _publish_pdf(baseline, destination, overwrite)
             return _metadata(original, original, max_mb, quality=initial_quality)
         target = max(1, int(hard_limit * 0.96))
         candidate = temporary_files.enter_context(_temporary_pdf(destination))
@@ -331,7 +342,7 @@ def _finish_pdf(
                 break
         if best_size >= hard_limit:
             warning = f"保留页面和最低图像清晰度后，PDF 为 {best_size} 字节，未能严格低于 {hard_limit} 字节。"
-        best.replace(destination)
+        _publish_pdf(best, destination, overwrite)
     return _metadata(original, best_size, max_mb, passes, best_quality, best_dpi, warning)
 
 
@@ -352,11 +363,18 @@ def write_image_pdf(
 
 def export_pdf(
     source: Path, destination: Path, attachments: Sequence[str], body: bytes | None,
-    max_mb: float, *, protect_source: bool = False,
+    max_mb: float, *, overwrite: bool = False,
 ) -> dict[str, Any]:
     import pymupdf
 
     hard_limit = _limit_bytes(max_mb)
+    inputs = [source, *(Path(path).expanduser() for path in attachments)]
+    if any(
+        destination.resolve() == path.resolve()
+        or (destination.exists() and path.exists() and destination.samefile(path))
+        for path in inputs
+    ):
+        raise ValueError("导出文件不能覆盖正文或原始附件，请指定其他文件名")
     destination.parent.mkdir(parents=True, exist_ok=True)
     with _temporary_pdf(destination) as baseline:
         with _open_pdf(source, body) as src:
@@ -367,12 +385,6 @@ def export_pdf(
                 not attachments and is_a4 and not src.is_repaired
                 and (hard_limit is None or size < hard_limit)
             )
-            same_file = source.resolve() == destination.resolve()
-            if copy_only and same_file:
-                return {"body_pages": body_pages, "appended_pages": 0, "total_pages": body_pages,
-                        **_metadata(size, size, max_mb)}
-            if same_file and protect_source:
-                raise ValueError("导出文件不能覆盖已审正文，请指定其他文件名")
             if copy_only:
                 if body is not None:
                     baseline.write_bytes(body)
@@ -390,5 +402,5 @@ def export_pdf(
                         _append_file(doc, Path(path).expanduser().resolve())
                     total_pages = len(doc)
                     doc.save(baseline, **_SAVE_OPTIONS)
-        info = _finish_pdf(baseline, destination, body_pages, max_mb)
+        info = _finish_pdf(baseline, destination, body_pages, max_mb, overwrite=overwrite)
     return {"body_pages": body_pages, "appended_pages": total_pages - body_pages, "total_pages": total_pages, **info}
