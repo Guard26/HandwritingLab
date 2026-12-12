@@ -292,7 +292,7 @@ export const WorkspaceTab: React.FC<Props> = ({
           </button>
           <button
             className="btn sm primary"
-            disabled={!activeMd || saving || approving}
+            disabled={!activeMd || loadedPath !== activeMd || !baseHash || !!pendingSwitchPath || saving || approving}
             onClick={handleConfirmAndRender}
           >
             <span className="step-badge" style={{ width: 17, height: 17, fontSize: 10.5 }}>2</span>
