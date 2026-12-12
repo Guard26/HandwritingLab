@@ -473,6 +473,9 @@ export const PrepareTab: React.FC<Props> = ({
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 195, overflowY: 'auto' }}>
+                  {materials.some((material) => material.kind === 'unclassified') && (
+                    <p role="status">请确认待分类材料是讲义还是原始记录。只有确认后的原始记录可附入 PDF。</p>
+                  )}
                   {materials.map((m) => (
                     <div key={m.id} className="mat-chip">
                       <span
@@ -484,7 +487,23 @@ export const PrepareTab: React.FC<Props> = ({
                       <span className="pill tabular" style={{ padding: '1px 7px', fontSize: 11 }}>
                         {m.size_kb} KB
                       </span>
-                      {['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.pdf'].includes(m.ext) && (
+                      <select className="select" aria-label={`材料类型：${m.name}`} value={m.kind}
+                        onChange={async (event) => {
+                          try {
+                            await bridge.callTool('hwlab_app_materials', {
+                              action: 'set_kind', kind: event.target.value, item_id: m.id,
+                              workspace_id: state.active_workspace_id, md_path: activeMd,
+                            });
+                            await onRefreshState();
+                          } catch (error: any) {
+                            notify(error.message || '确认材料类型失败', 'err');
+                          }
+                        }}>
+                        <option value="unclassified" disabled>待确认</option>
+                        <option value="handout">讲义</option>
+                        <option value="raw_data">原始记录</option>
+                      </select>
+                      {m.kind === 'raw_data' && ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.pdf'].includes(m.ext) && (
                         <label>
                           <input type="checkbox" checked={m.append_to_pdf} aria-label={`附入 PDF：${m.name}`}
                             onChange={async (event) => {

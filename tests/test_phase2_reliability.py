@@ -67,3 +67,32 @@ def test_standalone_export_binds_attachments_to_the_rendered_markdown(tmp_path, 
     assert run_export_output(src_pdf=second_body, profile_path=profile)["appended_pages"] == 0
     with pytest.raises((ValueError, PermissionError)):
         run_export_output(src_pdf=second_body, append_material_ids=[mid], profile_path=profile)
+
+
+def test_mixed_import_requires_confirmation_and_excludes_handouts(tmp_path, synthetic_glyph_profile):
+    profile = synthetic_glyph_profile
+    root = Path(run_create_workspace("Mixed materials", profile_path=profile)["workspace_dir"])
+    originals = [root / name for name in ("lecture_handout.pdf", "signed_raw_record.pdf", "scan.pdf")]
+    for path in originals:
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((72, 72), path.stem)
+            doc.save(path)
+    materials = run_manage_materials(
+        action="add_paths", kind="auto", paths=[str(path) for path in originals], profile_path=profile,
+    )["materials"]
+    assert [(item["kind"], item["append_to_pdf"]) for item in materials] == [
+        ("handout", False), ("raw_data", True), ("unclassified", False),
+    ]
+    body = root / "body.pdf"
+    with pymupdf.open() as doc:
+        doc.new_page()
+        doc.save(body)
+    with pytest.raises(ValueError, match="scan.pdf"):
+        run_export_output(src_pdf=str(body), profile_path=profile)
+    with pytest.raises(ValueError):
+        run_manage_materials(action="toggle_append", item_id=materials[0]["id"], append_to_pdf=True, profile_path=profile)
+    run_manage_materials(action="set_kind", item_id=materials[2]["id"], kind="handout", profile_path=profile)
+    result = run_export_output(src_pdf=str(body), profile_path=profile)
+    with pymupdf.open(result["exported_path"]) as exported:
+        assert len(exported) == 2
+        assert "signed_raw_record" in exported[-1].get_text()

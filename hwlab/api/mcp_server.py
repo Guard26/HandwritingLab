@@ -603,7 +603,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "add_paths", "toggle_append", "remove", "reorder", "clear", "bind_pending"]},
+                "action": {"type": "string", "enum": ["list", "add_paths", "toggle_append", "set_kind", "remove", "reorder", "clear", "bind_pending"]},
                 "kind": {"type": "string", "enum": ["handout", "raw_data", "auto", "all"]},
                 "paths": {"type": "array", "items": {"type": "string"}},
                 "item_id": {"type": "string"},

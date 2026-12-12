@@ -20,6 +20,7 @@ import base64
 import io
 import json
 import os
+import re
 import random
 import shutil
 import tempfile
@@ -882,6 +883,41 @@ def _document_materials(session: Dict[str, Any], md_path: Optional[Union[str, Pa
     return (session.get("materials_by_document") or {}).get(_document_material_key(md_path), []) if md_path else []
 
 
+_APPENDABLE_MATERIAL_EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+
+
+def _infer_material_kind(path: Path) -> str:
+    name, ext = path.stem.casefold(), path.suffix.lower()
+    tokens = set(re.findall(r"[a-z]+", name))
+    if ext in {".ppt", ".pptx", ".doc", ".docx", ".md"} or (
+        tokens & {"handout", "lecture", "textbook", "instruction", "instructions", "worksheet"}
+        or any(word in name for word in ("讲义", "教材", "实验指导", "课件"))
+    ):
+        return "handout"
+    if ext == ".csv" or tokens & {"raw", "signed", "readings", "transcription"} or any(
+        word in name for word in ("原始数据", "原始记录", "签字", "读数")
+    ):
+        return "raw_data"
+    return "unclassified"
+
+
+def _material_view(item: Dict[str, Any]) -> Dict[str, Any]:
+    view = dict(item)
+    path = Path(str(item.get("path") or ""))
+    if not item.get("classification_source") and item.get("kind") != "handout":
+        view["kind"] = _infer_material_kind(path)
+    view["append_to_pdf"] = bool(
+        view.get("append_to_pdf") and view.get("kind") == "raw_data" and path.suffix.lower() in _APPENDABLE_MATERIAL_EXTS
+    )
+    return view
+
+
+def _check_material_classification(items: Sequence[Dict[str, Any]]) -> None:
+    pending = [item.get("name") or Path(item["path"]).name for item in items if item["kind"] == "unclassified"]
+    if pending:
+        raise ValueError("请先确认以下材料是讲义还是原始记录：" + "、".join(pending))
+
+
 def _state_for_markdown(markdown: Path) -> Optional[Path]:
     candidates = [markdown.parent / "output" / "experiment_state.json"]
     candidates.extend(parent / "experiment_state.json" for parent in markdown.parents)
@@ -1006,7 +1042,9 @@ def _collect_workspace_approval_paths(
     ws: Optional[Dict[str, Any]] = None
     if workspace_id or fallback_to_active:
         _, ws = _resolve_active_workspace(profile, workspace_id=workspace_id, strict_explicit=bool(workspace_id))
-    mats = ws.get("materials") if ws is not None else _document_materials(_load_studio_session(profile), md_path)
+    stored = ws.get("materials") if ws is not None else _document_materials(_load_studio_session(profile), md_path)
+    mats = [_material_view(item) for item in stored or []]
+    _check_material_classification(mats)
     raw_paths: List[str] = []
     att_paths: List[str] = []
     seen_raw: set[str] = set()
@@ -1287,7 +1325,7 @@ def run_studio_state(
             eff_last_pdf = None
         eff_last_pages = session.get("last_pages", 0) if eff_last_pdf else 0
 
-    materials = [m for m in raw_mats if Path(m.get("path", "")).exists()]
+    materials = [_material_view(m) for m in raw_mats if Path(m.get("path", "")).exists()]
 
     workflow_status: Optional[Dict[str, Any]] = None
     if ws_dir is not None and (ws_dir / "experiment_state.json").exists():
@@ -1409,14 +1447,17 @@ def run_manage_materials(
                 if sp.lower() in existing_paths:
                     continue
                 ext = p.suffix.lower()
-                is_img = ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp")
-                is_slide = ext in (".ppt", ".pptx", ".doc", ".docx", ".md")
-                eff_kind = kind if kind in ("handout", "raw_data") else ("handout" if is_slide else "raw_data")
-                default_append = (eff_kind == "raw_data" and (is_img or ext == ".pdf")) if append_to_pdf is None else bool(append_to_pdf)
+                explicit_kind = kind in ("handout", "raw_data")
+                eff_kind = kind if explicit_kind else _infer_material_kind(p)
+                can_append = eff_kind == "raw_data" and ext in _APPENDABLE_MATERIAL_EXTS
+                if append_to_pdf and not can_append:
+                    raise ValueError(f"仅已确认的原始记录图片或 PDF 可作为附件: {p.name}")
+                default_append = can_append if append_to_pdf is None else bool(append_to_pdf)
                 items.append(
                     {
                         "id": f"mat_{int(time.time() * 1000)}_{len(items)}",
                         "kind": eff_kind,
+                        "classification_source": "explicit" if explicit_kind else "auto",
                         "name": p.name,
                         "path": sp,
                         "ext": ext,
@@ -1425,10 +1466,24 @@ def run_manage_materials(
                     }
                 )
                 existing_paths.add(sp.lower())
-        elif action == "toggle_append" and item_id:
+        elif action in ("toggle_append", "set_kind") and item_id:
             for m in items:
                 if m.get("id") == item_id:
-                    m["append_to_pdf"] = (not bool(m.get("append_to_pdf"))) if append_to_pdf is None else bool(append_to_pdf)
+                    ext = Path(m["path"]).suffix.lower()
+                    if action == "set_kind":
+                        if kind not in ("handout", "raw_data"):
+                            raise ValueError("请选择讲义或原始记录")
+                        m.update(kind=kind, classification_source="explicit",
+                                 append_to_pdf=kind == "raw_data" and ext in _APPENDABLE_MATERIAL_EXTS)
+                    else:
+                        effective = _material_view(m)
+                        selected = not effective["append_to_pdf"] if append_to_pdf is None else append_to_pdf
+                        if selected and (effective["kind"] != "raw_data" or ext not in _APPENDABLE_MATERIAL_EXTS):
+                            raise ValueError("请先确认材料为可追加的原始记录图片或 PDF")
+                        m["append_to_pdf"] = bool(selected)
+                    break
+            else:
+                raise ValueError("指定材料已不存在，请刷新工作区")
         elif action == "remove" and item_id:
             items = [m for m in items if m.get("id") != item_id]
         elif action == "reorder" and ordered_ids:
@@ -1468,7 +1523,7 @@ def run_manage_materials(
                 cur_ws["materials"] = new_items
                 cur_ws["updated_at"] = int(time.time())
                 _save_workspace_registry(profile, reg)
-            return {"workspace_id": eff_ws_id, "materials": new_items}
+            return {"workspace_id": eff_ws_id, "materials": [_material_view(item) for item in new_items]}
 
     # 无注册工作区时的向后兼容回退
     with file_lock(sf):
@@ -1495,7 +1550,7 @@ def run_manage_materials(
             else:
                 cur["materials"] = new_items
             atomic_write_json(sf, cur)
-        return {"workspace_id": None, "materials": new_items}
+        return {"workspace_id": None, "materials": [_material_view(item) for item in new_items]}
 
 
 _BLOCKED_SENSITIVE_PARTS: Tuple[str, ...] = (
@@ -2224,11 +2279,13 @@ def run_export_output(
             and pdf_p == Path(sess["last_pdf"]).resolve()
         )
         bound_materials = _document_materials(sess, sess["last_md"]) if matched_document else []
+        materials = active_ws.get("materials") if active_ws is not None else bound_materials
+        ws_mats = [_material_view(item) for item in materials or []]
+        _check_material_classification(ws_mats)
         if bound_materials and sess.get("last_pdf_hash") != sha256_file(pdf_p):
             raise ValueError("正文已变更，请重新渲染后导出对应报告的附件。")
         if active_ws is not None or append_material_ids is not None or (bound_materials and append_files is None):
-            materials = active_ws.get("materials") if active_ws is not None else bound_materials
-            ws_mats = [m for m in (materials or []) if m.get("path")]
+            ws_mats = [m for m in ws_mats if m.get("path")]
             allowed_by_id = {
                 str(m.get("id")): str(Path(str(m["path"])).resolve())
                 for m in ws_mats

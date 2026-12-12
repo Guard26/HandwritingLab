@@ -79,7 +79,7 @@ export interface RecentMdItem {
 
 export interface ExperimentMaterial {
   id: string;
-  kind: 'handout' | 'raw_data';
+  kind: 'handout' | 'raw_data' | 'unclassified';
   name: string;
   path: string;
   ext: string;
