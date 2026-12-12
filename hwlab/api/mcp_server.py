@@ -259,6 +259,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
             "properties": {
                 "input_md": {"type": "string"},
                 "output_pdf": {"type": "string"},
+                "max_pdf_mb": {"type": "number", "description": "PDF 大小上限（十进制 MB），小于等于 0 时不限制"},
                 "paper": {"type": "string"},
                 "images_dir": {"type": "string"},
                 "no_images": {"type": "boolean"},
@@ -288,6 +289,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
             "properties": {
                 "input_md": {"type": "string"},
                 "output_pdf": {"type": "string"},
+                "max_pdf_mb": {"type": "number", "description": "PDF 大小上限（十进制 MB），小于等于 0 时不限制"},
                 "paper": {"type": "string"},
                 "images_dir": {"type": "string"},
                 "no_images": {"type": "boolean"},
@@ -580,6 +582,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 "src_pdf": {"type": "string"},
                 "preview_dir": {"type": "string"},
                 "export_format": {"type": "string", "enum": ["pdf", "png_dir"]},
+                "max_pdf_mb": {"type": "number", "description": "PDF 大小上限（十进制 MB），小于等于 0 时不限制"},
                 "filename": {"type": "string"},
                 "target_dir": {"type": "string"},
                 "append_files": {"type": "array", "items": {"type": "string"}},
@@ -862,6 +865,7 @@ def _execute_tool(
         return run_render_markdown(
             input_md=str(a["input_md"]),
             output_pdf=a.get("output_pdf"),
+            max_pdf_mb=a.get("max_pdf_mb"),
             profile_path=a.get("profile"),
             paper=a.get("paper"),
             images_dir=a.get("images_dir"),
@@ -884,6 +888,7 @@ def _execute_tool(
         return run_preview_markdown(
             input_md=str(a["input_md"]),
             output_pdf=a.get("output_pdf"),
+            max_pdf_mb=a.get("max_pdf_mb"),
             profile_path=a.get("profile"),
             paper=a.get("paper"),
             images_dir=a.get("images_dir"),
@@ -1033,12 +1038,14 @@ def _execute_tool(
     if name == "hwlab_app_export":
         return run_export_output(
             src_pdf=a.get("src_pdf"),
+            max_pdf_mb=a.get("max_pdf_mb"),
             preview_dir=a.get("preview_dir"),
             export_format=str(a.get("export_format", "pdf")),
             filename=a.get("filename"),
             target_dir=a.get("target_dir"),
             append_files=a.get("append_files"),
             append_material_ids=a.get("append_material_ids"),
+            expected_preview_dir=a.get("expected_preview_dir"),
             workspace_id=a.get("workspace_id"),
             profile_path=a.get("profile"),
         )

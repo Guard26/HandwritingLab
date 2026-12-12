@@ -631,19 +631,15 @@ class HandwrittenReportEngine:
         preview_dir: Optional[Path] = None,
         dpi: float = 220.0,
         jpeg_quality: int = 86,
+        max_pdf_mb: float = 20.0,
     ) -> Dict[str, Any]:
+        from hwlab.render.pdf_export import write_image_pdf
+
         out_pdf_path = Path(out_pdf_path)
-        out_pdf_path.parent.mkdir(parents=True, exist_ok=True)
         pil_pages = [Image.fromarray(p) for p in self.pages]
-        pil_pages[0].save(
-            str(out_pdf_path),
-            "PDF",
-            resolution=float(dpi),
-            save_all=True,
-            append_images=pil_pages[1:],
-            quality=int(jpeg_quality),
-            optimize=True,
-        )
+        # Keep dpi as a caller-compatible argument. A4 fixes the physical size
+        # and the original canvas pixels determine the initial image density.
+        pdf_info = write_image_pdf(pil_pages, out_pdf_path, int(jpeg_quality), max_pdf_mb)
 
         preview_paths: List[str] = []
         layout_boxes_path: Optional[str] = None
@@ -677,4 +673,5 @@ class HandwrittenReportEngine:
             "size_mb": size_mb,
             "preview_paths": preview_paths,
             "layout_boxes_path": layout_boxes_path,
+            **pdf_info,
         }

@@ -500,6 +500,7 @@ def run_render_markdown(
     require_approval: Optional[bool] = None,
     attachments: Optional[Sequence[str]] = None,
     workspace_id: Optional[str] = None,
+    max_pdf_mb: Optional[float] = None,
 ) -> Dict[str, Any]:
     t_total = time.perf_counter()
     profile = ProfileConfig.load(profile_path)
@@ -681,7 +682,10 @@ def run_render_markdown(
         eff_q = int(jpeg_quality if jpeg_quality is not None else profile.render.jpeg_quality)
 
         with file_lock(out_pdf_p):
-            save_info = engine.save(out_pdf_p, preview_dir=prev_p, dpi=eff_dpi, jpeg_quality=eff_q)
+            save_info = engine.save(
+                out_pdf_p, preview_dir=prev_p, dpi=eff_dpi, jpeg_quality=eff_q,
+                max_pdf_mb=profile.render.max_pdf_mb if max_pdf_mb is None else max_pdf_mb,
+            )
             body_hash = sha256_file(out_pdf_p)
 
         qa_on = profile.render.qa_enabled if qa_enabled is None else bool(qa_enabled)
@@ -732,6 +736,7 @@ def run_preview_markdown(
     power_mode: Optional[str] = None,
     seed: Optional[int] = None,
     no_gpu: bool = True,
+    max_pdf_mb: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     未审批前的只读草稿预览渲染（强制生成 `<stem>_draft_preview.pdf`，绝不覆盖正式 PDF 也不污染工作区正式记录）。
@@ -786,7 +791,10 @@ def run_preview_markdown(
         else:
             out_pdf_p = profile.paths.output_dir / f"{md_path.stem}_draft_preview.pdf"
         prev_p = out_pdf_p.parent / f"{out_pdf_p.stem}_pages"
-        save_info = engine.save(out_pdf_p, preview_dir=prev_p, dpi=float(profile.render.dpi), jpeg_quality=int(profile.render.jpeg_quality))
+        save_info = engine.save(
+            out_pdf_p, preview_dir=prev_p, dpi=profile.render.dpi, jpeg_quality=profile.render.jpeg_quality,
+            max_pdf_mb=profile.render.max_pdf_mb if max_pdf_mb is None else max_pdf_mb,
+        )
     finally:
         if is_shared:
             _BACKEND_POOL.touch()
@@ -2108,57 +2116,14 @@ def run_save_markdown(
         }
 
 
-def _append_attachments_to_pdf(src_pdf: Path, dst_pdf: Path, append_files: Sequence[str], body: Optional[bytes] = None) -> Dict[str, int]:
-    """使用 PyMuPDF 将原始实验数据记录（照片或 PDF）高质量适配 A4 并无损附在手写报告 PDF 末尾。"""
-    import pymupdf  # type: ignore
+def _append_attachments_to_pdf(
+    src_pdf: Path, dst_pdf: Path, append_files: Sequence[str], body: Optional[bytes] = None,
+    max_pdf_mb: float = 20.0,
+) -> Dict[str, Any]:
+    """Write a standard A4 export, appending the selected attachments in order."""
+    from hwlab.render.pdf_export import export_pdf
 
-    out_doc = pymupdf.open(stream=body, filetype="pdf") if body is not None else pymupdf.open(str(src_pdf))
-    body_pages = len(out_doc)
-    appended_pages = 0
-    try:
-        for raw in append_files:
-            fp = Path(raw).expanduser().resolve()
-            if not fp.is_file():
-                raise FileNotFoundError(f"附件已丢失: {fp.name}")
-            ext = fp.suffix.lower()
-            if ext == ".pdf":
-                att_doc = pymupdf.open(str(fp))
-                try:
-                    out_doc.insert_pdf(att_doc)
-                    appended_pages += len(att_doc)
-                finally:
-                    att_doc.close()
-            elif ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
-                im = Image.open(fp).convert("RGB")
-                # 若原图明显横向，按 A4 横版或竖版居中舒适排版（保留清晰度且无裁切）
-                a4_w, a4_h = (842.0, 595.0) if im.width > im.height * 1.18 else (595.0, 842.0)
-                page = out_doc.new_page(width=a4_w, height=a4_h)
-                margin = 24.0
-                avail_w, avail_h = a4_w - margin * 2, a4_h - margin * 2
-                scale = min(avail_w / max(im.width, 1), avail_h / max(im.height, 1))
-                dw, dh = im.width * scale, im.height * scale
-                x0 = (a4_w - dw) / 2.0
-                y0 = (a4_h - dh) / 2.0
-                buf = io.BytesIO()
-                im.save(buf, format="JPEG", quality=90, optimize=True)
-                page.insert_image(pymupdf.Rect(x0, y0, x0 + dw, y0 + dh), stream=buf.getvalue())
-                appended_pages += 1
-            else:
-                raise ValueError(f"不支持追加此附件格式: {ext}")
-
-        with tempfile.NamedTemporaryFile(dir=dst_pdf.parent, suffix=".pdf", delete=False) as temp:
-            tmp_dst = Path(temp.name)
-        try:
-            out_doc.save(str(tmp_dst), deflate=True)
-            out_doc.close()
-            tmp_dst.replace(dst_pdf)
-        finally:
-            tmp_dst.unlink(missing_ok=True)
-    finally:
-        if not out_doc.is_closed:
-            out_doc.close()
-
-    return {"body_pages": body_pages, "appended_pages": appended_pages, "total_pages": body_pages + appended_pages}
+    return export_pdf(src_pdf, dst_pdf, append_files, body, max_pdf_mb, protect_source=body is not None)
 
 
 def run_export_output(
@@ -2171,6 +2136,8 @@ def run_export_output(
     append_material_ids: Optional[Sequence[str]] = None,
     workspace_id: Optional[str] = None,
     profile_path: Optional[str] = None,
+    expected_preview_dir: Optional[str] = None,
+    max_pdf_mb: Optional[float] = None,
 ) -> Dict[str, Any]:
     """导出渲染产物；后端强校验所有追加附件必须归属当前活动工作区且勾选 `append_to_pdf=True`，并按序自动去重。"""
     profile = ProfileConfig.load(profile_path)
@@ -2178,6 +2145,10 @@ def run_export_output(
     _, active_ws = _resolve_active_workspace(profile, workspace_id=workspace_id, strict_explicit=bool(workspace_id))
     eff_pdf_src = src_pdf or (active_ws.get("last_pdf") if active_ws else sess.get("last_pdf"))
     eff_prev_src = preview_dir or (active_ws.get("last_preview_dir") if active_ws else sess.get("last_preview_dir"))
+    if expected_preview_dir is not None and (
+        not eff_prev_src or Path(expected_preview_dir).resolve() != Path(eff_prev_src).resolve()
+    ):
+        raise ValueError("预览已更新，请重新查看后再导出 PDF。")
 
     pdf_p = Path(eff_pdf_src).resolve() if eff_pdf_src else None
     prev_p = Path(eff_prev_src).resolve() if eff_prev_src else None
@@ -2273,32 +2244,16 @@ def run_export_output(
                 merge_paths = wf.approval["snapshot_attachments"]
                 if dst.resolve() == pdf_p and merge_paths:
                     raise ValueError("含附件的导出文件不能覆盖已审正文，请指定其他文件名")
-        if merge_paths:
-            merge_info = _append_attachments_to_pdf(pdf_p, dst, merge_paths, body)
-            return {
-                "format": "pdf",
-                "exported_path": str(dst),
-                "size_mb": round(dst.stat().st_size / (1024 * 1024), 2),
-                "appended_files": valid_appends,
-                **merge_info,
-            }
-        if dst.resolve() != pdf_p.resolve():
-            if body is None:
-                shutil.copy2(pdf_p, dst)
-            else:
-                with tempfile.NamedTemporaryFile(dir=dst.parent, delete=False) as temp:
-                    tmp = Path(temp.name)
-                try:
-                    tmp.write_bytes(body)
-                    tmp.replace(dst)
-                finally:
-                    tmp.unlink(missing_ok=True)
+        merge_info = _append_attachments_to_pdf(
+            pdf_p, dst, merge_paths, body,
+            max_pdf_mb=profile.render.max_pdf_mb if max_pdf_mb is None else max_pdf_mb,
+        )
         return {
             "format": "pdf",
             "exported_path": str(dst),
             "size_mb": round(dst.stat().st_size / (1024 * 1024), 2),
-            "appended_pages": 0,
-            "appended_files": [],
+            "appended_files": valid_appends,
+            **merge_info,
         }
     if fmt in ("png", "png_dir"):
         if prev_p is None or not prev_p.exists():

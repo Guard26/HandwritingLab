@@ -172,6 +172,7 @@ class RenderConfig:
     seed: int = 2026
     qa_enabled: bool = False        # 开启后渲染同时产出「标准字 vs AI手写」质检板供 Agent 视觉复查
     strict_ui_approval: bool = False  # 设为 True 时最终批准仅限 Studio UI 或本地 CLI，拒绝 MCP 委托批准
+    max_pdf_mb: float = 20.0
 
 
 @dataclass
@@ -341,6 +342,7 @@ class ProfileConfig:
             seed=int(rr.get("seed", 2026)),
             qa_enabled=bool(rr.get("qa_enabled", False)),
             strict_ui_approval=bool(rr.get("strict_ui_approval", False)),
+            max_pdf_mb=float(rr.get("max_pdf_mb", 20.0)),
         )
 
         hdr = {str(k): str(v) for k, v in (raw.get("default_header") or {}).items()}

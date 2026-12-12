@@ -531,12 +531,18 @@ def test_cpu_hybrid_auto_cuts_ai_tasks():
     assert len(tasks_cpu) < len(tasks_gpu)
 
 
-def test_bootstrap_check_and_host_detection():
+def test_bootstrap_check_and_host_detection(tmp_path):
+    from shutil import copytree
+
     from hwlab.bootstrap import check_base_models, detect_and_configure_hosts
 
     st = check_base_models()
     assert "ready" in st and "modules" in st
-    h = detect_and_configure_hosts(apply=False)
+    # Host detection generates ready-to-use files even with apply=False.
+    root = find_project_root()
+    for template_dir in ("configs/mcp", "plugins/deepseek-harness"):
+        copytree(root / template_dir, tmp_path / template_dir)
+    h = detect_and_configure_hosts(project_root=tmp_path, apply=False)
     assert "hosts" in h and "codex" in h["hosts"] and "deepseek_harness" in h["hosts"]
 
 

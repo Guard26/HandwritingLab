@@ -99,6 +99,7 @@ export const RenderTab: React.FC<Props> = ({
   const [exportFilename, setExportFilename] = useState('实验报告_手写版');
   const [exportFormat, setExportFormat] = useState<'pdf' | 'png_dir'>('pdf');
   const [exportDir, setExportDir] = useState('');
+  const [saveMethod, setSaveMethod] = useState<'picker' | 'download' | 'server'>('picker');
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState('');
   const exportDialog = useRef<HTMLDialogElement>(null);
@@ -431,12 +432,55 @@ export const RenderTab: React.FC<Props> = ({
 
   const canExport = Boolean(pageData && pageData.preview_dir === previewDir && !rendering && !loadingPage);
   const needsApproval = exportFormat === 'pdf' && state.workflow_status?.approval_valid === false;
+  const pdfInBrowser = exportFormat === 'pdf' && bridge.caps.mode === 'local_http';
+  const showSaveFilePicker = window === window.top ? (window as Window & {
+    showSaveFilePicker?: (options: { suggestedName: string; types: Array<{
+      description: string;
+      accept: Record<string, string[]>;
+    }> }) => Promise<FileSystemFileHandle>;
+  }).showSaveFilePicker : undefined;
+  const saveViaBrowser = pdfInBrowser && saveMethod !== 'server';
+  const chooseLocation = saveViaBrowser && saveMethod === 'picker' && !!showSaveFilePicker;
   const handleExport = async () => {
     if (!canExport || needsApproval) return;
     setExportError('');
     setExporting(true);
     try {
       const appendIds = exportFormat === 'pdf' ? appendCandidates.map((m) => m.id) : [];
+      if (saveViaBrowser) {
+        const name = (exportFilename.trim() || '实验报告').replace(/[\\/:*?"<>|]/g, '_');
+        const filename = /\.pdf$/i.test(name) ? name : `${name}.pdf`;
+        const handle = chooseLocation ? await showSaveFilePicker!.call(window, {
+          suggestedName: filename,
+          types: [{ description: 'PDF 文档', accept: { 'application/pdf': ['.pdf'] } }],
+        }) : null;
+        const response = await bridge.downloadReportPdf({
+          workspace_id: activeWorkspaceId || undefined,
+          expected_preview_dir: previewDir,
+          append_material_ids: appendIds,
+        });
+        if (handle) {
+          if (!response.body) throw new Error('未收到 PDF 内容，请重试。');
+          const writable = await handle.createWritable().catch(async (error) => {
+            await response.body?.cancel().catch(() => {});
+            throw error;
+          });
+          await response.body.pipeTo(writable);
+          notify(`已保存 PDF：${handle.name}`, 'ok');
+        } else {
+          const url = URL.createObjectURL(await response.blob());
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = filename;
+          document.body.append(link);
+          link.click();
+          link.remove();
+          window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+          notify('PDF 已交给浏览器下载。', 'ok');
+        }
+        setShowExport(false);
+        return;
+      }
       const res = await bridge.callTool('hwlab_app_export', {
         src_pdf: pdfPath || undefined,
         preview_dir: previewDir || undefined,
@@ -450,7 +494,13 @@ export const RenderTab: React.FC<Props> = ({
       notify(`第 ③ 步导出完成：${res.exported_path} ${tailMsg}`, 'ok');
       setShowExport(false);
     } catch (e: any) {
-      setExportError(e.message || '导出失败');
+      if (e.name === 'AbortError') return;
+      if (['NotAllowedError', 'NoModificationAllowedError', 'SecurityError'].includes(e.name)
+          || /permission denied|access is denied|拒绝访问|winerror 32/i.test(e.message || '')) {
+        setExportError('无法保存到该位置。请关闭已打开的同名文件，或选择有写入权限的文件夹并使用新文件名。');
+      } else {
+        setExportError(e.message || '导出失败');
+      }
     } finally {
       setExporting(false);
     }
@@ -928,7 +978,19 @@ export const RenderTab: React.FC<Props> = ({
                   <option value="png_dir">逐页 PNG 图片文件夹</option>
                 </select>
               </label>
-              <label style={{ fontSize: 12, color: 'var(--text-sub)' }}>
+              {pdfInBrowser && (
+                <label style={{ fontSize: 12, color: 'var(--text-sub)' }}>
+                  保存方式
+                  <select className="select" style={{ marginTop: 4 }}
+                    value={saveMethod === 'picker' && !showSaveFilePicker ? 'download' : saveMethod}
+                    onChange={(event) => setSaveMethod(event.target.value as typeof saveMethod)}>
+                    {showSaveFilePicker && <option value="picker">选择文件夹和文件名</option>}
+                    <option value="download">浏览器下载</option>
+                    <option value="server">保存到工作区或指定路径</option>
+                  </select>
+                </label>
+              )}
+              {!saveViaBrowser && <label style={{ fontSize: 12, color: 'var(--text-sub)' }}>
                 保存位置（留空使用默认位置）
                 <input
                   className="input"
@@ -937,7 +999,7 @@ export const RenderTab: React.FC<Props> = ({
                   value={exportDir}
                   onChange={(e) => setExportDir(e.target.value)}
                 />
-              </label>
+              </label>}
 
               {exportFormat === 'pdf' && (
                 <div
@@ -980,7 +1042,7 @@ export const RenderTab: React.FC<Props> = ({
                 </button>
                 <button className="btn primary" style={{ flex: 1 }} disabled={exporting || !canExport || needsApproval} onClick={handleExport}>
                   {exporting ? <Loader2 size={14} className="spin" /> : <Download size={14} />}
-                  确认导出
+                  {chooseLocation ? '选择位置并保存' : saveViaBrowser ? '下载 PDF' : '确认导出'}
                 </button>
               </div>
             </div>

@@ -214,6 +214,23 @@ export class HwlabBridge {
     return body.result as T;
   }
 
+  async downloadReportPdf(args: {
+    workspace_id?: string;
+    expected_preview_dir: string;
+    append_material_ids: string[];
+  }): Promise<Response> {
+    const response = await fetch('/api/export/pdf', {
+      method: 'POST',
+      headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(args),
+    });
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw new Error(error.detail || '生成导出 PDF 失败');
+    }
+    return response;
+  }
+
   async uploadTextbookPdf(file: File, title?: string): Promise<any> {
     const fd = new FormData();
     fd.append('file', file);

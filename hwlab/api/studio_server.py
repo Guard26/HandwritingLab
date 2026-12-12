@@ -17,6 +17,7 @@ import os
 import re
 import secrets
 import socket
+import tempfile
 import threading
 import time
 import webbrowser
@@ -25,7 +26,8 @@ from typing import Any, Dict, FrozenSet, Optional, Sequence, Set
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
 from hwlab import __version__
 from hwlab.api.mcp_server import dispatch_tool, load_studio_html
@@ -346,6 +348,45 @@ def create_studio_app(
             return JSONResponse(content={"ok": True, "result": data})
         except HTTPException:
             raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/export/pdf")
+    async def download_pdf(request: Request) -> FileResponse:
+        if _verify_auth(request) != "local":
+            raise HTTPException(status_code=403, detail="请在本机 Studio 导出 PDF")
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="无法读取导出请求") from exc
+        if not isinstance(body, dict) or not isinstance(body.get("expected_preview_dir"), str) or not body["expected_preview_dir"]:
+            raise HTTPException(status_code=400, detail="无法读取导出请求")
+
+        def _prepare() -> FileResponse:
+            staging = tempfile.TemporaryDirectory(prefix="hwlab_pdf_")
+            try:
+                result = dispatch_tool("hwlab_app_export", {
+                    "profile": profile_path,
+                    "workspace_id": body.get("workspace_id"),
+                    "expected_preview_dir": body.get("expected_preview_dir"),
+                    "append_material_ids": body.get("append_material_ids"),
+                    "export_format": "pdf",
+                    "target_dir": staging.name,
+                    "filename": "report.pdf",
+                }, caller_source="studio_ui")
+                return FileResponse(
+                    result["exported_path"], media_type="application/pdf", filename="report.pdf",
+                    headers={"Cache-Control": "no-store"}, background=BackgroundTask(staging.cleanup),
+                )
+            except Exception:
+                staging.cleanup()
+                raise
+
+        try:
+            return await asyncio.to_thread(_prepare)
+        except PermissionError as exc:
+            detail = "无法写入系统临时目录，请检查系统目录权限后重试。" if exc.errno else str(exc)
+            raise HTTPException(status_code=400, detail=detail) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

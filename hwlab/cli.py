@@ -289,6 +289,7 @@ def cmd_render(args: argparse.Namespace) -> int:
         line_step=args.line_step,
         dpi=args.dpi,
         jpeg_quality=args.jpeg_quality,
+        max_pdf_mb=args.max_pdf_mb,
         preview_dir=args.preview_dir,
         no_preview=args.no_preview,
         seed=args.seed,
@@ -696,6 +697,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rd.add_argument("--line-step", type=float, default=None)
     p_rd.add_argument("--dpi", type=float, default=None)
     p_rd.add_argument("--jpeg-quality", type=int, default=None)
+    p_rd.add_argument("--max-pdf-mb", type=float, default=None, help="PDF 大小上限（十进制 MB），小于等于 0 时不限制")
     p_rd.add_argument("--preview-dir", type=str, default=None)
     p_rd.add_argument("--no-preview", action="store_true")
     p_rd.add_argument("--seed", type=int, default=None)

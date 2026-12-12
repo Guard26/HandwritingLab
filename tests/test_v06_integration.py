@@ -867,9 +867,11 @@ def test_alpha_approval_version_and_export_receipt():
         render = dict(input_md=str(report), paper="blank_a4", no_gpu=True, no_preview=True, **scope)
         body = Path(run_render_markdown(**render)["pdf_path"])
         assert body.is_relative_to(directory)
+        original_body = body.read_bytes()
         result = run_export_output(src_pdf=str(body), **scope)
         assert result["appended_pages"] == 1
-        original_body = body.read_bytes()
+        assert result["page_format"] == "A4"
+        assert body.read_bytes() == original_body
         body.write_bytes(original_body + b"changed")
         with check.assertRaisesRegex(ValueError, "审批记录"):
             run_export_output(src_pdf=str(body), **scope)
@@ -883,6 +885,67 @@ def test_alpha_approval_version_and_export_receipt():
         Path(current["snapshot_md_path"]).unlink()
         with check.assertRaisesRegex(ValueError, "快照"):
             run_render_markdown(**render)
+
+
+def test_export_approved_body_without_attachments(tmp_path, monkeypatch):
+    from unittest import TestCase
+
+    import pymupdf
+
+    from hwlab.render.engine import HandwrittenReportEngine
+    from hwlab.render.pdf_export import A4_PORTRAIT
+
+    profile = str(_make_isolated_profile(tmp_path))
+    workspace = run_create_workspace("PDF export acceptance", profile_path=profile)
+    scope = {"workspace_id": workspace["workspace_id"], "profile_path": profile}
+    directory = Path(workspace["workspace_dir"])
+    report = directory / "reports" / "period.md"
+    workflow = ExperimentWorkflow.load_or_create(directory / "experiment_state.json", spec={
+        "title": "周期测量",
+        "measurements": [{"name": "周期", "symbol": "T", "unit": "s", "values": [0.5], "instrument_error": 0.005}],
+    })
+    workflow.run_analysis(out_json=directory / "analysis_summary.json")
+    workflow.build_draft(out_md=report, include_sections_1_to_3=False)
+    approval = run_exp_approve_report(
+        md_path=str(report), expected_hash=run_read_markdown(str(report), **scope)["content_hash"],
+        paper="blank_a4", **scope,
+    )["approval"]
+    render = dict(input_md=str(report), paper="blank_a4", no_gpu=True, no_preview=True, **scope)
+    current = run_render_markdown(**render)
+    current_pdf = Path(current["pdf_path"])
+    current_bytes = current_pdf.read_bytes()
+    copied = run_export_output(append_material_ids=[], **scope)
+    assert copied["compressed"] is False and copied["compression_info"]["passes"] == 0
+    assert Path(copied["exported_path"]).read_bytes() == current_bytes
+
+    # Register a legacy body through the regular render receipt path. The
+    # approval hashes the same report and the receipt hashes the old PDF bytes.
+    real_save = HandwrittenReportEngine.save
+
+    def save_legacy(self, *args, **kwargs):
+        info = real_save(self, *args, **kwargs)
+        with pymupdf.open() as pdf:
+            pdf.new_page(width=612, height=792).insert_text((72, 72), "Legacy body")
+            pdf.save(info["pdf_path"])
+        return info
+
+    with monkeypatch.context() as patch:
+        patch.setattr(HandwrittenReportEngine, "save", save_legacy)
+        legacy = run_render_markdown(**render)
+    source = Path(legacy["pdf_path"])
+    original = source.read_bytes()
+    assert legacy["approval_hash"] == approval["approval_hash"]
+    for _ in range(2):
+        export = run_export_output(append_material_ids=[], **scope)
+        assert source.read_bytes() == original
+        assert export["appended_pages"] == 0
+        with pymupdf.open(export["exported_path"]) as pdf:
+            assert abs(pdf[0].rect.width - A4_PORTRAIT[0]) < 0.02
+            assert abs(pdf[0].rect.height - A4_PORTRAIT[1]) < 0.02
+            assert pdf[0].get_text().strip() == "Legacy body"
+    with TestCase().assertRaisesRegex(ValueError, "不能覆盖已审正文"):
+        run_export_output(filename=source.name, target_dir=str(source.parent), **scope)
+    assert source.read_bytes() == original
 
 
 def test_alpha_workspace_editor_and_heartbeat():
