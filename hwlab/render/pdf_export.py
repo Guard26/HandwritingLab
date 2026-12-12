@@ -358,6 +358,7 @@ def _finish_pdf(
 
 def write_image_pdf(
     images: Sequence[Image.Image], destination: Path, quality: int, max_mb: float,
+    *, overwrite: bool = True,
 ) -> dict[str, Any]:
     import pymupdf
 
@@ -368,7 +369,8 @@ def write_image_pdf(
             for image in images:
                 _add_image_page(doc, image, quality)
             doc.save(baseline, **_SAVE_OPTIONS)
-        return _finish_pdf(baseline, destination, len(images), max_mb, quality, expected_pages=len(images))
+        return _finish_pdf(baseline, destination, len(images), max_mb, quality,
+                           expected_pages=len(images), overwrite=overwrite)
 
 
 def export_pdf(

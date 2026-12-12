@@ -675,17 +675,28 @@ def run_render_markdown(
         cpu_layout_sec = round(time.perf_counter() - t_cpu0, 3)
 
         out_pdf_p = Path(output_pdf).resolve() if output_pdf else ((ws_root / "output" if ws_root else profile.paths.output_dir) / f"{md_path.stem}_手写版.pdf")
-        prev_p = None if no_preview else (Path(preview_dir).resolve() if preview_dir else (out_pdf_p.parent / f"{out_pdf_p.stem}_pages"))
-        if prev_p is not None and ws_root and not preview_dir:
-            out_pdf_p.parent.mkdir(parents=True, exist_ok=True)
-            prev_p = Path(tempfile.mkdtemp(prefix=f"{out_pdf_p.stem}_", suffix="_pages", dir=out_pdf_p.parent))
         eff_dpi = float(dpi if dpi is not None else profile.render.dpi)
         eff_q = int(jpeg_quality if jpeg_quality is not None else profile.render.jpeg_quality)
 
         with file_lock(out_pdf_p):
+            if output_pdf and out_pdf_p.exists():
+                raise FileExistsError("指定的渲染目标已存在，请使用新文件名以保留原件")
+            out_pdf_p = _unused_output_path(out_pdf_p)
+            prev_p = None
+            if not no_preview:
+                if preview_dir:
+                    prev_p = Path(preview_dir).resolve()
+                    if any(prev_p.glob("page_*.png")) or (prev_p / "layout_boxes.json").exists():
+                        raise FileExistsError("指定预览目录已有页面，请使用新目录")
+                elif ws_root:
+                    out_pdf_p.parent.mkdir(parents=True, exist_ok=True)
+                    prev_p = Path(tempfile.mkdtemp(prefix=f"{out_pdf_p.stem}_", suffix="_pages", dir=out_pdf_p.parent))
+                else:
+                    prev_p = out_pdf_p.parent / f"{out_pdf_p.stem}_pages"
             save_info = engine.save(
                 out_pdf_p, preview_dir=prev_p, dpi=eff_dpi, jpeg_quality=eff_q,
                 max_pdf_mb=profile.render.max_pdf_mb if max_pdf_mb is None else max_pdf_mb,
+                overwrite_pdf=False,
             )
             body_hash = sha256_file(out_pdf_p)
 
@@ -792,11 +803,14 @@ def run_preview_markdown(
             out_pdf_p = raw_out if raw_out.stem.endswith("_draft_preview") else (raw_out.parent / f"{raw_out.stem}_draft_preview.pdf")
         else:
             out_pdf_p = profile.paths.output_dir / f"{md_path.stem}_draft_preview.pdf"
-        prev_p = out_pdf_p.parent / f"{out_pdf_p.stem}_pages"
-        save_info = engine.save(
-            out_pdf_p, preview_dir=prev_p, dpi=profile.render.dpi, jpeg_quality=profile.render.jpeg_quality,
-            max_pdf_mb=profile.render.max_pdf_mb if max_pdf_mb is None else max_pdf_mb,
-        )
+        with file_lock(out_pdf_p):
+            out_pdf_p = _unused_output_path(out_pdf_p, stem_suffix="_draft_preview")
+            prev_p = out_pdf_p.parent / f"{out_pdf_p.stem}_pages"
+            save_info = engine.save(
+                out_pdf_p, preview_dir=prev_p, dpi=profile.render.dpi, jpeg_quality=profile.render.jpeg_quality,
+                max_pdf_mb=profile.render.max_pdf_mb if max_pdf_mb is None else max_pdf_mb,
+                overwrite_pdf=False,
+            )
     finally:
         if is_shared:
             _BACKEND_POOL.touch()
@@ -1328,15 +1342,24 @@ def run_studio_state(
     materials = [{**_material_view(m), "missing": not Path(m.get("path") or "").is_file()} for m in raw_mats]
 
     workflow_status: Optional[Dict[str, Any]] = None
-    if ws_dir is not None and (ws_dir / "experiment_state.json").exists():
+    state_path = ws_dir / "experiment_state.json" if ws_dir is not None else (
+        _state_for_markdown(Path(active_md)) if active_md else None
+    )
+    if state_path is not None and state_path.is_file():
         try:
             from hwlab.experiment import ExperimentWorkflow
 
-            workflow = ExperimentWorkflow.load_or_create(ws_dir / "experiment_state.json")
+            workflow = ExperimentWorkflow.load_or_create(state_path)
             snap = workflow.snapshot()
             if snap["approval_valid"]:
                 try:
-                    selected, raw = _collect_workspace_approval_paths(profile, active_ws_id)
+                    selected, raw = _collect_workspace_approval_paths(
+                        profile, active_ws_id, md_path=Path(active_md) if active_md else None,
+                    )
+                    if not active_ws_id and not raw:
+                        context = (workflow.approval or {}).get("context") or {}
+                        selected = context.get("attachments", selected)
+                        raw = context.get("raw_material_paths", raw)
                     workflow.assert_ready_for_render(require_approval=True, attachments=selected, raw_material_paths=raw, invalidate_stale=False)
                 except (OSError, ValueError) as exc:
                     snap.update(approval_valid=False, ready_for_final_pdf=False, approval_stale_reason=str(exc))
@@ -2225,6 +2248,16 @@ def _append_attachments_to_pdf(
     return export_pdf(src_pdf, dst_pdf, append_files, body, max_pdf_mb)
 
 
+def _unused_output_path(path: Path, stem_suffix: str = "") -> Path:
+    candidate = path
+    index = 2
+    while candidate.exists() or candidate.is_symlink():
+        stem = path.stem.removesuffix(stem_suffix) if stem_suffix else path.stem
+        candidate = path.with_name(f"{stem}_{index}{stem_suffix}{path.suffix}")
+        index += 1
+    return candidate
+
+
 def run_export_output(
     src_pdf: Optional[str] = None,
     preview_dir: Optional[str] = None,
@@ -2370,11 +2403,7 @@ def run_export_output(
                 raise ValueError("导出文件不能覆盖已审正文，请指定其他文件名")
             if filename and (dst.exists() or dst.is_symlink()):
                 raise FileExistsError("导出目标已存在，请选择其他文件名")
-            base = dst
-            index = 2
-            while dst.exists() or dst.is_symlink():
-                dst = base.with_name(f"{base.stem}_{index}{base.suffix}")
-                index += 1
+            dst = _unused_output_path(dst)
             merge_info = _append_attachments_to_pdf(
                 pdf_p, dst, merge_paths, body,
                 max_pdf_mb=profile.render.max_pdf_mb if max_pdf_mb is None else max_pdf_mb,
@@ -2453,6 +2482,14 @@ def _workflow_for_summary(state: Path, summary_path: str):
     return workflow
 
 
+def _inline_summary_root(profile: ProfileConfig, summary: Dict[str, Any]) -> Path:
+    from hwlab.experiment import compute_spec_hash
+
+    spec_hash = summary.get("spec_hash")
+    key = spec_hash if isinstance(spec_hash, str) and re.fullmatch(r"[a-f0-9]{64}", spec_hash) else compute_spec_hash(summary)
+    return profile.paths.output_dir / "experiments" / key
+
+
 def run_analyze_experiment(
     spec: Optional[Dict[str, Any]] = None,
     spec_path: Optional[str] = None,
@@ -2462,7 +2499,7 @@ def run_analyze_experiment(
     profile_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """运行确定性物理实验数据处理，记录不确定度依据、异常值比较、量纲和 OCR 溯源。"""
-    from hwlab.experiment import ExperimentWorkflow, analyze_experiment, load_experiment_spec
+    from hwlab.experiment import ExperimentWorkflow, analyze_experiment, compute_spec_hash, load_experiment_spec
 
     profile = ProfileConfig.load(profile_path)
     src = spec if spec is not None else spec_path
@@ -2470,6 +2507,8 @@ def run_analyze_experiment(
         raise ValueError("必须提供结构化 spec 字典或 spec_path 文件路径")
     root = _experiment_root(profile, workspace_dir, state_path or (spec_path if spec is None else None),
                             spec_path if spec is None else None, out_json)
+    if isinstance(src, dict) and not (workspace_dir or state_path or out_json):
+        root = root / "experiments" / compute_spec_hash(src)
     dst = Path(out_json).resolve() if out_json else root / "analysis_summary.json"
     eff_state: Optional[Path] = Path(state_path).resolve() if state_path else None
     if eff_state is None and (workspace_dir or _resolve_workspace_for_path(profile, root)
@@ -2495,7 +2534,11 @@ def run_plot_experiment(
     from hwlab.experiment import plot_experiment_assets
 
     profile = ProfileConfig.load(profile_path)
-    root = _experiment_root(profile, workspace_dir, state_path or summary_path, summary_path, out_dir)
+    hinted_path = summary.get("summary_path") if summary is not None else None
+    source_path = summary_path or hinted_path
+    root = _experiment_root(profile, workspace_dir, state_path or source_path, source_path, out_dir)
+    if summary is not None and not (workspace_dir or source_path or state_path or out_dir):
+        root = _inline_summary_root(profile, summary)
     src = summary if summary is not None else summary_path
     if src is None:
         default_sum = root / "analysis_summary.json"
@@ -2527,7 +2570,11 @@ def run_generate_report_draft(
     from hwlab.experiment import generate_report_draft
 
     profile = ProfileConfig.load(profile_path)
-    root = _experiment_root(profile, workspace_dir, state_path or summary_path, summary_path, out_md, figures_dir)
+    hinted_path = summary.get("summary_path") if summary is not None else None
+    source_path = summary_path or hinted_path
+    root = _experiment_root(profile, workspace_dir, state_path or source_path, source_path, out_md, figures_dir)
+    if summary is not None and not (workspace_dir or source_path or state_path or out_md or figures_dir):
+        root = _inline_summary_root(profile, summary)
     src = summary if summary is not None else summary_path
     if src is None:
         default_sum = root / "analysis_summary.json"
@@ -2715,7 +2762,9 @@ def run_exp_approve_report(
             raise ValueError("工作区与审批状态不匹配")
         p = canonical
     else:
-        p = _resolve_exp_state_path(state_path=state_path, workspace_dir=workspace_dir, profile_path=profile_path)
+        p = _state_for_markdown(Path(md_path).resolve()) if md_path and not (state_path or workspace_dir) else None
+        if p is None:
+            p = _resolve_exp_state_path(state_path=state_path, workspace_dir=workspace_dir, profile_path=profile_path)
     if not p.is_file():
         raise FileNotFoundError(f"未找到实验工作流状态文件: {p}")
     wf = ExperimentWorkflow.load_or_create(p)

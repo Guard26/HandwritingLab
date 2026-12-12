@@ -632,6 +632,7 @@ class HandwrittenReportEngine:
         dpi: float = 220.0,
         jpeg_quality: int = 86,
         max_pdf_mb: float = 20.0,
+        overwrite_pdf: bool = True,
     ) -> Dict[str, Any]:
         from hwlab.render.pdf_export import write_image_pdf
 
@@ -639,7 +640,7 @@ class HandwrittenReportEngine:
         pil_pages = [Image.fromarray(p) for p in self.pages]
         # Keep dpi as a caller-compatible argument. A4 fixes the physical size
         # and the original canvas pixels determine the initial image density.
-        pdf_info = write_image_pdf(pil_pages, out_pdf_path, int(jpeg_quality), max_pdf_mb)
+        pdf_info = write_image_pdf(pil_pages, out_pdf_path, int(jpeg_quality), max_pdf_mb, overwrite=overwrite_pdf)
 
         preview_paths: List[str] = []
         layout_boxes_path: Optional[str] = None

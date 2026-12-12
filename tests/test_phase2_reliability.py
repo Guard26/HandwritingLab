@@ -1,9 +1,17 @@
 from pathlib import Path
+import json
+import socket
+import threading
+import time
+from urllib.error import HTTPError
+from urllib.request import Request, ProxyHandler, build_opener
 
 import pytest
 import pymupdf
+import uvicorn
 
 from hwlab.api.mcp_server import dispatch_tool
+from hwlab.api.studio_server import create_studio_app
 from hwlab.service import (
     run_analyze_experiment,
     run_create_workspace,
@@ -12,7 +20,38 @@ from hwlab.service import (
     run_plot_experiment,
     run_manage_materials,
     run_render_markdown,
+    run_studio_state,
 )
+
+
+@pytest.fixture
+def studio_http(synthetic_glyph_profile):
+    app = create_studio_app(profile_path=synthetic_glyph_profile, session_token="synthetic-local",
+                            lan_token="synthetic-lan")
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        base = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            for _ in range(50):
+                if server.started:
+                    break
+                time.sleep(0.02)
+            assert server.started
+            opener = build_opener(ProxyHandler({}))
+
+            def post(path, body, token="synthetic-local"):
+                return opener.open(Request(
+                    base + path, json.dumps(body).encode(),
+                    {"Content-Type": "application/json", "X-HWLAB-Token": token},
+                ), timeout=10)
+
+            yield post
+        finally:
+            server.should_exit = True
+            thread.join(5)
 
 
 def test_interleaved_experiment_outputs_stay_in_their_workspaces(synthetic_glyph_profile):
@@ -96,3 +135,73 @@ def test_mixed_import_requires_confirmation_and_excludes_handouts(tmp_path, synt
     with pymupdf.open(result["exported_path"]) as exported:
         assert len(exported) == 2
         assert "signed_raw_record" in exported[-1].get_text()
+
+
+def test_inline_summaries_keep_their_experiment_scope(synthetic_glyph_profile):
+    profile = synthetic_glyph_profile
+
+    def generate(value):
+        summary = run_analyze_experiment(spec={
+            "title": "同名实验", "measurements": [
+                {"symbol": "T", "unit": "s", "values": [value], "resolution": 0.01},
+            ],
+        }, profile_path=profile)
+        summary_file = Path(summary["summary_path"])
+        serialized = {key: value for key, value in summary.items() if key != "summary_path"}
+        draft = run_generate_report_draft(summary=serialized, profile_path=profile)
+        plots = run_plot_experiment(summary=summary, profile_path=profile)
+        return [summary_file, Path(draft["md_path"]), Path(plots["figures"][0]["path"])]
+
+    first = generate(0.55)
+    contents = [item.read_bytes() for item in first]
+    second = generate(0.66)
+    assert set(first).isdisjoint(second)
+    assert [item.read_bytes() for item in first] == contents
+
+
+def test_studio_can_approve_standalone_experiment_and_export_its_snapshot(tmp_path, synthetic_glyph_profile, studio_http):
+    profile = synthetic_glyph_profile
+    directory = tmp_path / "standalone"
+    directory.mkdir()
+    raw = directory / "raw.pdf"
+    with pymupdf.open() as doc:
+        doc.new_page().insert_text((72, 72), "STANDALONE FROZEN ATTACHMENT")
+        doc.save(raw)
+    run_analyze_experiment(spec={"title": "Synthetic Lab", "measurements": [
+        {"symbol": "T", "unit": "s", "values": [0.50, 0.51], "resolution": 0.01},
+    ]}, workspace_dir=str(directory), profile_path=profile)
+    draft = run_generate_report_draft(workspace_dir=str(directory), profile_path=profile, include_sections_1_to_3=False)
+    md = draft["md_path"]
+    material = run_manage_materials(action="add_paths", kind="raw_data", md_path=md, paths=[str(raw)],
+                                    profile_path=profile)["materials"][0]
+    assert run_studio_state(md_path=md, profile_path=profile)["workflow_status"]["approval_valid"] is False
+    with studio_http("/api/tool/hwlab_app_approve_report", {"md_path": md, "paper": "blank_a4"}) as response:
+        approval = json.load(response)["result"]
+    assert approval["approval"]["snapshot_attachments"]
+    rendered = run_render_markdown(input_md=md, profile_path=profile, paper="blank_a4", no_gpu=True, qa_enabled=False)
+    payload = {
+        "expected_preview_dir": str(Path(rendered["preview_paths"][0]).parent),
+        "append_material_ids": [material["id"]],
+    }
+    with studio_http("/api/export/pdf", payload) as response:
+        with pymupdf.open(stream=response.read(), filetype="pdf") as report:
+            assert "STANDALONE FROZEN ATTACHMENT" in report[-1].get_text()
+            assert int(response.headers["X-HWLAB-Total-Pages"]) == len(report)
+            assert response.headers["X-HWLAB-Attachment-Pages"] == "1"
+    with pytest.raises(HTTPError) as denied:
+        studio_http("/api/export/pdf", payload, token="synthetic-lan")
+    assert denied.value.code == 403
+
+
+def test_render_destination_cannot_replace_an_existing_original(tmp_path, synthetic_glyph_profile):
+    source = tmp_path / "report.md"
+    source.write_text("# Render target regression", encoding="utf-8")
+    original = tmp_path / "original.pdf"
+    with pymupdf.open() as doc:
+        doc.new_page().insert_text((72, 72), "PROTECTED RECORD")
+        doc.save(original)
+    before = original.read_bytes()
+    with pytest.raises((ValueError, FileExistsError)):
+        run_render_markdown(input_md=str(source), output_pdf=str(original), profile_path=synthetic_glyph_profile,
+                            no_gpu=True, qa_enabled=False, no_preview=True)
+    assert original.read_bytes() == before

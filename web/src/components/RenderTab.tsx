@@ -454,6 +454,10 @@ export const RenderTab: React.FC<Props> = ({
           suggestedName: filename,
           types: [{ description: 'PDF 文档', accept: { 'application/pdf': ['.pdf'] } }],
         }) : null;
+        const protectedNames = [pdfPath.split(/[\\/]/).pop(), ...materials.map((m) => m.name)];
+        if (handle && protectedNames.some((name) => name?.toLowerCase() === handle.name.toLowerCase())) {
+          throw new Error('所选文件名与正文或已登记材料同名，请使用新文件名以保留原件。');
+        }
         const response = await bridge.downloadReportPdf({
           workspace_id: activeWorkspaceId || undefined,
           expected_preview_dir: previewDir,
