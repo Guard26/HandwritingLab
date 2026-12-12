@@ -376,7 +376,14 @@ def create_studio_app(
                 }, caller_source="studio_ui")
                 return FileResponse(
                     result["exported_path"], media_type="application/pdf", filename="report.pdf",
-                    headers={"Cache-Control": "no-store"}, background=BackgroundTask(staging.cleanup),
+                    headers={
+                        "Cache-Control": "no-store",
+                        "X-HWLAB-Body-Pages": str(result["body_pages"]),
+                        "X-HWLAB-Attachment-Pages": str(result["appended_pages"]),
+                        "X-HWLAB-Total-Pages": str(result["total_pages"]),
+                        "X-HWLAB-PDF-Over-Limit": "1" if result.get("compression_warning") else "0",
+                    },
+                    background=BackgroundTask(staging.cleanup),
                 )
             except Exception:
                 staging.cleanup()

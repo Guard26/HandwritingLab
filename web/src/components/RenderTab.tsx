@@ -96,12 +96,13 @@ export const RenderTab: React.FC<Props> = ({
 
   // 第 ③ 步集成导出悬浮弹窗（原始实验数据记录固定自动附在 PDF 末尾，零冗余开关！）
   const [showExport, setShowExport] = useState(false);
-  const [exportFilename, setExportFilename] = useState('实验报告_手写版');
+  const [exportFilename, setExportFilename] = useState('');
   const [exportFormat, setExportFormat] = useState<'pdf' | 'png_dir'>('pdf');
   const [exportDir, setExportDir] = useState('');
   const [saveMethod, setSaveMethod] = useState<'picker' | 'download' | 'server'>('picker');
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState('');
+  const [exportNotice, setExportNotice] = useState('');
   const exportDialog = useRef<HTMLDialogElement>(null);
   const exportButton = useRef<HTMLButtonElement>(null);
 
@@ -130,10 +131,8 @@ export const RenderTab: React.FC<Props> = ({
     setPageData(null);
     setPageNum(1);
     setShowExport(false);
-    if (state.session.last_pdf) {
-      const base = state.session.last_pdf.split(/[\\/]/).pop()?.replace(/\.pdf$/i, '');
-      if (base) setExportFilename(base + "_final");
-    }
+    setExportFilename('');
+    setExportNotice('');
   }, [state.session.last_preview_dir, state.session.last_pdf]);
 
   const pageRequest = useRef(0);
@@ -263,10 +262,7 @@ export const RenderTab: React.FC<Props> = ({
       setPreviewDir(newPrev);
       setPageData(null);
       setPageNum(1);
-      if (newPdf) {
-        const base = newPdf.split(/[\\/]/).pop()?.replace(/\.pdf$/i, '');
-        if (base) setExportFilename(base + "_final");
-      }
+      setExportFilename('');
       await onRefreshState();
       notify(
         `渲染完成：共 ${res.pages} 页（耗时 ${res.total_seconds}s，GPU 新补字 ${res.gpu_stats?.generated_images || 0} 张）`,
@@ -441,14 +437,18 @@ export const RenderTab: React.FC<Props> = ({
   }).showSaveFilePicker : undefined;
   const saveViaBrowser = pdfInBrowser && saveMethod !== 'server';
   const chooseLocation = saveViaBrowser && saveMethod === 'picker' && !!showSaveFilePicker;
+  const suggestedFilename = (pdfPath.split(/[\\/]/).pop()?.replace(/\.pdf$/i, '') || '实验报告') + '_final';
+  const pageSummary = (body: number, attachments: number, total: number) =>
+    `正文 ${body} 页，附件 ${attachments} 页，共 ${total} 页。`;
   const handleExport = async () => {
     if (!canExport || needsApproval) return;
     setExportError('');
+    setExportNotice('');
     setExporting(true);
     try {
       const appendIds = exportFormat === 'pdf' ? appendCandidates.map((m) => m.id) : [];
       if (saveViaBrowser) {
-        const name = (exportFilename.trim() || '实验报告').replace(/[\\/:*?"<>|]/g, '_');
+        const name = (exportFilename.trim() || suggestedFilename).replace(/[\\/:*?"<>|]/g, '_');
         const filename = /\.pdf$/i.test(name) ? name : `${name}.pdf`;
         const handle = chooseLocation ? await showSaveFilePicker!.call(window, {
           suggestedName: filename,
@@ -478,6 +478,11 @@ export const RenderTab: React.FC<Props> = ({
           window.setTimeout(() => URL.revokeObjectURL(url), 1000);
           notify('PDF 已交给浏览器下载。', 'ok');
         }
+        setExportNotice(pageSummary(
+          Number(response.headers.get('X-HWLAB-Body-Pages')),
+          Number(response.headers.get('X-HWLAB-Attachment-Pages')),
+          Number(response.headers.get('X-HWLAB-Total-Pages')),
+        ) + (response.headers.get('X-HWLAB-PDF-Over-Limit') === '1' ? ' PDF 仍超过配置的大小上限。' : ''));
         setShowExport(false);
         return;
       }
@@ -490,8 +495,11 @@ export const RenderTab: React.FC<Props> = ({
         append_material_ids: appendIds,
         workspace_id: activeWorkspaceId || undefined,
       });
-      const tailMsg = res.appended_pages ? `（含末尾 ${res.appended_pages} 页原始记录，共 ${res.total_pages} 页）` : '';
-      notify(`第 ③ 步导出完成：${res.exported_path} ${tailMsg}`, 'ok');
+      setExportNotice(exportFormat === 'pdf'
+        ? pageSummary(res.body_pages, res.appended_pages, res.total_pages)
+            + (res.compression_warning ? ` ${res.compression_warning}` : '')
+        : `共 ${res.pages} 页。`);
+      notify(`导出完成：${res.exported_path}`, 'ok');
       setShowExport(false);
     } catch (e: any) {
       if (e.name === 'AbortError') return;
@@ -606,6 +614,7 @@ export const RenderTab: React.FC<Props> = ({
         </div>
       </div>
 
+      {exportNotice && <div role="status" className="review-checks">{exportNotice}</div>}
       {/* 审批失效及时警告条 */}
       {state.workflow_status && !state.workflow_status.approval_valid && state.workflow_status.approval_stale_reason && (
         <div
@@ -963,6 +972,7 @@ export const RenderTab: React.FC<Props> = ({
                   className="input"
                   style={{ marginTop: 4 }}
                   value={exportFilename}
+                  placeholder={exportFormat === 'pdf' ? suggestedFilename : '使用当前预览目录名'}
                   onChange={(e) => setExportFilename(e.target.value)}
                 />
               </label>
@@ -1018,13 +1028,11 @@ export const RenderTab: React.FC<Props> = ({
                     随 PDF 导出的附件（{appendCandidates.length} 份）
                   </div>
                   {appendCandidates.length > 0 ? (
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                    <ol style={{ margin: 0, paddingInlineStart: 20 }}>
                       {appendCandidates.map((m) => (
-                        <span key={m.id} className="pill ok" style={{ fontSize: 11 }}>
-                          {m.name}
-                        </span>
+                        <li key={m.id}>{m.name}{m.missing ? '（文件缺失）' : ''}</li>
                       ))}
-                    </div>
+                    </ol>
                   ) : (
                     <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                       当前清单没有附件。

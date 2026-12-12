@@ -51,6 +51,7 @@ from hwlab.service import (
     run_manage_workspaces,
     run_plot_experiment,
     run_render_markdown,
+    run_export_output,
     run_repair_glyphs,
     run_search_textbook,
     run_sheet_coverage,
@@ -611,6 +612,22 @@ def build_parser() -> argparse.ArgumentParser:
     diagnostics.add_argument("-o", "--output", default=None, help="JSON 输出路径；省略时打印至终端")
     diagnostics.set_defaults(func=cmd_diagnostics)
 
+    export = sub.add_parser("export", help="导出已渲染的 PDF 或逐页 PNG")
+    export.add_argument("--pdf", help="正文 PDF；省略则使用该工作区或会话最后渲染的 PDF")
+    export.add_argument("--preview-dir")
+    export.add_argument("--format", choices=("pdf", "png_dir"), default="pdf")
+    export.add_argument("--target-dir")
+    export.add_argument("--filename")
+    export.add_argument("--workspace-id")
+    export.add_argument("--profile")
+    export.add_argument("--max-pdf-mb", type=float)
+    attachments = export.add_mutually_exclusive_group()
+    attachments.add_argument("--append", action="append", help="按给定顺序追加附件路径，可重复")
+    attachments.add_argument("--material-id", action="append", help="按给定顺序追加已勾选材料，可重复")
+    attachments.add_argument("--no-attachments", action="store_true")
+    export.add_argument("--json", action="store_true")
+    export.set_defaults(func=cmd_export)
+
     p_doc = sub.add_parser("doctor", help="体检全硬件(CUDA/XPU/MPS/CPU)、底模、个人权重、字库与字体环境")
     p_doc.add_argument("--profile", type=str, default=None)
     p_doc.add_argument("--json", action="store_true")
@@ -904,6 +921,30 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def cmd_export(args: argparse.Namespace) -> int:
+    try:
+        result = run_export_output(
+            src_pdf=args.pdf, preview_dir=args.preview_dir, export_format=args.format,
+            target_dir=args.target_dir, filename=args.filename, workspace_id=args.workspace_id,
+            profile_path=args.profile, max_pdf_mb=args.max_pdf_mb,
+            append_files=args.append, append_material_ids=[] if args.no_attachments else args.material_id,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"导出失败：{exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        _emit_json(result)
+    else:
+        print(f"已导出：{result['exported_path']}")
+        if args.format == "pdf":
+            print(f"正文 {result['body_pages']} 页，附件 {result['appended_pages']} 页，共 {result['total_pages']} 页。")
+            if result.get("compression_warning"):
+                print(result["compression_warning"])
+        else:
+            print(f"共 {result['pages']} 页。")
+    return 0
+
+
 def cmd_diagnostics(args: argparse.Namespace) -> int:
     report = diagnostics_report(args.profile)
     if args.output:
@@ -917,7 +958,7 @@ def cmd_diagnostics(args: argparse.Namespace) -> int:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command in {"bootstrap", "setup-models", "doctor", "sheet", "train", "render", "ingest", "exp"}:
+    if args.command in {"bootstrap", "setup-models", "doctor", "sheet", "train", "render", "export", "ingest", "exp"}:
         return run_recorded(
             args.func.__name__.removeprefix("cmd_"), "cli", getattr(args, "profile", None),
             lambda: int(args.func(args)),

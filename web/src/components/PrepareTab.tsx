@@ -68,6 +68,24 @@ export const PrepareTab: React.FC<Props> = ({
   const [creatingWs, setCreatingWs] = useState(false);
 
   const materials: ExperimentMaterial[] = state.materials || [];
+  const attachments = materials.filter((material) => material.append_to_pdf);
+  const moveAttachment = async (id: string, direction: number) => {
+    const ids = attachments.map((item) => item.id);
+    const from = ids.indexOf(id);
+    const to = from + direction;
+    if (from < 0 || to < 0 || to >= ids.length) return;
+    [ids[from], ids[to]] = [ids[to], ids[from]];
+    let index = 0;
+    try {
+      await bridge.callTool('hwlab_app_materials', {
+        action: 'reorder', ordered_ids: materials.map((item) => item.append_to_pdf ? ids[index++] : item.id),
+        workspace_id: state.active_workspace_id, md_path: activeMd,
+      });
+      await onRefreshState();
+    } catch (error: any) {
+      notify(error.message || '调整附件顺序失败', 'err');
+    }
+  };
 
   useEffect(() => {
     const onDocClick = (ev: MouseEvent) => {
@@ -484,6 +502,7 @@ export const PrepareTab: React.FC<Props> = ({
                       >
                         {m.name}
                       </span>
+                      {m.missing && <span className="pill warn">文件缺失</span>}
                       <span className="pill tabular" style={{ padding: '1px 7px', fontSize: 11 }}>
                         {m.size_kb} KB
                       </span>
@@ -521,6 +540,14 @@ export const PrepareTab: React.FC<Props> = ({
                               }
                             }} /> 附入 PDF
                         </label>
+                      )}
+                      {m.append_to_pdf && (
+                        <>
+                          <button className="btn sm" aria-label={`上移附件：${m.name}`}
+                            disabled={attachments[0]?.id === m.id} onClick={() => moveAttachment(m.id, -1)}>↑</button>
+                          <button className="btn sm" aria-label={`下移附件：${m.name}`}
+                            disabled={attachments.at(-1)?.id === m.id} onClick={() => moveAttachment(m.id, 1)}>↓</button>
+                        </>
                       )}
                       <button className="btn sm ghost" style={{ padding: 2 }} onClick={() => handleRemoveMaterial(m.id)}>
                         <Trash2 size={12} />

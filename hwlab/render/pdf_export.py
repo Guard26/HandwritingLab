@@ -130,11 +130,16 @@ def _append_file(doc: Any, path: Path) -> None:
         with _open_pdf(path, attachment=True) as src:
             _append_pdf_pages(doc, src)
     elif ext in _IMAGE_EXTENSIONS:
-        with Image.open(path) as image:
-            oriented = ImageOps.exif_transpose(image).convert("RGBA")
-            rgb = Image.new("RGB", oriented.size, "white")
-            rgb.paste(oriented, mask=oriented.getchannel("A"))
-            _add_image_page(doc, rgb, quality=90, margin=24)
+        try:
+            with Image.open(path) as image:
+                oriented = ImageOps.exif_transpose(image).convert("RGBA")
+                rgb = Image.new("RGB", oriented.size, "white")
+                rgb.paste(oriented, mask=oriented.getchannel("A"))
+                _add_image_page(doc, rgb, quality=90, margin=24)
+        except OSError as exc:
+            if exc.errno:
+                raise
+            raise ValueError(f"图片附件 {path.name} 无法读取，文件可能已损坏") from exc
     else:
         raise ValueError(f"不支持追加此附件格式: {ext}")
 
@@ -274,7 +279,12 @@ def _metadata(
     return result
 
 
-def _publish_pdf(candidate: Path, destination: Path, overwrite: bool) -> None:
+def _publish_pdf(candidate: Path, destination: Path, overwrite: bool, expected_pages: int) -> None:
+    import pymupdf
+
+    with pymupdf.open(candidate) as verified:
+        if verified.is_repaired or len(verified) != expected_pages:
+            raise ValueError(f"导出页数校验失败，预期 {expected_pages} 页，实际 {len(verified)} 页")
     if overwrite:
         candidate.replace(destination)
     elif os.name == "nt":
@@ -285,7 +295,7 @@ def _publish_pdf(candidate: Path, destination: Path, overwrite: bool) -> None:
 
 def _finish_pdf(
     baseline: Path, destination: Path, body_pages: int, max_mb: float, initial_quality: int | None = None,
-    *, overwrite: bool = True,
+    *, expected_pages: int, overwrite: bool = True,
 ) -> dict[str, Any]:
     import pymupdf
 
@@ -296,7 +306,7 @@ def _finish_pdf(
     warning = None
     with ExitStack() as temporary_files:
         if hard_limit is None or original < hard_limit:
-            _publish_pdf(baseline, destination, overwrite)
+            _publish_pdf(baseline, destination, overwrite, expected_pages)
             return _metadata(original, original, max_mb, quality=initial_quality)
         target = max(1, int(hard_limit * 0.96))
         candidate = temporary_files.enter_context(_temporary_pdf(destination))
@@ -342,7 +352,7 @@ def _finish_pdf(
                 break
         if best_size >= hard_limit:
             warning = f"保留页面和最低图像清晰度后，PDF 为 {best_size} 字节，未能严格低于 {hard_limit} 字节。"
-        _publish_pdf(best, destination, overwrite)
+        _publish_pdf(best, destination, overwrite, expected_pages)
     return _metadata(original, best_size, max_mb, passes, best_quality, best_dpi, warning)
 
 
@@ -358,7 +368,7 @@ def write_image_pdf(
             for image in images:
                 _add_image_page(doc, image, quality)
             doc.save(baseline, **_SAVE_OPTIONS)
-        return _finish_pdf(baseline, destination, len(images), max_mb, quality)
+        return _finish_pdf(baseline, destination, len(images), max_mb, quality, expected_pages=len(images))
 
 
 def export_pdf(
@@ -377,6 +387,7 @@ def export_pdf(
         raise ValueError("导出文件不能覆盖正文或原始附件，请指定其他文件名")
     destination.parent.mkdir(parents=True, exist_ok=True)
     with _temporary_pdf(destination) as baseline:
+        attachment_pages = []
         with _open_pdf(source, body) as src:
             body_pages = len(src)
             is_a4 = all(_is_a4(page) for page in src)
@@ -399,8 +410,17 @@ def export_pdf(
                 with pymupdf.open() as doc:
                     _append_pdf_pages(doc, src)
                     for path in attachments:
+                        previous_pages = len(doc)
                         _append_file(doc, Path(path).expanduser().resolve())
+                        attachment_pages.append({
+                            "name": Path(path).name, "first_page": previous_pages + 1,
+                            "last_page": len(doc), "page_count": len(doc) - previous_pages,
+                        })
                     total_pages = len(doc)
                     doc.save(baseline, **_SAVE_OPTIONS)
-        info = _finish_pdf(baseline, destination, body_pages, max_mb, overwrite=overwrite)
-    return {"body_pages": body_pages, "appended_pages": total_pages - body_pages, "total_pages": total_pages, **info}
+        info = _finish_pdf(baseline, destination, body_pages, max_mb,
+                           expected_pages=total_pages, overwrite=overwrite)
+    return {
+        "body_pages": body_pages, "appended_pages": total_pages - body_pages, "total_pages": total_pages,
+        "attachment_pages": attachment_pages, **info,
+    }

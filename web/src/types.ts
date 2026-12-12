@@ -85,6 +85,7 @@ export interface ExperimentMaterial {
   ext: string;
   size_kb: number;
   append_to_pdf: boolean;
+  missing?: boolean;
 }
 
 export interface WorkspaceSummary {

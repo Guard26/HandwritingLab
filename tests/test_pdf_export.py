@@ -38,6 +38,40 @@ def test_export_cannot_replace_original_or_existing_file(tmp_path, profile):
     assert all(result["total_pages"] == 2 for result in (first, second))
 
 
+def test_export_reports_ordered_page_ranges_and_refuses_missing_attachments(tmp_path, profile, capsys):
+    from hwlab.api.mcp_server import dispatch_tool
+    from hwlab.cli import main
+
+    body, first, second = (tmp_path / name for name in ("body.pdf", "first.pdf", "second.pdf"))
+    for path, count in ((body, 1), (first, 2), (second, 1)):
+        with pymupdf.open() as doc:
+            for index in range(count):
+                doc.new_page().insert_text((72, 72), f"{path.stem}:{index + 1}")
+            doc.save(path)
+    args = dict(src_pdf=str(body), append_files=[str(second), str(first)], profile_path=profile)
+    first.rename(tmp_path / "moved.pdf")
+    target = tmp_path / "final.pdf"
+    with pytest.raises(FileNotFoundError, match="first.pdf"):
+        run_export_output(**args, filename=target.name, target_dir=str(tmp_path))
+    assert not target.exists()
+    (tmp_path / "moved.pdf").rename(first)
+    result = run_export_output(**args, filename=target.name, target_dir=str(tmp_path))
+    assert [(entry["name"], entry["first_page"], entry["last_page"]) for entry in result["attachment_pages"]] == [
+        ("second.pdf", 2, 2), ("first.pdf", 3, 4),
+    ]
+    with pymupdf.open(result["exported_path"]) as pdf:
+        assert [page.get_text().strip() for page in pdf] == ["body:1", "second:1", "first:1", "first:2"]
+        assert result["total_pages"] == len(pdf)
+    mcp = dispatch_tool("hwlab_app_export", {
+        "src_pdf": str(body), "append_files": [str(second), str(first)],
+        "target_dir": str(tmp_path), "filename": "mcp.pdf", "profile": profile,
+    })
+    assert mcp["attachment_pages"] == result["attachment_pages"]
+    assert main(["export", "--pdf", str(body), "--profile", profile, "--target-dir", str(tmp_path),
+                 "--filename", "cli.pdf", "--append", str(second), "--append", str(first), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["attachment_pages"] == result["attachment_pages"]
+
+
 @pytest.fixture
 def profile(tmp_path):
     paths = {key: str(tmp_path / key) for key in (

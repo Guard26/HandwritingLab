@@ -1053,7 +1053,7 @@ def _collect_workspace_approval_paths(
     for m in mats or []:
         mp = str(m.get("path") or "").strip()
         if not mp or not Path(mp).is_file():
-            raise ValueError("登记材料已丢失，请恢复文件或更新工作区材料")
+            raise ValueError(f"登记材料已丢失：{m.get('name') or Path(mp).name}。请恢复文件或移除后重新定稿。")
         rp = str(Path(mp).resolve())
         if rp not in seen_raw:
             seen_raw.add(rp)
@@ -1069,7 +1069,7 @@ def _collect_workspace_approval_paths(
         for ap in explicit_attachments:
             p = Path(ap).expanduser().resolve()
             if not (p.exists() and p.is_file()):
-                continue
+                raise FileNotFoundError(f"附件已丢失: {p.name}")
             sp = str(p)
             if (ws is not None or mats) and sp.lower() not in allowed_att_keys:
                 raise PermissionError(f"拒绝未在当前工作区登记或未勾选追加的附件路径: {p.name}")
@@ -1325,7 +1325,7 @@ def run_studio_state(
             eff_last_pdf = None
         eff_last_pages = session.get("last_pages", 0) if eff_last_pdf else 0
 
-    materials = [_material_view(m) for m in raw_mats if Path(m.get("path", "")).exists()]
+    materials = [{**_material_view(m), "missing": not Path(m.get("path") or "").is_file()} for m in raw_mats]
 
     workflow_status: Optional[Dict[str, Any]] = None
     if ws_dir is not None and (ws_dir / "experiment_state.json").exists():
@@ -2327,8 +2327,10 @@ def run_export_output(
             if not f:
                 continue
             fp = Path(f).expanduser().resolve()
-            key = str(fp).lower()
-            if fp.exists() and fp.is_file() and key not in seen_app:
+            key = os.path.normcase(str(fp))
+            if not fp.is_file():
+                raise FileNotFoundError(f"附件已丢失: {fp.name}。请恢复文件或移除后重新导出。")
+            if key not in seen_app:
                 seen_app.add(key)
                 valid_appends.append(str(fp))
 
@@ -2377,6 +2379,8 @@ def run_export_output(
                 pdf_p, dst, merge_paths, body,
                 max_pdf_mb=profile.render.max_pdf_mb if max_pdf_mb is None else max_pdf_mb,
             )
+        for entry, source in zip(merge_info["attachment_pages"], valid_appends, strict=True):
+            entry["name"] = Path(source).name
         return {
             "format": "pdf",
             "exported_path": str(dst),
