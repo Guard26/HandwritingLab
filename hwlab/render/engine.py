@@ -296,7 +296,8 @@ class HandwrittenReportEngine:
         cx = x
         tight = 0.84 if is_script else 1.0
         stroke_th = max(2, int(round(em * 0.038 * self.pool.stroke_weight)))
-        math_width = 3.75 * (max(em, 24) / 68) ** 0.35 * self.pool.stroke_weight
+        from hwlab.glyph.normalizer import BASE_TARGET_SW_AT_68
+        math_width = BASE_TARGET_SW_AT_68 * (max(em, 24) / 68) ** 0.35 * self.pool.stroke_weight
         stroke_dark = int(self.pool.target_ink_dark + 8)
 
         for nd in nodes:

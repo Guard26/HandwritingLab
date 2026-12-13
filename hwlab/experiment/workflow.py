@@ -309,6 +309,14 @@ class ExperimentWorkflow:
         lines.extend(f"- {label} = {value}" for label, value in package["results"].items())
         return "\n".join(lines)
 
+    def _check_result_text(self, text):
+        section = self._custom_section()
+        if section:
+            lines = text.rstrip().splitlines()
+            expected = section.splitlines()
+            if lines.count(expected[0]) != 1 or lines[-len(expected):] != expected:
+                raise ValueError("自定义结果应在报告末尾完整保留一次，请更新草稿")
+
     def build_draft(
         self,
         out_md: Optional[Union[str, Path]] = None,
@@ -359,8 +367,7 @@ class ExperimentWorkflow:
         sum_p = (self.artifacts.get("summary") or {}).get("path")
         eff_img = images_dir or (self.artifacts.get("figures") or {}).get("dir")
         text = eff_md.read_text(encoding="utf-8-sig")
-        if self._custom_section() not in text:
-            raise ValueError("报告缺少当前自定义计算结果，请更新草稿")
+        self._check_result_text(text)
         validated_hash = sha256_text(text)
 
         # 避免 validate_report 读到旧 state 文件未更新时的 stale，自身已由本方法负责刷新 validation
@@ -844,8 +851,7 @@ class ExperimentWorkflow:
             "background_hash": background_hash,
         }
         if self.artifacts.get("custom_results"):
-            if self._custom_section() not in md_text:
-                raise ValueError("自定义结果与草稿不一致")
+            self._check_result_text(md_text)
             manifest["custom_results"] = self.artifacts["custom_results"]["files"]
         approval_hash = sha256_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
         return manifest, approval_hash

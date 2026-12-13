@@ -11,6 +11,21 @@ from hwlab.render.effects import draw_hand_hline, draw_hand_sqrt_hook
 from hwlab.glyph.normalizer import normalize_glyph_metrics
 
 
+def test_home_custom_dataset_and_incomplete_copy(tmp_path):
+    from PIL import Image
+    src = tmp_path / "local"
+    target = tmp_path / "new"
+    glyphs = src / "my_dataset" / "chars_natural"
+    glyphs.mkdir(parents=True)
+    (src / "profile.yaml").write_text("paths: {dataset_dir: local/my_dataset}")
+    (glyphs / "natural_index.json").write_text(json.dumps({"chars": {"入": [{"file": "z.png"}]}}))
+    with pytest.raises(ValueError):
+        migrate_home(src, target)
+    assert not target.exists()
+    Image.new("L", (20, 20)).save(glyphs / "z.png")
+    assert migrate_home(src, target)["verified"] == 3
+
+
 def test_home_copy_and_rollback(tmp_path, monkeypatch):
     old = tmp_path / "local"
     old.mkdir()
@@ -43,6 +58,13 @@ def test_package_approval_dependencies(tmp_path, name, synthetic_glyph_profile):
     wf.import_results("calc")
     draft = wf.build_draft(include_sections_1_to_3=False)
     assert "external = 1.5" in Path(draft["md_path"]).read_text("utf8")
+    report = Path(draft["md_path"])
+    original = report.read_text("utf8")
+    for altered in (original.rstrip() + "9", original + original):
+        report.write_text(altered, "utf8")
+        with pytest.raises(ValueError, match="自定义结果"):
+            wf.run_validate(profile_path=synthetic_glyph_profile)
+    report.write_text(original, "utf8")
     wf.run_validate(profile_path=synthetic_glyph_profile)
     wf.approve_report(operation_source="studio_ui", decision_basis="synthetic test")
     assert wf.snapshot()["approval_valid"]

@@ -129,7 +129,7 @@ def draw_hand_hline(
     x0: float,
     x1: float,
     y: float,
-    thickness: int = 2,
+    thickness: float = 2,
     dark: int = 22,
 ) -> None:
     """绘制带自然微弧、柔化抗锯齿的手写分数线/根号顶横线。"""
@@ -157,7 +157,7 @@ def draw_hand_sqrt_hook(
     top_y: float,
     rad_w: int,
     rad_h: int,
-    thickness: int = 2,
+    thickness: float = 2,
     dark: int = 22,
 ) -> None:
     """绘制自适应高度手写根号左侧折勾。"""

@@ -143,7 +143,8 @@ class GlyphPool:
 
     def _resolve_asset(self, raw_file: str, base_dir: Path) -> Path:
         p = Path(raw_file)
-        if p.is_absolute() and p.is_relative_to(base_dir) and p.exists():
+        import os
+        if p.exists() and (not os.getenv("HWLAB_HOME") or p.is_relative_to(base_dir)):
             return p
         rel = base_dir / raw_file
         if not p.is_absolute() and rel.exists():
