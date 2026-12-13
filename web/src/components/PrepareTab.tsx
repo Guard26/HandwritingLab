@@ -25,7 +25,7 @@ interface Props {
   activeMd: string;
   setActiveMd: (path: string) => void;
   header: Record<string, string>;
-  flushHeader: () => Promise<void>;
+  waitForHeaderWrites: () => Promise<void>;
   setHeader: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   extractedChapter: any;
   setExtractedChapter: (val: any) => void;
@@ -40,7 +40,7 @@ export const PrepareTab: React.FC<Props> = ({
   activeMd,
   setActiveMd,
   header,
-  setHeader, flushHeader,
+  setHeader, waitForHeaderWrites,
   extractedChapter,
   setExtractedChapter,
   onRefreshState,
@@ -151,6 +151,7 @@ export const PrepareTab: React.FC<Props> = ({
 
   const [failed, setFailed] = useState<File[]>([]);
   const [directory, setDirectory] = useState('');
+  const [choosingDir, setChoosingDir] = useState(false);
   const handleFilesDropOrPick = async (files: FileList | File[] | null) => {
     if (uploading || !files || files.length === 0) return;
     if (!bridge.caps.canUploadFiles) {
@@ -281,7 +282,7 @@ export const PrepareTab: React.FC<Props> = ({
     if (!newWsName.trim()) return;
     setCreatingWs(true);
     try {
-      await flushHeader();
+      await waitForHeaderWrites();
       const res = await bridge.callTool('hwlab_create_workspace', { name: newWsName.trim(), activate: true });
       setNewWsName('');
       setExtractedChapter(null);
@@ -735,9 +736,10 @@ export const PrepareTab: React.FC<Props> = ({
             </div>
             <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <input className="input" value={directory} placeholder="已有实验目录的完整路径" onChange={e => setDirectory(e.target.value)} />
-              <button className="btn" disabled={uploading} onClick={async () => {
+              <button className="btn" disabled={uploading || choosingDir || creatingWs} onClick={async () => {
+                setChoosingDir(true);
                 try {
-                  await flushHeader();
+                  await waitForHeaderWrites();
                   const path = directory.trim() || (await bridge.callTool('hwlab_app_workspaces', {action:'choose_dir'})).directory;
                   if (path) {
                     await bridge.callTool('hwlab_app_workspaces', {action:'open', directory:path});
@@ -745,12 +747,14 @@ export const PrepareTab: React.FC<Props> = ({
                     await onRefreshState();
                   }
                 } catch (e:any) { notify(e.message || '请直接输入路径', 'err'); }
-              }}>打开已有实验目录</button>
+                finally { setChoosingDir(false); }
+              }}>{choosingDir ? '正在打开目录…' : '打开已有实验目录'}</button>
               <small>表头按项目自动保存。修改后需重新审核定稿。</small>
               {(state.workspaces?.length || 0) > 0 && (
                 <select
                   className="select"
                   value={state.active_workspace_id || ''}
+                  disabled={choosingDir}
                   onChange={(e) => {
                     if (e.target.value) onSwitchWorkspace(e.target.value);
                   }}
@@ -767,10 +771,11 @@ export const PrepareTab: React.FC<Props> = ({
                   className="input"
                   placeholder="输入新实验名称（如：霍尔效应_2026）"
                   value={newWsName}
+                  disabled={choosingDir}
                   onChange={(e) => setNewWsName(e.target.value)}
                   onKeyDown={(e) => e.key === 'Enter' && handleCreateWorkspace()}
                 />
-                <button className="btn primary" disabled={creatingWs || !newWsName.trim()} onClick={handleCreateWorkspace}>
+                <button className="btn primary" disabled={choosingDir || creatingWs || !newWsName.trim()} onClick={handleCreateWorkspace}>
                   {creatingWs ? <Loader2 size={14} className="spin" /> : '创建并切换'}
                 </button>
               </div>

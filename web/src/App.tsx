@@ -24,12 +24,17 @@ import { PrepareTab } from './components/PrepareTab';
 import { RenderTab } from './components/RenderTab';
 import { RulesPapersModal } from './components/RulesPapersModal';
 import { WorkspaceTab } from './components/WorkspaceTab';
+import { WorkspaceRecovery } from './components/WorkspaceRecovery';
 import type { StudioState, TabId, ThemeMode } from './types';
 
 interface ToastItem {
   id: number;
   msg: string;
   kind: 'ok' | 'err' | 'info';
+}
+
+function headerQueue(revision: number) {
+  return { revision, tail: Promise.resolve(), pending: 0, failed: false };
 }
 
 export const App: React.FC = () => {
@@ -39,6 +44,7 @@ export const App: React.FC = () => {
   const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>('light');
   const [ready, setReady] = useState(false);
   const [state, setState] = useState<StudioState | null>(null);
+  const [loadError, setLoadError] = useState('');
   const [activeMd, setActiveMd] = useState<string>('');
   const [header, setHeader] = useState<Record<string, string>>({});
   const [extractedChapter, setExtractedChapter] = useState<any>(null);
@@ -119,29 +125,47 @@ export const App: React.FC = () => {
     setTab(next);
   };
 
-  const writes = useRef(Promise.resolve());
-  const revision = useRef(0);
+  const writes = useRef(headerQueue(0));
   const currentHeader = useRef(header);
-  const pending = useRef(0);
+  const [headerError, setHeaderError] = useState('');
+  // Navigation waits for completion. Approval also requires successful persistence.
+  const flushHeader = async () => {
+    const queue = writes.current;
+    await queue.tail;
+    if (queue !== writes.current || queue.pending || header !== currentHeader.current) {
+      throw new Error('表头已变化，请核对后重试');
+    }
+    if (queue.failed) throw new Error('表头尚未保存，请返回配置页处理');
+    return state?.active_workspace_id ? queue.revision : undefined;
+  };
   const editHeader: typeof setHeader = (update) => {
     const value = typeof update === 'function' ? update(currentHeader.current) : update;
     currentHeader.current = value;
     setHeader(value);
     const workspace_id = state?.active_workspace_id;
     if (!workspace_id) return;
-    pending.current++;
-    writes.current = writes.current.then(async () => {
-      const saved = await bridge.callTool('hwlab_app_workspaces', {
-        action: 'save_header', workspace_id, header: value, expected_revision: revision.current,
-      });
-      revision.current = saved.header_revision;
-    }).finally(() => { pending.current--; });
-    writes.current.catch(e => notify(e.message + '，请复制表头并刷新页面', 'err'));
+    const queue = writes.current;
+    queue.pending++;
+    queue.tail = queue.tail.then(async () => {
+      try {
+        const saved = await bridge.callTool('hwlab_app_workspaces', {
+          action: 'save_header', workspace_id, header: value, expected_revision: queue.revision,
+        });
+        queue.revision = saved.header_revision;
+        queue.failed = false;
+        if (queue === writes.current) setHeaderError('');
+      } catch (e: any) {
+        queue.failed = true;
+        if (queue === writes.current) setHeaderError(e.message || '表头保存失败');
+      } finally {
+        queue.pending--;
+      }
+    });
   };
   const stateRequest = useRef(0);
   const selectedMarkdown = useRef(activeMd);
   selectedMarkdown.current = activeMd;
-  const loadState = useCallback(async () => {
+  const loadState = useCallback(async (reloadHeader = false) => {
     const request = ++stateRequest.current;
     try {
       let s = await bridge.callTool<StudioState>('hwlab_app_state', {});
@@ -152,6 +176,7 @@ export const App: React.FC = () => {
       if (request !== stateRequest.current) return;
       if (editorDirtyRef.current && lastLoadedWsId.current !== s.active_workspace_id) return;
       setState(s);
+      setLoadError('');
       const wsChanged = lastLoadedWsId.current !== undefined && lastLoadedWsId.current !== s.active_workspace_id;
       lastLoadedWsId.current = s.active_workspace_id;
       if (wsChanged) {
@@ -166,13 +191,20 @@ export const App: React.FC = () => {
         });
       }
       const version = s.session.header_revision || 0;
-      if (wsChanged || (!pending.current && (version > revision.current || !Object.keys(currentHeader.current).length))) {
-        revision.current = version;
+      const queue = writes.current;
+      const manualReload = reloadHeader && s.active_workspace_id && version >= queue.revision;
+      const newerHeader = version > queue.revision || !Object.keys(currentHeader.current).length;
+      if (wsChanged || (!queue.pending && (manualReload || (!queue.failed && newerHeader)))) {
+        writes.current = headerQueue(version);
+        setHeaderError('');
         currentHeader.current = { ...(s.session.last_header || s.default_header || {}) };
         setHeader(currentHeader.current);
       }
     } catch (e: any) {
-      notify(e.message || '初始化状态失败', 'err');
+      if (request !== stateRequest.current) return;
+      const message = e.message || '初始化状态失败';
+      setLoadError(message);
+      notify(message, 'err');
     }
   }, [notify]);
 
@@ -183,7 +215,7 @@ export const App: React.FC = () => {
   const handleSwitchWorkspace = useCallback(
     async (wsId: string) => {
       try {
-        await writes.current;
+        await writes.current.tail;
         await bridge.callTool('hwlab_app_workspaces', { action: 'switch', workspace_id: wsId });
         setExtractedChapter(null);
         await loadState();
@@ -285,6 +317,10 @@ export const App: React.FC = () => {
     setThemeMode(next);
     notify(next === 'system' ? '外观：跟随系统/宿主' : next === 'dark' ? '外观：深色工作室' : '外观：浅色纸墨', 'info');
   };
+
+  if (ready && !state && loadError) {
+    return <WorkspaceRecovery error={loadError} reload={loadState} />;
+  }
 
   if (!ready || !state) {
     return (
@@ -408,11 +444,11 @@ export const App: React.FC = () => {
           <div style={{ flex: 1 }} />
           <button
             className="btn sm ghost"
-            onClick={() => {
-              loadState();
+            onClick={async () => {
+              await writes.current.tail;
+              await loadState(true);
               setSyncTick((n) => n + 1);
               setRefreshToken((n) => n + 1);
-              notify('已手动刷新最新工作区状态', 'info');
             }}
             title="手动立即刷新"
           >
@@ -485,13 +521,24 @@ export const App: React.FC = () => {
           </div>
         )}
 
+        {headerError && (
+          <div role="alert" className="review-checks">
+            表头未保存。{headerError}。请先复制修改，再刷新或切换项目。
+            <button className="btn sm" onClick={async () => {
+              await writes.current.tail;
+              await loadState(true);
+            }}>重新载入表头</button>
+          </div>
+        )}
+
         {tab === 'prepare' && (
           <PrepareTab key={state.active_workspace_id || "standalone"}
             state={state}
             activeMd={activeMd}
             setActiveMd={setActiveMd}
             header={header}
-            setHeader={editHeader} flushHeader={() => writes.current}
+            setHeader={editHeader}
+            waitForHeaderWrites={() => writes.current.tail}
             extractedChapter={extractedChapter}
             setExtractedChapter={setExtractedChapter}
             onRefreshState={loadState}
@@ -508,6 +555,7 @@ export const App: React.FC = () => {
             activeWorkspaceDir={state.active_workspace?.workspace_dir}
             paper={state.session.last_paper || state.render_defaults.paper}
             header={header}
+            flushHeader={flushHeader}
             workflowStatus={state.workflow_status}
             materials={state.materials || []}
             syncTick={syncTick}
@@ -528,6 +576,7 @@ export const App: React.FC = () => {
             activeMd={activeMd}
             activeWorkspaceId={state.active_workspace_id}
             header={header}
+            flushHeader={flushHeader}
             materials={state.materials || []}
             syncTick={syncTick}
             refreshToken={refreshToken}

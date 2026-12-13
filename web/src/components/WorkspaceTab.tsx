@@ -22,6 +22,7 @@ interface Props {
   activeWorkspaceDir?: string | null;
   paper?: string;
   header?: Record<string, string>;
+  flushHeader: () => Promise<number | undefined>;
   workflowStatus?: WorkflowStatusSummary | null;
   materials: ExperimentMaterial[];
   syncTick: number;
@@ -44,6 +45,7 @@ export const WorkspaceTab: React.FC<Props> = ({
   activeWorkspaceDir,
   paper,
   header,
+  flushHeader,
   workflowStatus,
   materials,
   syncTick,
@@ -215,25 +217,27 @@ export const WorkspaceTab: React.FC<Props> = ({
       if (!saved) return;
       reviewedHash = saved;
     }
-    if (workflowStatus) {
-      setApproving(true);
-      try {
+    setApproving(true);
+    try {
+      const expected_header_revision = await flushHeader();
+      if (workflowStatus) {
         await bridge.callTool('hwlab_app_approve_report', {
           md_path: activeMd,
           expected_hash: reviewedHash,
+          expected_header_revision,
           paper,
           header,
           workspace_dir: activeWorkspaceDir || undefined,
           workspace_id: activeWorkspaceId || undefined,
         });
         await onRefreshState();
-      } catch (e: any) {
-        setApprovalError(e.message || '最终校验未通过，请检查报告和实验材料。');
-        await onRefreshState();
-        return;
-      } finally {
-        setApproving(false);
       }
+    } catch (e: any) {
+      setApprovalError(e.message || '最终校验未通过，请检查报告和实验材料。');
+      await onRefreshState();
+      return;
+    } finally {
+      setApproving(false);
     }
     onStep2ConfirmAndRender();
   };

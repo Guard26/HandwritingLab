@@ -25,9 +25,9 @@ from hwlab.service import (
 
 
 @pytest.fixture
-def studio_http(synthetic_glyph_profile):
+def studio_http(synthetic_glyph_profile, request):
     app = create_studio_app(profile_path=synthetic_glyph_profile, session_token="synthetic-local",
-                            lan_token="synthetic-lan")
+                            lan_token="synthetic-lan", lan_scope=getattr(request, "param", "capture"))
     server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
@@ -244,6 +244,137 @@ def test_open_and_version_project_headers(tmp_path, synthetic_glyph_profile):
     call("open", directory=str(b))
     with pytest.raises(ValueError):
         call("switch", workspace_id=wid)
+
+
+@pytest.fixture
+def header_project(tmp_path, synthetic_glyph_profile):
+    """Synthetic approval tests only, with a registered directory and no student data."""
+    root = tmp_path / "header-test"
+    root.mkdir()
+    profile = synthetic_glyph_profile
+    wid = dispatch_tool("hwlab_app_workspaces", {
+        "profile": profile, "action": "open", "directory": str(root),
+    })["active_workspace_id"]
+    run_analyze_experiment(spec={"title": "Synthetic Lab", "measurements": [
+        {"symbol": "T", "unit": "s", "values": [0.50, 0.51], "resolution": 0.01},
+    ]}, workspace_dir=str(root), profile_path=profile)
+    draft = run_generate_report_draft(workspace_dir=str(root), profile_path=profile, include_sections_1_to_3=False)
+    return dict(profile=profile, workspace_id=wid, md_path=draft["md_path"], paper="blank_a4")
+
+
+def test_approval_header_roundtrip(header_project, studio_http):
+    from hwlab.cli import build_parser
+
+    args = header_project
+    profile = args["profile"]
+    dispatch_tool("hwlab_app_workspaces", {
+        "profile": profile, "workspace_id": args["workspace_id"], "action": "save_header",
+        "header": {"title": "H1", "name": "Synthetic"}, "expected_revision": 0,
+    })
+    endpoint = "/api/tool/hwlab_app_approve_report"
+    with pytest.raises(HTTPError) as conflict:
+        studio_http(endpoint, dict(args, expected_header_revision=0, header={"title": "old"}))
+    assert conflict.value.code == 400 and "表头" in json.load(conflict.value)["detail"]
+    with pytest.raises(HTTPError):
+        studio_http(endpoint, dict(args, expected_header_revision=1, header={"title": "bad"}, expected_hash="bad"))
+    assert run_studio_state(profile_path=profile)["session"]["header_revision"] == 1
+
+    dispatch_tool("hwlab_exp_approve_report", dict(args, header={"title": "H2"}, user_quote="合成回归测试批准"))
+    state = run_studio_state(profile_path=profile)
+    assert state["workflow_status"]["approval_valid"]
+    assert state["session"]["header_revision"] == 2
+    assert state["session"]["last_header"] == {"title": "H2", "name": "Synthetic"}
+    rendered = run_render_markdown(input_md=args["md_path"], profile_path=profile, paper="blank_a4",
+                                   no_gpu=True, qa_enabled=False, no_preview=True)
+    assert rendered["header"]["title"] == "H2"
+    assert Path(run_export_output(workspace_id=args["workspace_id"], profile_path=profile)["exported_path"]).is_file()
+    cli = build_parser().parse_args(["exp", "approve", "--profile", profile, "--report", args["md_path"],
+                                     "--paper", "blank_a4", "--header", "title=H3"])
+    assert cli.func(cli) == 0
+    state = run_studio_state(profile_path=profile)
+    assert state["workflow_status"]["approval_valid"]
+    assert state["session"]["last_header"]["title"] == "H3"
+    assert state["session"]["header_revision"] == 3
+    with studio_http(endpoint, dict(args, expected_header_revision=3, header={"title": "H4"})) as response:
+        assert json.load(response)["result"]["approval_valid"]
+    state = run_studio_state(profile_path=profile)
+    assert state["workflow_status"]["approval_valid"]
+    assert state["session"]["header_revision"] == 4
+    assert state["session"]["last_header"]["title"] == "H4"
+    dispatch_tool("hwlab_app_workspaces", {
+        "profile": profile, "workspace_id": args["workspace_id"], "action": "save_header",
+        "header": {"title": "H5", "name": "Synthetic"}, "expected_revision": 4,
+    })
+    # A stale client cannot restore the approved header via a render-only override.
+    with pytest.raises(ValueError, match="审核"):
+        run_render_markdown(input_md=args["md_path"], profile_path=profile, paper="blank_a4",
+                            header_overrides={"title": "H4"}, no_gpu=True, qa_enabled=False)
+
+
+def test_default_header_change_blocks_export_without_draft(header_project):
+    args = header_project
+    profile = Path(args["profile"])
+    dispatch_tool("hwlab_exp_approve_report", dict(args, user_quote="合成回归测试批准"))
+    run_render_markdown(input_md=args["md_path"], profile_path=str(profile), paper="blank_a4",
+                        no_gpu=True, qa_enabled=False, no_preview=True)
+    config = json.loads(profile.read_text("utf8"))
+    config["default_header"] = {"title": "new default"}
+    profile.write_text(json.dumps(config), encoding="utf8")
+    state = run_studio_state(profile_path=str(profile))
+    assert not state["workflow_status"]["approval_valid"]
+    assert state["session"]["last_header"]["title"] == "new default"
+    with pytest.raises(ValueError, match="审核"):
+        run_export_output(workspace_id=args["workspace_id"], profile_path=str(profile))
+
+
+@pytest.mark.parametrize("studio_http", ["full"], indirect=True)
+def test_choose_dir_local_only(studio_http, monkeypatch):
+    import subprocess
+    import sys
+
+    endpoint = "/api/tool/hwlab_app_workspaces"
+    body = {"action": "choose_dir"}
+    calls = []
+
+    def picker(cmd, **kwargs):
+        assert cmd[0] == sys.executable and "-c" in cmd
+        assert kwargs["timeout"] == 120 and kwargs["check"]
+        calls.append(cmd)
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(cmd, 120)
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps("D:/合成 测试").encode())
+
+    monkeypatch.setattr(subprocess, "run", picker)
+    with pytest.raises(HTTPError) as denied:
+        studio_http(endpoint, body, token="synthetic-lan")
+    assert denied.value.code == 403 and not calls
+    with pytest.raises(HTTPError) as timeout:
+        studio_http(endpoint, body)
+    assert "超时" in json.load(timeout.value)["detail"]
+    with studio_http(endpoint, body) as response:
+        assert json.load(response)["result"]["directory"] == "D:/合成 测试"
+    assert len(calls) == 2
+
+
+def test_moved_project_recovery(tmp_path, synthetic_glyph_profile, studio_http):
+    endpoint = "/api/tool/hwlab_app_workspaces"
+    a, b = tmp_path / "first", tmp_path / "second"
+    a.mkdir()
+    b.mkdir()
+    with studio_http(endpoint, dict(action="open", directory=str(b))) as response:
+        other = json.load(response)["result"]["active_workspace_id"]
+    studio_http(endpoint, dict(action="open", directory=str(a))).close()
+    moved = a.rename(tmp_path / "moved")
+    with pytest.raises(HTTPError) as missing:
+        studio_http("/api/tool/hwlab_app_state", {})
+    assert missing.value.code == 400
+    with studio_http(endpoint, dict(action="list")) as response:
+        assert other in {ws["id"] for ws in json.load(response)["result"]["workspaces"]}
+    studio_http(endpoint, dict(action="switch", workspace_id=other)).close()
+    assert run_studio_state(profile_path=synthetic_glyph_profile)["active_workspace_id"] == other
+    studio_http(endpoint, dict(action="open", directory=str(moved))).close()
+    assert Path(run_studio_state(profile_path=synthetic_glyph_profile)["active_workspace"]["workspace_dir"]) == moved
+    assert not a.exists()
 
 
 def test_patch_persists_across_pool_restart(synthetic_glyph_profile):

@@ -464,6 +464,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
             "properties": {
                 "user_quote": {"type": "string", "description": "学生在聊天中明确同意定稿渲染的原话"},
                 "expected_hash": {"type": "string"},
+                "expected_header_revision": {"type": "integer"},
                 "md_path": {"type": "string"},
                 "images_dir": {"type": "string"},
                 "paper": {"type": "string"},
@@ -568,6 +569,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "expected_hash": {"type": "string"},
+                "expected_header_revision": {"type": "integer"},
                 "md_path": {"type": "string"},
                 "images_dir": {"type": "string"},
                 "paper": {"type": "string"},
@@ -1015,6 +1017,7 @@ def _execute_tool(
             decision_basis=eff_basis,
             user_quote=str(a.get("user_quote") or ""),
             expected_hash=a.get("expected_hash"),
+            expected_header_revision=a.get("expected_header_revision"),
             md_path=a.get("md_path"),
             images_dir=a.get("images_dir"),
             attachments=a.get("attachments"),

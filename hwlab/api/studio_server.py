@@ -328,6 +328,8 @@ def create_studio_app(
             body = {}
         # The Studio instance owns its profile and workspace registry.
         body["profile"] = profile_path
+        if role == "lan" and tool_name == "hwlab_app_workspaces" and body.get("action") == "choose_dir":
+            raise HTTPException(status_code=403, detail="仅限本机 Studio 打开系统目录选择器")
 
         heavy = tool_name in (
             "hwlab_render_markdown",

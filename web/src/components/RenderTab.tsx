@@ -26,6 +26,7 @@ interface Props {
   activeMd: string;
   activeWorkspaceId?: string | null;
   header: Record<string, string>;
+  flushHeader: () => Promise<number | undefined>;
   materials: ExperimentMaterial[];
   syncTick?: number;
   refreshToken: number;
@@ -48,6 +49,7 @@ export const RenderTab: React.FC<Props> = ({
   activeMd,
   activeWorkspaceId,
   header,
+  flushHeader,
   materials,
   syncTick = 0,
   refreshToken,
@@ -99,6 +101,7 @@ export const RenderTab: React.FC<Props> = ({
   const [exportFilename, setExportFilename] = useState('');
   const [exportFormat, setExportFormat] = useState<'pdf' | 'png_dir'>('pdf');
   const [exportDir, setExportDir] = useState('');
+  const [choosingDir, setChoosingDir] = useState(false);
   const [saveMethod, setSaveMethod] = useState<'picker' | 'download' | 'server'>('picker');
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState('');
@@ -257,6 +260,7 @@ export const RenderTab: React.FC<Props> = ({
           return;
         }
       }
+      await flushHeader();
       const res = await bridge.callTool('hwlab_render_markdown', {
         input_md: activeMd,
         paper,
@@ -484,6 +488,7 @@ export const RenderTab: React.FC<Props> = ({
     setExportNotice('');
     setExporting(true);
     try {
+      await flushHeader();
       const appendIds = exportFormat === 'pdf' ? appendCandidates.map((m) => m.id) : [];
       if (saveViaBrowser) {
         const name = (exportFilename.trim() || suggestedFilename).replace(/[\\/:*?"<>|]/g, '_');
@@ -1060,12 +1065,14 @@ export const RenderTab: React.FC<Props> = ({
                   value={exportDir}
                   onChange={(e) => setExportDir(e.target.value)}
                 />
-                <button type="button" className="btn sm" onClick={async () => {
+                <button type="button" className="btn sm" disabled={choosingDir || exporting} onClick={async () => {
+                  setChoosingDir(true);
                   try {
                     const path = (await bridge.callTool('hwlab_app_workspaces', { action:'choose_dir' })).directory;
                     if (path) setExportDir(path);
-                  } catch { notify('系统选择器不可用，请输入目录路径', 'err'); }
-                }}>选择目录</button>
+                  } catch (e: any) { setExportError(e.message || '系统选择器不可用，请输入目录路径'); }
+                  finally { setChoosingDir(false); }
+                }}>{choosingDir ? '正在选择…' : '选择目录'}</button>
               </label>}
 
               {exportFormat === 'pdf' && (
@@ -1108,7 +1115,7 @@ export const RenderTab: React.FC<Props> = ({
                 <button className="btn" style={{ flex: 1 }} onClick={() => setShowExport(false)}>
                   取消
                 </button>
-                <button className="btn primary" style={{ flex: 1 }} disabled={exporting || !canExport || needsApproval} onClick={handleExport}>
+                <button className="btn primary" style={{ flex: 1 }} disabled={choosingDir || exporting || !canExport || needsApproval} onClick={handleExport}>
                   {exporting ? <Loader2 size={14} className="spin" /> : <Download size={14} />}
                   {chooseLocation ? '选择位置并保存' : saveViaBrowser ? '下载 PDF' : '确认导出'}
                 </button>

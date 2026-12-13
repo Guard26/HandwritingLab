@@ -23,9 +23,12 @@ import os
 import re
 import random
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple, Union
 
@@ -314,10 +317,49 @@ def run_create_workspace(
     return {**res, "workspace_id": ws_id, "active": bool(activate)}
 
 
+def _effective_header(profile, ws):
+    return {**profile.default_header, **ws.get("draft_header", {})}
+
+
 def _project_header(profile, md_path):
     wid = _resolve_workspace_for_path(profile, md_path)
     ws = _load_workspace_registry(profile)["workspaces"].get(wid, {})
-    return {**profile.default_header, **ws.get("draft_header", {})}
+    return _effective_header(profile, ws)
+
+
+_picker_lock = threading.Lock()
+# Tk must be created and destroyed on the main thread, never a Studio worker.
+_PICK_DIRECTORY = """
+import json
+import tkinter as tk
+from tkinter.filedialog import askdirectory
+
+window = tk.Tk()
+try:
+    window.withdraw()
+    window.attributes("-topmost", True)
+    print(json.dumps(askdirectory(parent=window, mustexist=True) or ""))
+finally:
+    window.destroy()
+"""
+
+
+def _choose_directory() -> str:
+    if not _picker_lock.acquire(blocking=False):
+        raise ValueError("目录选择窗口已打开，请先完成选择")
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", _PICK_DIRECTORY],
+            capture_output=True, timeout=120, check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return json.loads(result.stdout)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("选择目录超时，请重试或输入完整路径") from exc
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        raise ValueError("系统目录选择器不可用，请输入完整路径") from exc
+    finally:
+        _picker_lock.release()
 
 
 def run_manage_workspaces(
@@ -332,14 +374,7 @@ def run_manage_workspaces(
     """管理与切换隔离的实验工作区（list / switch / current / bind_md）。"""
     profile = ProfileConfig.load(profile_path)
     if action == "choose_dir":
-        import tkinter as tk
-        from tkinter.filedialog import askdirectory
-        window = tk.Tk()
-        window.withdraw()
-        try:
-            return {"directory": askdirectory(parent=window, mustexist=True)}
-        finally:
-            window.destroy()
+        return {"directory": _choose_directory()}
     if action == "open":
         if not directory or not Path(directory).is_absolute():
             raise ValueError("请选择已有实验目录的绝对路径")
@@ -612,7 +647,8 @@ def run_render_markdown(
         or (summary_path is not None)
         or bool(enforce_validation)
     )
-    header_info = _project_header(profile, md_path)
+    project_header = _project_header(profile, md_path)
+    header_info = project_header.copy()
     if header_overrides:
         header_info.update({str(k): str(v) for k, v in header_overrides.items()})
 
@@ -651,8 +687,10 @@ def run_render_markdown(
                 attachments=ws_atts,
                 template_path=paper_tpl_path,
                 raw_material_paths=ws_raw_mats,
-                header=header_info,
+                header=project_header if eff_ws_for_gate else header_info,
             )
+            if eff_ws_for_gate and header_info != project_header:
+                raise ValueError("渲染表头与已审核的项目表头不一致，请更新表头并重新定稿")
             snap_fig_str = (wf.approval or {}).get("snapshot_figures_dir")
             if snap_fig_str and Path(snap_fig_str).is_dir():
                 snapshot_figures_dir = Path(snap_fig_str).resolve()
@@ -1427,6 +1465,7 @@ def run_studio_state(
         except Exception:
             item["preview_error"] = True
 
+    project_header = _effective_header(profile, active_ws) if active_ws is not None else None
     workflow_status: Optional[Dict[str, Any]] = None
     state_path = ws_dir / "experiment_state.json" if ws_dir is not None else (
         _state_for_markdown(Path(active_md)) if active_md else None
@@ -1446,7 +1485,10 @@ def run_studio_state(
                         context = (workflow.approval or {}).get("context") or {}
                         selected = context.get("attachments", selected)
                         raw = context.get("raw_material_paths", raw)
-                    workflow.assert_ready_for_render(require_approval=True, attachments=selected, raw_material_paths=raw, header=_project_header(profile, active_md) if active_md and active_ws and "draft_header" in active_ws else None, invalidate_stale=False)
+                    workflow.assert_ready_for_render(
+                        require_approval=True, attachments=selected, raw_material_paths=raw,
+                        header=project_header, invalidate_stale=False,
+                    )
                 except (OSError, ValueError) as exc:
                     snap.update(approval_valid=False, ready_for_final_pdf=False, approval_stale_reason=str(exc))
             workflow_status = {
@@ -1508,7 +1550,7 @@ def run_studio_state(
         "session": {
             **(session if active_ws is None else {}),
             "header_revision": (active_ws or {}).get("header_revision", 0),
-            "last_header": (active_ws or session).get("draft_header", (active_ws or session).get("last_header", profile.default_header)),
+            "last_header": project_header if project_header is not None else session.get("last_header", profile.default_header),
             "last_paper": (active_ws or session).get("last_paper", profile.render.paper),
             "active_md": active_md,
             "last_pdf": eff_last_pdf,
@@ -2507,7 +2549,7 @@ def run_export_output(
                     valid_appends = selected
             wf.assert_ready_for_render(
                 require_approval=True, attachments=selected, raw_material_paths=raw,
-                header=_project_header(profile, state) if active_ws and "draft_header" in active_ws else None,
+                header=_project_header(profile, state) if active_ws is not None else None,
             )
             if valid_appends != selected:
                 raise ValueError("导出附件及顺序须与审批清单一致")
@@ -2863,6 +2905,7 @@ def run_exp_approve_report(
     workspace_id: Optional[str] = None,
     profile_path: Optional[str] = None,
     expected_hash: Optional[str] = None,
+    expected_header_revision: Optional[int] = None,
 ) -> Dict[str, Any]:
     """最终手写渲染前的正式审核批准（生成完整 approval_manifest 与单锁防 TOCTOU 不可变快照）。"""
     from hwlab.experiment import ExperimentWorkflow
@@ -2912,27 +2955,37 @@ def run_exp_approve_report(
             paper_tpl = cand_tpl.resolve()
             break
 
-    eff_header = _project_header(profile, p)
-    if header:
-        eff_header.update({str(k): str(v) for k, v in header.items()})
+    # Serialize the final header read, approval and publication with save_header.
+    with file_lock(_workspaces_file(profile)) if eff_ws_id else nullcontext():
+        ws = {}
+        if eff_ws_id:
+            reg = _load_workspace_registry(profile)
+            ws = _checked_project(reg["workspaces"][eff_ws_id])
+            revision = ws.get("header_revision", 0)
+            if expected_header_revision is not None and expected_header_revision != revision:
+                raise ValueError("表头已更新，请重新加载后再定稿")
+        eff_header = _effective_header(profile, ws)
+        if header:
+            eff_header.update({str(k): str(v) for k, v in header.items()})
 
-    ws_atts, ws_raw_mats = _collect_workspace_approval_paths(
-        profile,
-        workspace_id=eff_ws_id,
-        explicit_attachments=attachments,
-        fallback_to_active=False,
-        md_path=eff_md,
-    )
-    return wf.approve_report(
-        operation_source=operation_source,
-        decision_basis=decision_basis,
-        user_quote=user_quote,
-        md_path=eff_md if (eff_md and eff_md.exists()) else None,
-        images_dir=eff_img,
-        attachments=ws_atts if ws_atts else attachments,
-        template_path=paper_tpl,
-        raw_material_paths=ws_raw_mats if ws_raw_mats else None,
-        header=eff_header,
-        strict_ui_approval=bool(profile.render.strict_ui_approval),
-        expected_hash=expected_hash,
-    )
+        ws_atts, ws_raw_mats = _collect_workspace_approval_paths(
+            profile, workspace_id=eff_ws_id, explicit_attachments=attachments,
+            fallback_to_active=False, md_path=eff_md,
+        )
+        result = wf.approve_report(
+            operation_source=operation_source,
+            decision_basis=decision_basis,
+            user_quote=user_quote,
+            md_path=eff_md if (eff_md and eff_md.exists()) else None,
+            images_dir=eff_img,
+            attachments=ws_atts if ws_atts else attachments,
+            template_path=paper_tpl,
+            raw_material_paths=ws_raw_mats if ws_raw_mats else None,
+            header=eff_header,
+            strict_ui_approval=bool(profile.render.strict_ui_approval),
+            expected_hash=expected_hash,
+        )
+        if eff_ws_id and (header is not None or "draft_header" in ws):
+            ws.update(draft_header=eff_header, header_revision=revision + 1)
+            _save_workspace_registry(profile, reg)
+        return result
