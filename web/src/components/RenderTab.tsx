@@ -299,8 +299,23 @@ export const RenderTab: React.FC<Props> = ({
     }
   }, [autoGpuTrigger]);
 
+  const compareRequest = useRef(0);
+  useEffect(() => {
+    compareRequest.current++;
+    setSelectedBoxes([]);
+    setCompareItems([]);
+    setLasso(null);
+    setLoadingCompare(false);
+  }, [activeMd, previewDir, pageNum, pdfPath]);
+
   const openCompareForBoxes = async (boxes: GlyphBox[]) => {
-    if (boxes.length === 0) return;
+    const request = ++compareRequest.current;
+    setCompareItems([]);
+    if (!boxes.length || loadingPage || pageData?.page_num !== pageNum) {
+      setSelectedBoxes([]);
+      setLoadingCompare(false);
+      return;
+    }
     setSelectedBoxes(boxes);
     const uniqueTokens: string[] = [];
     const seen = new Set<string>();
@@ -321,11 +336,13 @@ export const RenderTab: React.FC<Props> = ({
       const res = await bridge.callTool<{ items: GlyphCompareItem[] }>('hwlab_app_glyph_compare', {
         items: uniqueTokens,
       });
+      if (request !== compareRequest.current) return;
       setCompareItems(res.items || []);
     } catch (e: any) {
+      if (request !== compareRequest.current) return;
       notify(e.message || '读取字形对比失败', 'err');
     } finally {
-      setLoadingCompare(false);
+      if (request === compareRequest.current) setLoadingCompare(false);
     }
   };
 
@@ -885,6 +902,7 @@ export const RenderTab: React.FC<Props> = ({
             <button
               className="btn sm ghost"
               onClick={() => {
+                compareRequest.current++;
                 setSelectedBoxes([]);
                 setCompareItems([]);
               }}
@@ -969,8 +987,8 @@ export const RenderTab: React.FC<Props> = ({
                 {repairing ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
                 {repairing ? 'GPU 重修中...' : `高 CFG 重修 (${activeTokens.length})`}
               </button>
-              <button className="btn sm" onClick={() => setLock(true)}>补写并锁定亲笔</button>
-              <button className="btn sm" onClick={() => setLock(false)}>解锁</button>
+              <button className="btn sm" disabled={loadingCompare || !activeTokens.length} onClick={() => setLock(true)}>补写并锁定亲笔</button>
+              <button className="btn sm" disabled={loadingCompare || !activeTokens.length} onClick={() => setLock(false)}>解锁</button>
               <button className="btn sm" onClick={handleMakePatchSheet} disabled={activeTokens.length === 0}>
                 <PenTool size={13} /> 生成补写单
               </button>
