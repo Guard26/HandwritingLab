@@ -236,3 +236,6 @@ def test_open_and_version_project_headers(tmp_path, synthetic_glyph_profile):
     state = run_studio_state(profile_path=synthetic_glyph_profile)
     assert state["session"]["last_header"]["title"] == "first"
     assert Path(state["session"]["active_md"]).parent == a
+    (a / ".hwlab/project.json").write_text(json.dumps({"project_id": "a" * 32}))
+    with pytest.raises(ValueError):
+        call("open", directory=str(a))

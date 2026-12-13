@@ -1022,6 +1022,8 @@ def _register_workspace(
         )
         now = int(time.time())
         if existing_id:
+            if project_id and wss[existing_id].get("project_id") not in (None, project_id):
+                raise ValueError("目录对应的项目标识已变化，请恢复原项目或使用独立路径")
             ws_id = existing_id
             wss[ws_id]["name"] = name
             wss[ws_id]["updated_at"] = now
@@ -1045,6 +1047,8 @@ def _register_workspace(
                 "created_at": now,
                 "updated_at": now,
             }
+        if project_id:
+            wss[ws_id]["project_id"] = project_id
         if activate or not reg.get("active_workspace_id"):
             reg["active_workspace_id"] = ws_id
         _save_workspace_registry(profile, reg)
@@ -2473,7 +2477,10 @@ def run_export_output(
                 selected, raw = context.get("attachments", []), context.get("raw_material_paths", [])
                 if append_files is None and append_material_ids is None:
                     valid_appends = selected
-            wf.assert_ready_for_render(require_approval=True, attachments=selected, raw_material_paths=raw)
+            wf.assert_ready_for_render(
+                require_approval=True, attachments=selected, raw_material_paths=raw,
+                header=_project_header(profile, state) if active_ws and "draft_header" in active_ws else None,
+            )
             if valid_appends != selected:
                 raise ValueError("导出附件及顺序须与审批清单一致")
             merge_paths = wf.approval["snapshot_attachments"]

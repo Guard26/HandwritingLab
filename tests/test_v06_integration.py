@@ -946,6 +946,10 @@ def test_export_approved_body_without_attachments(tmp_path, monkeypatch):
     with TestCase().assertRaisesRegex(ValueError, "不能覆盖已审正文"):
         run_export_output(filename=source.name, target_dir=str(source.parent), **scope)
     assert source.read_bytes() == original
+    from hwlab.service import run_manage_workspaces
+    run_manage_workspaces("save_header", expected_revision=0, header={"title": "changed"}, **scope)
+    with TestCase().assertRaises(ValueError):
+        run_export_output(**scope)
 
 
 def test_alpha_workspace_editor_and_heartbeat():
