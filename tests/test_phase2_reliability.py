@@ -239,3 +239,8 @@ def test_open_and_version_project_headers(tmp_path, synthetic_glyph_profile):
     (a / ".hwlab/project.json").write_text(json.dumps({"project_id": "a" * 32}))
     with pytest.raises(ValueError):
         call("open", directory=str(a))
+    with pytest.raises(ValueError):
+        run_studio_state(profile_path=synthetic_glyph_profile)
+    call("open", directory=str(b))
+    with pytest.raises(ValueError):
+        call("switch", workspace_id=wid)

@@ -363,7 +363,7 @@ def run_manage_workspaces(
         act = str(action or "list").strip().lower()
 
         if act == "save_header":
-            ws = wss[workspace_id]
+            ws = _checked_project(wss[workspace_id])
             if expected_revision != ws.get("header_revision", 0):
                 raise ValueError("表头已更新，请重新加载后合并修改")
             if not isinstance(header, dict) or not all(isinstance(v, str) for v in header.values()):
@@ -374,6 +374,7 @@ def run_manage_workspaces(
         if act == "switch":
             if not workspace_id or workspace_id not in wss:
                 raise KeyError(f"找不到目标实验工作区: {workspace_id}")
+            _checked_project(wss[workspace_id])
             reg["active_workspace_id"] = workspace_id
             wss[workspace_id]["updated_at"] = int(time.time())
             _save_workspace_registry(profile, reg)
@@ -1055,6 +1056,14 @@ def _register_workspace(
     return ws_id
 
 
+def _checked_project(ws):
+    if ws.get("project_id"):
+        meta = Path(ws["workspace_dir"]) / ".hwlab" / "project.json"
+        if meta.resolve() != meta or read_json_safe(meta, {}).get("project_id") != ws["project_id"]:
+            raise ValueError("项目目录已变化，请恢复原目录或打开其他项目")
+    return ws
+
+
 def _resolve_active_workspace(
     profile: ProfileConfig,
     workspace_id: Optional[str] = None,
@@ -1065,16 +1074,16 @@ def _resolve_active_workspace(
     if workspace_id is not None and str(workspace_id).strip():
         req_id = str(workspace_id).strip()
         if req_id in wss:
-            return req_id, dict(wss[req_id])
+            return req_id, dict(_checked_project(wss[req_id]))
         if strict_explicit:
             raise ValueError(f"指定实验工作区不存在或已失效: {req_id}")
         return None, None
     act_id = reg.get("active_workspace_id")
     if act_id and act_id in wss:
-        return str(act_id), dict(wss[act_id])
+        return str(act_id), dict(_checked_project(wss[act_id]))
     if wss:
         latest_id, latest_ws = max(wss.items(), key=lambda kv: int((kv[1] or {}).get("updated_at") or 0))
-        return str(latest_id), dict(latest_ws)
+        return str(latest_id), dict(_checked_project(latest_ws))
     return None, None
 
 
@@ -1096,11 +1105,9 @@ def _resolve_workspace_for_path(
         wd = ws.get("workspace_dir")
         if not wd:
             continue
-        try:
-            if tp.is_relative_to(Path(wd).resolve()):
-                return str(wid)
-        except ValueError:
-            continue
+        if tp.is_relative_to(Path(wd).resolve()):
+            _checked_project(ws)
+            return str(wid)
     return None
 
 
@@ -1618,7 +1625,7 @@ def run_manage_materials(
         if eff_ws_id and eff_ws_id in wss:
             if action == "bind_pending":
                 raise ValueError("请在注册工作区内重新选择要导入的材料")
-            cur_ws = wss[eff_ws_id]
+            cur_ws = _checked_project(wss[eff_ws_id])
             new_items = _apply_ops(list(cur_ws.get("materials") or []))
             if action != "list":
                 cur_ws["materials"] = new_items
