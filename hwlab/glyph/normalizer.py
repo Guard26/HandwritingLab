@@ -278,7 +278,11 @@ def normalize_glyph_metrics(
     nw = max(3, int(round(gw * scale)))
     nh = max(3, int(round(gh * scale)))
     interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
-    resized = cv2.resize(cropped, (nw, nh), interpolation=interp)
+    if ch.isdecimal():
+        high = cv2.resize(cropped, (nw * 3, nh * 3), interpolation=cv2.INTER_CUBIC)
+        resized = cv2.resize(high, (nw, nh), interpolation=cv2.INTER_AREA)
+    else:
+        resized = cv2.resize(cropped, (nw, nh), interpolation=interp)
 
     enhanced = enhance_ink(resized, stroke_weight=stroke_weight, is_ai=is_ai, em_px=em_px, ch=ch)
     nh, nw = enhanced.shape[:2]

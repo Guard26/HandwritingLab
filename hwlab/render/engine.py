@@ -296,6 +296,7 @@ class HandwrittenReportEngine:
         cx = x
         tight = 0.84 if is_script else 1.0
         stroke_th = max(2, int(round(em * 0.038 * self.pool.stroke_weight)))
+        math_width = 3.75 * (max(em, 24) / 68) ** 0.35 * self.pool.stroke_weight
         stroke_dark = int(self.pool.target_ink_dark + 8)
 
         for nd in nodes:
@@ -389,7 +390,7 @@ class HandwrittenReportEngine:
                 bar_y = baseline_y - em * 0.34
                 num_base_y = bar_y - 10 - ndesc
                 self.draw_ast(nd["num"], cx + (fw - nw) / 2.0, num_base_y, f_em, frac_depth=frac_depth + 1)
-                draw_hand_hline(self.cur_page, cx + 4, cx + fw - 4, bar_y, thickness=stroke_th, dark=stroke_dark)
+                draw_hand_hline(self.cur_page, cx + 4, cx + fw - 4, bar_y, thickness=math_width, dark=stroke_dark)
                 den_base_y = bar_y + 10 + da
                 self.draw_ast(nd["den"], cx + (fw - dw) / 2.0, den_base_y, f_em, frac_depth=frac_depth + 1)
                 cx += fw + em * 0.14
@@ -399,8 +400,8 @@ class HandwrittenReportEngine:
                 rad_h = max(int(ba + bd + 14), int(em * 1.0))
                 rad_w = int(em * 0.52)
                 top_y = baseline_y - ba - 12
-                draw_hand_sqrt_hook(self.cur_page, int(round(cx)), top_y, rad_w, rad_h, thickness=stroke_th, dark=stroke_dark)
-                draw_hand_hline(self.cur_page, cx + rad_w - 2, cx + rad_w + bw + 14, top_y + 2, thickness=stroke_th, dark=stroke_dark)
+                draw_hand_sqrt_hook(self.cur_page, int(round(cx)), top_y, rad_w, rad_h, thickness=math_width, dark=stroke_dark)
+                draw_hand_hline(self.cur_page, cx + rad_w - 2, cx + rad_w + bw + 14, top_y + 2, thickness=math_width, dark=stroke_dark)
                 self.draw_ast(nd["body"], cx + rad_w + 10, baseline_y, em, frac_depth=frac_depth)
                 cx += rad_w + bw + 20
 

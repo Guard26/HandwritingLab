@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 import cv2
 import numpy as np
 
+from hwlab.config import personal_home
 from hwlab.config import ProfileConfig
 from hwlab.data.extractor import detect_magenta_markers
 
@@ -157,7 +158,7 @@ def ingest_asset(
         next_action = "可运行 `hwlab sheet extract` 自动透视纠偏并切片入库"
 
     elif category == "paper_template":
-        dst_dir = profile.project_root / "local" / "papers"
+        dst_dir = personal_home(profile.project_root) / "papers"
         dst_dir.mkdir(parents=True, exist_ok=True)
         stem = re.sub(r'[<>:"/\\|?*]+', "_", (target_name or src_path.stem)).strip()
         dst_path = dst_dir / f"{stem}{ext}"

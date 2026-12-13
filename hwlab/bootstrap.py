@@ -21,6 +21,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from hwlab.config import personal_home
 from hwlab.config import ProfileConfig, find_project_root
 from hwlab.hardware import detect_hardware
 
@@ -209,7 +210,7 @@ def setup_base_models(
         if git_exe and not skip_download:
             print(f"[SetupModels] 正在克隆并锁定 FontDiffuser ({PINNED_FONTDIFFUSER_COMMIT[:10]})...", flush=True)
             if fd_dir.exists():
-                tmp_clone = root / "local" / "_tmp_fontdiffuser"
+                tmp_clone = personal_home(root) / "_tmp_fontdiffuser"
                 if tmp_clone.exists():
                     shutil.rmtree(tmp_clone, ignore_errors=True)
                 if _clone_pinned_fontdiffuser(git_exe, repo_url, tmp_clone):
@@ -241,7 +242,7 @@ def setup_base_models(
 
         for url in candidate_urls:
             if url.lower().endswith(".zip"):
-                zip_dst = root / "local" / "_cache_base_ckpt.zip"
+                zip_dst = personal_home(root) / "_cache_base_ckpt.zip"
                 print(f"[SetupModels] 尝试自动获取紧凑底模包: {url}", flush=True)
                 if _download_file(url, zip_dst):
                     want_sha = (expected_sha256 or (BASE_CKPT_ZIP_SHA256 if url in DEFAULT_BASE_CKPT_RELEASE_URLS else "")).strip().lower()
@@ -296,9 +297,9 @@ def export_compact_base_ckpt(
 
     root = (project_root or find_project_root()).resolve()
     ckpt_dir = root / "FontDiffuser" / "ckpt"
-    dst_zip = Path(out_zip).resolve() if out_zip else (root / "local" / "fontdiffuser-base-bf16.zip")
+    dst_zip = Path(out_zip).resolve() if out_zip else (personal_home(root) / "fontdiffuser-base-bf16.zip")
     dst_zip.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dir = root / "local" / "_tmp_export_base"
+    tmp_dir = personal_home(root) / "_tmp_export_base"
     if tmp_dir.exists():
         shutil.rmtree(tmp_dir, ignore_errors=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -345,7 +346,7 @@ def _venv_hwlab_exe(root: Path) -> Path:
 
 def _generate_ready_configs(root: Path) -> Dict[str, str]:
     """根据当前真实安装目录自动生成免改路径的 MCP 配置文件与 DeepSeek Harness 插件。"""
-    mcp_out = root / "local" / "mcp_ready"
+    mcp_out = personal_home(root) / "mcp_ready"
     mcp_out.mkdir(parents=True, exist_ok=True)
     root_str = str(root.resolve())
     escaped_root = root_str.replace("\\", "\\\\")
@@ -364,7 +365,7 @@ def _generate_ready_configs(root: Path) -> Dict[str, str]:
             generated[tpl.stem] = str(out_f)
 
     dsh_src = root / "plugins" / "deepseek-harness"
-    dsh_ready = root / "local" / "dsh_plugin_ready"
+    dsh_ready = personal_home(root) / "dsh_plugin_ready"
     if dsh_src.exists():
         if dsh_ready.exists():
             shutil.rmtree(dsh_ready, ignore_errors=True)
@@ -468,7 +469,7 @@ def run_bootstrap(
 ) -> Dict[str, Any]:
     """一键零配置开箱引导：初始化目录与自适应配置 -> 校验/拉取底模 -> 宿主接入 -> 硬件自检与下一步建议。"""
     root = (project_root or find_project_root()).resolve()
-    local_dir = root / "local"
+    local_dir = personal_home(root)
     for sub in ("templates", "filled_sheets", "dataset", "ckpt", "glyph_cache", "papers", "output"):
         (local_dir / sub).mkdir(parents=True, exist_ok=True)
 

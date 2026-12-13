@@ -143,10 +143,10 @@ class GlyphPool:
 
     def _resolve_asset(self, raw_file: str, base_dir: Path) -> Path:
         p = Path(raw_file)
-        if p.exists():
+        if p.is_absolute() and p.is_relative_to(base_dir) and p.exists():
             return p
         rel = base_dir / raw_file
-        if rel.exists():
+        if not p.is_absolute() and rel.exists():
             return rel
         # 迁移兼容：直接按文件名在对应目录下找
         by_name = base_dir / p.name

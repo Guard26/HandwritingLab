@@ -32,6 +32,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple, Union
 from PIL import Image
 
 from hwlab import __version__
+from hwlab.config import personal_home
 from hwlab.config import PaperConfig, ProfileConfig, find_system_font_path
 from hwlab.data.charsets import extract_frequent_compounds_from_md
 from hwlab.data.extractor import extract_all_sheets
@@ -1258,7 +1259,7 @@ def _discover_recent_markdowns(
     if workspace_dir is not None and workspace_dir.exists():
         scan_roots = [workspace_dir]
     else:
-        scan_roots = [profile.paths.output_dir, profile.project_root / "local"]
+        scan_roots = [profile.paths.output_dir, personal_home(profile.project_root)]
     for root in scan_roots:
         if not root.exists():
             continue
@@ -1920,7 +1921,7 @@ def run_manage_papers(
             src_bg = Path(bg_image_path).expanduser().resolve()
             if not src_bg.exists():
                 raise FileNotFoundError(f"未找到纸张底图: {src_bg}")
-            papers_local = profile.project_root / "local" / "papers"
+            papers_local = personal_home(profile.project_root) / "papers"
             papers_local.mkdir(parents=True, exist_ok=True)
             dst_bg = papers_local / f"{safe_name}{src_bg.suffix.lower()}"
             if dst_bg.resolve() != src_bg:

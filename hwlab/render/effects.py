@@ -113,6 +113,17 @@ def jitter_glyph(
     )
 
 
+def _draw_math_stroke(canvas, points, left, top, right, bottom, thickness, dark):
+    # Supersample just the stroke bounds. OpenCV adds roughly one pixel to the pen diameter.
+    scale = 4
+    width, height = right - left, bottom - top
+    mask = np.full((height * scale, width * scale), 255, np.uint8)
+    local = np.rint((points - [left, top]) * scale).astype(np.int32)
+    cv2.polylines(mask, [local], False, color=dark,
+                  thickness=max(1, round(thickness * scale) - 1), lineType=cv2.LINE_AA)
+    multiply_paste(canvas, cv2.resize(mask, (width, height), interpolation=cv2.INTER_AREA), left, top)
+
+
 def draw_hand_hline(
     canvas_rgb: np.ndarray,
     x0: float,
@@ -130,18 +141,14 @@ def draw_hand_hline(
     for k, xx in enumerate(xs):
         t = k / max(1, len(xs) - 1)
         yy = y + slope * (t - 0.5) + arch * math.sin(math.pi * t) + random.uniform(-0.4, 0.4)
-        pts.append([int(round(xx)), int(round(yy))])
-    pts_arr = np.array(pts, dtype=np.int32).reshape((-1, 1, 2))
+        pts.append([xx, yy])
+    pts_arr = np.array(pts, dtype=np.float32).reshape((-1, 1, 2))
     pad = 8
     bx0, by0 = max(0, int(x0) - pad), max(0, int(y) - 12)
     bx1, by1 = min(canvas_rgb.shape[1], int(x1) + pad), min(canvas_rgb.shape[0], int(y) + 12)
     if bx1 <= bx0 or by1 <= by0:
         return
-    tmp = np.full((by1 - by0, bx1 - bx0), 255, dtype=np.uint8)
-    shifted = pts_arr - np.array([[[bx0, by0]]], dtype=np.int32)
-    cv2.polylines(tmp, [shifted], False, color=dark, thickness=thickness, lineType=cv2.LINE_AA)
-    tmp = cv2.GaussianBlur(tmp, (3, 3), 0.55)
-    multiply_paste(canvas_rgb, tmp, bx0, by0)
+    _draw_math_stroke(canvas_rgb, pts_arr, bx0, by0, bx1, by1, thickness, dark)
 
 
 def draw_hand_sqrt_hook(
@@ -168,10 +175,7 @@ def draw_hand_sqrt_hook(
     rx1, ry1 = min(canvas_rgb.shape[1], bx0 + rad_w + pad), min(canvas_rgb.shape[0], int(top_y + rad_h) + pad)
     if rx1 <= rx0 or ry1 <= ry0:
         return
-    tmp = np.full((ry1 - ry0, rx1 - rx0), 255, dtype=np.uint8)
-    cv2.polylines(tmp, [pts - np.array([[[rx0, ry0]]], dtype=np.int32)], False, color=dark, thickness=thickness, lineType=cv2.LINE_AA)
-    tmp = cv2.GaussianBlur(tmp, (3, 3), 0.55)
-    multiply_paste(canvas_rgb, tmp, rx0, ry0)
+    _draw_math_stroke(canvas_rgb, pts, rx0, ry0, rx1, ry1, thickness, dark)
 
 
 def draw_hand_delim(

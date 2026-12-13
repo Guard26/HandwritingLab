@@ -23,10 +23,12 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+from pathlib import Path
 import sys
 from typing import Dict, List, Optional
 
 from hwlab import __version__
+from hwlab.config import personal_home
 from hwlab.diagnostics import diagnostics_report, run_recorded
 from hwlab.storage import atomic_write_json
 from hwlab.config import find_project_root
@@ -129,9 +131,25 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_migrate_home(args):
+    from hwlab.assets import migrate_home
+    _emit_json(migrate_home(args.source or find_project_root() / "local", args.destination))
+    return 0
+
+
+def cmd_import_results(args):
+    from hwlab.experiment import ExperimentWorkflow
+    state = Path(args.workspace).resolve(strict=True) / "experiment_state.json"
+    if not state.is_file():
+        raise ValueError("请先在当前项目建立实验分析")
+    workflow = ExperimentWorkflow.load_or_create(state)
+    _emit_json(workflow.import_results(args.package))
+    return 0
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     root = find_project_root()
-    local_dir = root / "local"
+    local_dir = personal_home(root)
     for sub in ("templates", "filled_sheets", "dataset", "ckpt", "glyph_cache", "papers", "output"):
         (local_dir / sub).mkdir(parents=True, exist_ok=True)
     dst_profile = local_dir / "profile.yaml"
@@ -664,6 +682,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_st_now.add_argument("--json", action="store_true")
     p_st_now.set_defaults(func=cmd_status)
 
+    migrate = sub.add_parser("migrate-home", help="复制并校验个人资产，保留旧目录")
+    migrate.add_argument("destination")
+    migrate.add_argument("--source")
+    migrate.set_defaults(func=cmd_migrate_home)
+    results = sub.add_parser("import-results", help="导入项目内的 Python 结果包，不执行脚本")
+    results.add_argument("workspace")
+    results.add_argument("package")
+    results.set_defaults(func=cmd_import_results)
     p_init = sub.add_parser("init", help="初始化本地 local/ 目录与个人配置模板")
     p_init.add_argument("--force", action="store_true")
     p_init.set_defaults(func=cmd_init)

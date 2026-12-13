@@ -87,10 +87,20 @@ def load_pil_font(kind: str, size: int) -> ImageFont.FreeTypeFont | ImageFont.Im
     return ImageFont.load_default()
 
 
+def personal_home(root: Path) -> Path:
+    override = os.environ.get("HWLAB_HOME")
+    return Path(override).expanduser().resolve() if override else root / "local"
+
+
 def resolve_path(raw: Optional[str | Path], base_dir: Path) -> Optional[Path]:
     if raw is None or raw == "":
         return None
     p = Path(raw).expanduser()
+    if os.environ.get("HWLAB_HOME"):
+        legacy = (base_dir / "local").resolve()
+        absolute = (base_dir / p).resolve()
+        if absolute.is_relative_to(legacy):
+            return personal_home(base_dir) / absolute.relative_to(legacy)
     if p.is_absolute():
         return p
     return (base_dir / p).resolve()
@@ -286,7 +296,7 @@ class ProfileConfig:
             if p is None or not p.exists():
                 raise FileNotFoundError(f"未找到配置文件: {profile_path}")
         else:
-            local_p = root / "local" / "profile.yaml"
+            local_p = personal_home(root) / "profile.yaml"
             example_p = root / "configs" / "profiles" / "example_profile.yaml"
             p = local_p if local_p.exists() else example_p
 

@@ -257,6 +257,58 @@ class ExperimentWorkflow:
         self.save()
         return info
 
+    def _result_files(self, directory):
+        root = Path(directory).resolve(strict=True)
+        if not root.is_relative_to(self.workspace_dir) or root == self.workspace_dir:
+            raise ValueError("结果包须位于实验目录的子目录")
+        files = {}
+        for name in ("input.json", "calculate.py", "environment.json", "results.json"):
+            path = root / name
+            if path.resolve() != path or not path.is_file() or not path.stat().st_size:
+                raise ValueError(f"缺失或无效的结果包文件 {name}")
+            files[name] = sha256_file(path)
+        return files
+
+    def import_results(self, directory):
+        root = Path(directory)
+        root = (self.workspace_dir / root).resolve(strict=True)
+        files = self._result_files(root)
+        source, environment, results = [
+            json.loads((root / name).read_text("utf-8-sig"))
+            for name in ("input.json", "environment.json", "results.json")
+        ]
+        if not self.spec or compute_spec_hash(source) != self.spec_hash:
+            raise ValueError("结果包输入与项目规格不一致")
+        if not isinstance(environment, dict) or not environment.get("python"):
+            raise ValueError("缺少 Python 环境记录")
+        if not isinstance(results, dict) or not results:
+            raise ValueError("结果摘要应包含名称和数值")
+        for label, value in results.items():
+            if (not label or not all(c.isalnum() or c in " _-()/·" for c in label)
+                    or type(value) not in (int, float) or not math.isfinite(value)):
+                raise ValueError("请使用普通名称和有限数值")
+        if self._result_files(root) != files:
+            raise ValueError("导入期间结果包发生变化")
+        package = {"directory": str(root), "files": files, "results": results, "spec_hash": self.spec_hash}
+        self.artifacts["custom_results"] = package
+        self.artifacts["report"]["stale"] = True
+        self.artifacts["validation"].update(stale=True, passed=False)
+        self._invalidate_approval("已导入自定义结果，请重新生成草稿并复核")
+        self._log("import_results", files)
+        self.save()
+        return package
+
+    def _custom_section(self):
+        package = self.artifacts.get("custom_results")
+        if not package:
+            return ""
+        if (package["spec_hash"] != self.spec_hash
+                or self._result_files(package["directory"]) != package["files"]):
+            raise ValueError("自定义结果已失效，请重算后重新导入")
+        lines = ["### 自定义计算结果（外部 Python 计算，需人工复核）"]
+        lines.extend(f"- {label} = {value}" for label, value in package["results"].items())
+        return "\n".join(lines)
+
     def build_draft(
         self,
         out_md: Optional[Union[str, Path]] = None,
@@ -268,6 +320,7 @@ class ExperimentWorkflow:
         if not sum_info.get("path") or sum_info.get("stale"):
             self.run_analysis()
             sum_info = self.artifacts["summary"]
+        custom = self._custom_section()
         eff_figs = figures if figures is not None else (self.artifacts.get("figures") or {}).get("figures")
         eff_md = Path(out_md).resolve() if out_md else (self.workspace_dir / "experiment_report_draft.md")
         res = generate_report_draft(
@@ -277,6 +330,9 @@ class ExperimentWorkflow:
             experiment_meta=experiment_meta,
             include_sections_1_to_3=include_sections_1_to_3,
         )
+        if custom:
+            atomic_write_text(eff_md, eff_md.read_text("utf8").rstrip() + "\n\n" + custom + "\n")
+            res["bytes"] = eff_md.stat().st_size
         self.artifacts["report"] = {
             "md_path": str(eff_md),
             "spec_hash": self.spec_hash,
@@ -302,7 +358,10 @@ class ExperimentWorkflow:
             raise FileNotFoundError("未找到待校验的 Markdown 报告，请先生成或传入 md_path")
         sum_p = (self.artifacts.get("summary") or {}).get("path")
         eff_img = images_dir or (self.artifacts.get("figures") or {}).get("dir")
-        validated_hash = sha256_text(eff_md.read_text(encoding="utf-8-sig"))
+        text = eff_md.read_text(encoding="utf-8-sig")
+        if self._custom_section() not in text:
+            raise ValueError("报告缺少当前自定义计算结果，请更新草稿")
+        validated_hash = sha256_text(text)
 
         # 避免 validate_report 读到旧 state 文件未更新时的 stale，自身已由本方法负责刷新 validation
         val = validate_report(
@@ -784,6 +843,10 @@ class ExperimentWorkflow:
             "header_hash": header_hash,
             "background_hash": background_hash,
         }
+        if self.artifacts.get("custom_results"):
+            if self._custom_section() not in md_text:
+                raise ValueError("自定义结果与草稿不一致")
+            manifest["custom_results"] = self.artifacts["custom_results"]["files"]
         approval_hash = sha256_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
         return manifest, approval_hash
 
@@ -1012,6 +1075,7 @@ class ExperimentWorkflow:
                 "存在尚未处理的实验阻断或待确认问题，禁止渲染最终手写 PDF:\n"
                 + self.issue_manager.format_concise_report()
             )
+        self._custom_section()
         sum_art = self.artifacts.get("summary") or {}
         if sum_art.get("path") and sum_art.get("uncertainty_model_version") != UNCERTAINTY_MODEL_VERSION:
             raise ValueError("不确定度计算模型已更新，请重新分析、更新草稿并重新定稿。")
@@ -1064,6 +1128,11 @@ class ExperimentWorkflow:
             and not bool(val_art.get("stale"))
         )
         approval_stale_reason: Optional[str] = None
+        try:
+            self._custom_section()
+        except (OSError, ValueError) as exc:
+            can_render = False
+            approval_stale_reason = str(exc)
         if self.user_approved and self.approval and not self.approval.get("invalidated"):
             ok, reason = self._is_approval_valid_now()
             approval_valid = bool(ok)
