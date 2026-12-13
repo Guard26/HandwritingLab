@@ -102,7 +102,13 @@ def test_standalone_export_binds_attachments_to_the_rendered_markdown(tmp_path, 
             assert len(doc) == result["body_pages"] + 1
             assert "SYNTHETIC RAW RECORD" in doc[-1].get_text()
     assert run_export_output(src_pdf=first_body, append_material_ids=[], profile_path=profile)["appended_pages"] == 0
+    handout = tmp_path / "lecture.pdf"
+    handout.write_bytes(raw.read_bytes())
+    run_manage_materials(action="add_paths", kind="handout", paths=[str(handout)], profile_path=profile)
+    with pytest.raises(PermissionError):
+        run_export_output(src_pdf=first_body, append_files=[str(handout)], profile_path=profile)
     second_body = run_render_markdown(input_md=str(second), **render)["pdf_path"]
+    assert run_export_output(src_pdf=first_body, profile_path=profile)["appended_pages"] == 1
     assert run_export_output(src_pdf=second_body, profile_path=profile)["appended_pages"] == 0
     with pytest.raises((ValueError, PermissionError)):
         run_export_output(src_pdf=second_body, append_material_ids=[mid], profile_path=profile)
@@ -191,6 +197,10 @@ def test_studio_can_approve_standalone_experiment_and_export_its_snapshot(tmp_pa
     with pytest.raises(HTTPError) as denied:
         studio_http("/api/export/pdf", payload, token="synthetic-lan")
     assert denied.value.code == 403
+    run_manage_materials(action="remove", item_id=material["id"], md_path=md, profile_path=profile)
+    assert not run_studio_state(md_path=md, profile_path=profile)["workflow_status"]["approval_valid"]
+    with pytest.raises(ValueError):
+        run_export_output(src_pdf=rendered["pdf_path"], profile_path=profile)
 
 
 def test_render_destination_cannot_replace_an_existing_original(tmp_path, synthetic_glyph_profile):

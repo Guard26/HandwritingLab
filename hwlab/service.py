@@ -591,7 +591,7 @@ def run_render_markdown(
                 fallback_to_active=False,
                 md_path=md_path,
             )
-            if not eff_ws_for_gate and attachments is None and not ws_raw_mats:
+            if not eff_ws_for_gate and attachments is None and not _has_binding(_load_studio_session(profile), md_path):
                 context = (wf.approval or {}).get("context") or {}
                 ws_atts = context.get("attachments", ws_atts)
                 ws_raw_mats = context.get("raw_material_paths", ws_raw_mats)
@@ -600,9 +600,9 @@ def run_render_markdown(
                 require_approval=True,
                 md_path=md_path,
                 images_dir=img_dir,
-                attachments=ws_atts if report_ws else attachments,
+                attachments=ws_atts,
                 template_path=paper_tpl_path,
-                raw_material_paths=ws_raw_mats if report_ws else None,
+                raw_material_paths=ws_raw_mats,
                 header=header_info,
             )
             snap_fig_str = (wf.approval or {}).get("snapshot_figures_dir")
@@ -893,6 +893,10 @@ def _document_material_key(md_path: Union[str, Path]) -> str:
     return os.path.normcase(str(Path(md_path).expanduser().resolve()))
 
 
+def _has_binding(session, md_path):
+    return bool(md_path and _document_material_key(md_path) in (session.get("materials_by_document") or {}))
+
+
 def _document_materials(session: Dict[str, Any], md_path: Optional[Union[str, Path]]) -> List[Dict[str, Any]]:
     return (session.get("materials_by_document") or {}).get(_document_material_key(md_path), []) if md_path else []
 
@@ -1103,6 +1107,11 @@ def _save_studio_session(profile: ProfileConfig, render_res: Dict[str, Any], pre
         recent = [x for x in cur.get("recent_mds", []) if x != render_res.get("input_md")]
         if render_res.get("input_md"):
             recent.insert(0, str(render_res["input_md"]))
+        if cur.get("last_pdf") and cur.get("last_md"):
+            key = os.path.normcase(str(Path(cur["last_pdf"]).resolve()))
+            cur.setdefault("pdf_receipts", {})[key] = {
+                k: cur.get(k) for k in ("last_pdf", "last_md", "last_pdf_hash", "last_state_path", "last_approval_hash")
+            }
         cur.update(
             {
                 "last_md": render_res.get("input_md"),
@@ -1356,7 +1365,7 @@ def run_studio_state(
                     selected, raw = _collect_workspace_approval_paths(
                         profile, active_ws_id, md_path=Path(active_md) if active_md else None,
                     )
-                    if not active_ws_id and not raw:
+                    if not active_ws_id and not _has_binding(session, active_md):
                         context = (workflow.approval or {}).get("context") or {}
                         selected = context.get("attachments", selected)
                         raw = context.get("raw_material_paths", raw)
@@ -2307,6 +2316,10 @@ def run_export_output(
             dst = dst_dir / (pdf_p.stem + "_final.pdf")
 
         raw_candidates: List[str] = []
+        if not active_ws and str(pdf_p) != sess.get("last_pdf"):
+            prior = sess.get("pdf_receipts", {}).get(os.path.normcase(str(pdf_p)))
+            if prior:
+                sess = {**sess, **prior}
         matched_document = (
             active_ws is None and sess.get("last_pdf") and sess.get("last_md")
             and pdf_p == Path(sess["last_pdf"]).resolve()
@@ -2315,9 +2328,10 @@ def run_export_output(
         materials = active_ws.get("materials") if active_ws is not None else bound_materials
         ws_mats = [_material_view(item) for item in materials or []]
         _check_material_classification(ws_mats)
-        if bound_materials and sess.get("last_pdf_hash") != sha256_file(pdf_p):
+        registered = matched_document and _has_binding(sess, sess["last_md"])
+        if registered and sess.get("last_pdf_hash") != sha256_file(pdf_p):
             raise ValueError("正文已变更，请重新渲染后导出对应报告的附件。")
-        if active_ws is not None or append_material_ids is not None or (bound_materials and append_files is None):
+        if active_ws is not None or append_material_ids is not None or registered:
             ws_mats = [m for m in ws_mats if m.get("path")]
             allowed_by_id = {
                 str(m.get("id")): str(Path(str(m["path"])).resolve())
@@ -2389,7 +2403,7 @@ def run_export_output(
                 profile, active_ws["id"] if active_ws is not None else None,
                 md_path=Path(sess["last_md"]) if matched_document else None,
             )
-            if matched_document and not bound_materials:
+            if matched_document and not registered:
                 context = wf.approval.get("context") or {}
                 selected, raw = context.get("attachments", []), context.get("raw_material_paths", [])
                 if append_files is None and append_material_ids is None:
