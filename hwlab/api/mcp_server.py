@@ -297,6 +297,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 "header": {"type": "object"},
                 "stroke_weight": {"type": "number"},
                 "no_gpu": {"type": "boolean"},
+                "workspace_id": {"type": "string"},
                 "profile": {"type": "string"},
             },
             "required": ["input_md"],
@@ -590,6 +591,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
             "properties": {
                 "src_pdf": {"type": "string"},
                 "preview_dir": {"type": "string"},
+                "expected_preview_dir": {"type": "string"},
                 "export_format": {"type": "string", "enum": ["pdf", "png_dir"]},
                 "max_pdf_mb": {"type": "number", "description": "PDF 大小上限（十进制 MB），小于等于 0 时不限制"},
                 "filename": {"type": "string"},
@@ -767,9 +769,9 @@ def load_studio_html() -> str:
         return p.read_text(encoding="utf-8")
     return (
         "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'/>"
-        "<title>HandwritingLab Studio</title>"
+        "<title>FreeHand Studio</title>"
         "<style>body{font-family:system-ui,sans-serif;padding:24px;line-height:1.6;}</style>"
-        "</head><body><h2>HandwritingLab Studio 前端尚未编译</h2>"
+        "</head><body><h2>FreeHand Studio 前端尚未编译</h2>"
         "<p>请在 <code>web/</code> 目录运行 <code>npm run build</code> 生成单文件 <code>hwlab/ui/studio.html</code>。</p>"
         "</body></html>"
     )
@@ -915,6 +917,7 @@ def _execute_tool(
             header_overrides=a.get("header"),
             stroke_weight=a.get("stroke_weight"),
             no_gpu=bool(a.get("no_gpu", True)),
+            workspace_id=a.get("workspace_id"),
         )
     if name == "hwlab_build_qa_sheet":
         return run_build_qa_sheet(
@@ -1030,7 +1033,7 @@ def _execute_tool(
         )
     if name == "hwlab_app_workspaces":
         return run_manage_workspaces(
-            action=str(a.get("action", "list")),
+            action=a.get("action") or "list",
             workspace_id=a.get("workspace_id"),
             active_md=a.get("active_md"),
             directory=a.get("directory"), header=a.get("header"), expected_revision=a.get("expected_revision"),

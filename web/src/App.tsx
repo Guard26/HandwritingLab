@@ -59,13 +59,15 @@ export const App: React.FC = () => {
   // 记录上次同步时间戳，实现零闪烁左右自动同步
   const lastSyncSig = useRef<string>('');
 
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
   const notify = useCallback((msg: string, kind: 'ok' | 'err' | 'info' = 'info') => {
     const id = Date.now() + Math.random();
     setToasts((prev) => [...prev.slice(-3), { id, msg, kind }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3600);
-  }, []);
+    setTimeout(() => dismissToast(id), 3600);
+  }, [dismissToast]);
 
   const [exportingDiagnostics, setExportingDiagnostics] = useState(false);
   const exportDiagnostics = async () => {
@@ -327,7 +329,7 @@ export const App: React.FC = () => {
       <div style={{ height: '100vh', display: 'grid', placeItems: 'center' }}>
         <div className="card" style={{ padding: '22px 28px', display: 'flex', alignItems: 'center', gap: 10 }}>
           <Loader2 size={18} className="spin" color="var(--accent)" />
-          <span>正在连接 HandwritingLab 内核...</span>
+          <span>正在连接 FreeHand 内核...</span>
         </div>
       </div>
     );
@@ -345,7 +347,7 @@ export const App: React.FC = () => {
           <div className="brand-badge">
             <PenLine size={18} />
           </div>
-          {railExpanded && <span className="brand-title">HandwritingLab</span>}
+          {railExpanded && <span className="brand-title">FreeHand</span>}
         </div>
 
         <button className={`nav-btn ${tab === 'prepare' ? 'active' : ''}`} onClick={() => changeTab('prepare')} title="1. 配置与材料">
@@ -571,7 +573,7 @@ export const App: React.FC = () => {
 
         {tab === 'render' && (
           <RenderTab
-            key={state.active_workspace_id || "default"}
+            key={JSON.stringify([state.active_workspace_id, activeMd])}
             state={state}
             activeMd={activeMd}
             activeWorkspaceId={state.active_workspace_id}
@@ -713,7 +715,8 @@ export const App: React.FC = () => {
       <div className="toast-wrap">
         {toasts.map((t) => (
           <div key={t.id} className={`toast ${t.kind}`}>
-            {t.msg}
+            <span role={t.kind === 'err' ? 'alert' : 'status'}>{t.msg}</span>
+            <button className="btn sm ghost" aria-label="关闭提示" onClick={() => dismissToast(t.id)}>×</button>
           </div>
         ))}
       </div>

@@ -18,7 +18,7 @@ class ErrorBoundary extends React.Component<
     if (this.state.err) {
       return (
         <div style={{ padding: 24, fontFamily: 'monospace', color: '#ef4444' }}>
-          <h3>HandwritingLab UI 渲染异常</h3>
+          <h3>FreeHand UI 渲染异常</h3>
           <pre style={{ whiteSpace: 'pre-wrap' }}>{String(this.state.err.stack || this.state.err.message)}</pre>
         </div>
       );

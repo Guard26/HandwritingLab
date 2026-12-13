@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { bridge } from '../bridge';
+import { ModalBackdrop } from './ModalBackdrop';
 import type { ChapterHit, ExperimentMaterial, StudioState } from '../types';
 
 interface Props {
@@ -322,13 +323,14 @@ export const PrepareTab: React.FC<Props> = ({
           <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 14, flex: 1 }}>
             {/* 1. 搜索引擎式实验书下拉框 */}
             <div ref={searchBoxRef} style={{ position: 'relative' }}>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <div style={{ position: 'relative', flex: 1 }}>
+              <div className="chapter-search">
+                <div style={{ position: 'relative', flex: '1 1 260px', minWidth: 0 }}>
                   <Search size={15} style={{ position: 'absolute', left: 11, top: 10, color: 'var(--text-muted)' }} />
                   <input
                     className="input"
-                    style={{ paddingLeft: 34, paddingRight: 32 }}
-                    placeholder="搜索内置实验书章节（如：霍尔、杨氏模量、RLC、迈克耳孙...）"
+                    style={{ paddingLeft: 34, paddingRight: query ? 32 : 10 }}
+                    placeholder="搜索内置实验书章节..."
+                    title="试试霍尔、杨氏模量、RLC、迈克耳孙"
                     value={query}
                     onFocus={() => setDropdownOpen(true)}
                     onChange={(e) => {
@@ -455,12 +457,12 @@ export const PrepareTab: React.FC<Props> = ({
                 handleFilesDropOrPick(e.dataTransfer.files);
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <div className="dropzone-header">
                 <span style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600, fontSize: 13 }}>
                   <Inbox size={15} color="var(--accent)" />
-                  拖入本次全部实验材料（讲义 / PPT / 原始数据照混丢即可）
+                  拖入本次实验材料
                 </span>
-                <div style={{ display: 'flex', gap: 4 }}>
+                <div className="dropzone-actions">
                   {bridge.caps.canUploadFiles && (
                     <label className="btn sm" style={{ cursor: 'pointer' }}>
                       {uploading ? <Loader2 size={12} className="spin" /> : <Upload size={12} />}
@@ -785,8 +787,8 @@ export const PrepareTab: React.FC<Props> = ({
       </div>
 
       {previewImg && (
-        <div className="modal-backdrop" onClick={() => setPreviewImg(null)}>
-          <div className="modal-box" style={{ width: 'min(640px, calc(100vw - 32px))' }} onClick={(e) => e.stopPropagation()}>
+        <ModalBackdrop label="原书预览" onClose={() => setPreviewImg(null)}>
+          <div className="modal-box" style={{ width: 'min(640px, calc(100vw - 32px))' }}>
             <div className="card-header">
               <span>原书预览 · {previewImg.title}（第 {previewImg.page_num} 页）</span>
               <button className="btn sm ghost" onClick={() => setPreviewImg(null)}>
@@ -797,7 +799,7 @@ export const PrepareTab: React.FC<Props> = ({
               <img src={previewImg.data_url} alt="原书预览" style={{ width: '100%', display: 'block' }} />
             </div>
           </div>
-        </div>
+        </ModalBackdrop>
       )}
     </div>
   );

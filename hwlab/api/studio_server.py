@@ -328,11 +328,13 @@ def create_studio_app(
             body = {}
         # The Studio instance owns its profile and workspace registry.
         body["profile"] = profile_path
-        if role == "lan" and tool_name == "hwlab_app_workspaces" and body.get("action") == "choose_dir":
+        if (role == "lan" and tool_name == "hwlab_app_workspaces"
+                and str(body.get("action") or "list").strip().lower() == "choose_dir"):
             raise HTTPException(status_code=403, detail="仅限本机 Studio 打开系统目录选择器")
 
         heavy = tool_name in (
             "hwlab_render_markdown",
+            "hwlab_preview_markdown",
             "hwlab_repair_glyphs",
             "hwlab_extract_sheets",
             "hwlab_build_qa_sheet",
@@ -531,7 +533,7 @@ def run_studio_server(
     local_tok = app.state.local_token
     lan_tok = app.state.lan_token
     local_url = f"http://127.0.0.1:{port}/?token={local_tok}"
-    print(f"[Studio] HandwritingLab 安全画布已启动 (v{__version__})", flush=True)
+    print(f"FreeHand Studio (hwlab) 安全画布已启动 (v{__version__})", flush=True)
     print(f"[Studio] 本机安全链接 (请勿分享给他人) : {local_url}", flush=True)
 
     if eff_host == "0.0.0.0" or not _is_loopback_host(eff_host):

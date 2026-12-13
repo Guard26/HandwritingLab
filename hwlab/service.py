@@ -373,9 +373,10 @@ def run_manage_workspaces(
 ) -> Dict[str, Any]:
     """管理与切换隔离的实验工作区（list / switch / current / bind_md）。"""
     profile = ProfileConfig.load(profile_path)
-    if action == "choose_dir":
+    act = str(action or "list").strip().lower()
+    if act == "choose_dir":
         return {"directory": _choose_directory()}
-    if action == "open":
+    if act == "open":
         if not directory or not Path(directory).is_absolute():
             raise ValueError("请选择已有实验目录的绝对路径")
         root = Path(directory).resolve(strict=True)
@@ -397,7 +398,6 @@ def run_manage_workspaces(
     with file_lock(rf):
         reg = _load_workspace_registry(profile)
         wss = reg.setdefault("workspaces", {})
-        act = str(action or "list").strip().lower()
 
         if act == "save_header":
             ws = _checked_project(wss[workspace_id])
@@ -836,12 +836,20 @@ def run_preview_markdown(
     seed: Optional[int] = None,
     no_gpu: bool = True,
     max_pdf_mb: Optional[float] = None,
+    workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     未审批前的只读草稿预览渲染（强制生成 `<stem>_draft_preview.pdf`，绝不覆盖正式 PDF 也不污染工作区正式记录）。
     """
     profile = ProfileConfig.load(profile_path)
     md_path = Path(input_md).resolve()
+    draft_dir = profile.paths.output_dir
+    if workspace_id:
+        _, ws = _resolve_active_workspace(profile, workspace_id)
+        draft_dir = Path(ws["workspace_dir"]) / "output" / "drafts"
+        for path in (md_path, images_dir, output_pdf or draft_dir):
+            if path:
+                _resolve_workspace_for_path(profile, path, workspace_id)
     if not md_path.exists():
         raise FileNotFoundError(f"未找到待预览 Markdown 文件: {md_path}")
     paper_cfg = PaperConfig.load(paper or profile.render.paper, profile.project_root)
@@ -888,10 +896,13 @@ def run_preview_markdown(
             raw_out = Path(output_pdf).resolve()
             out_pdf_p = raw_out if raw_out.stem.endswith("_draft_preview") else (raw_out.parent / f"{raw_out.stem}_draft_preview.pdf")
         else:
-            out_pdf_p = profile.paths.output_dir / f"{md_path.stem}_draft_preview.pdf"
+            out_pdf_p = draft_dir / f"{md_path.stem}_draft_preview.pdf"
         with file_lock(out_pdf_p):
             out_pdf_p = _unused_output_path(out_pdf_p, stem_suffix="_draft_preview")
             prev_p = out_pdf_p.parent / f"{out_pdf_p.stem}_pages"
+            if workspace_id:
+                # Never reuse an orphaned page directory or follow a redirected one.
+                prev_p = Path(tempfile.mkdtemp(prefix=f"{out_pdf_p.stem}_", suffix="_pages", dir=out_pdf_p.parent))
             save_info = engine.save(
                 out_pdf_p, preview_dir=prev_p, dpi=profile.render.dpi, jpeg_quality=profile.render.jpeg_quality,
                 max_pdf_mb=profile.render.max_pdf_mb if max_pdf_mb is None else max_pdf_mb,
@@ -1423,7 +1434,8 @@ def run_studio_state(
         preview_dir = session.get("last_preview_dir")
         if not session.get("last_md") and (not preview_dir or not Path(preview_dir).exists()):
             cand_dirs = sorted(
-                [d for d in profile.paths.output_dir.glob("*_pages") if d.is_dir() and (d / "page_01.png").exists()],
+                [d for d in profile.paths.output_dir.glob("*_pages")
+                 if not d.name.endswith("_draft_preview_pages") and d.is_dir() and (d / "page_01.png").exists()],
                 key=lambda x: x.stat().st_mtime,
                 reverse=True,
             )
@@ -2013,7 +2025,7 @@ def run_patch_chars(chars: str, locked: bool = True, profile_path=None):
         raise ValueError("请先选择要补写的汉字")
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock(path):
-        current = read_json_safe(path, {"chars": []})["chars"]
+        current = read_json_safe(path, {}).get("chars") or []
         result = list(dict.fromkeys(current + selected)) if locked else [c for c in current if c not in selected]
         atomic_write_json(path, {"chars": result})
     return {"chars": result}
@@ -2038,7 +2050,7 @@ def run_get_capture_queue(
             existing = set()
 
     if preset == "patch":
-        raw_list = read_json_safe(profile.paths.dataset_dir / "patch_chars.json", {"chars": []})["chars"]
+        raw_list = read_json_safe(profile.paths.dataset_dir / "patch_chars.json", {}).get("chars") or []
         skip_existing = False
     elif custom_chars:
         raw_list = [c for c in dict.fromkeys(custom_chars.strip()) if c.strip()]

@@ -10,7 +10,7 @@ import pytest
 import pymupdf
 import uvicorn
 
-from hwlab.api.mcp_server import dispatch_tool
+from hwlab.api.mcp_server import TOOLS_SCHEMA, dispatch_tool
 from hwlab.api.studio_server import create_studio_app
 from hwlab.service import (
     run_analyze_experiment,
@@ -328,12 +328,13 @@ def test_default_header_change_blocks_export_without_draft(header_project):
 
 
 @pytest.mark.parametrize("studio_http", ["full"], indirect=True)
-def test_choose_dir_local_only(studio_http, monkeypatch):
+@pytest.mark.parametrize("action", ["choose_dir", " ChOoSe_DiR "])
+def test_choose_dir_local_only(studio_http, monkeypatch, action):
     import subprocess
     import sys
 
     endpoint = "/api/tool/hwlab_app_workspaces"
-    body = {"action": "choose_dir"}
+    body = {"action": action}
     calls = []
 
     def picker(cmd, **kwargs):
@@ -398,3 +399,84 @@ def test_patch_persists_across_pool_restart(synthetic_glyph_profile):
     assert pool.last_glyph_meta["source"] == "natural"
     dispatch_tool("hwlab_app_patch_chars", dict(args, locked=False))
     assert GlyphPool(profile.paths, profile.model).compute_variant_tasks("入")[1]
+
+
+def test_registered_draft_preview_isolated_from_approval(studio_http, synthetic_glyph_profile):
+    profile = synthetic_glyph_profile
+    ws = run_create_workspace("合成草稿", profile_path=profile)
+    root = Path(ws["workspace_dir"])
+    md = root / "draft.md"
+    md.write_text("实测 + 1\n\n" * 42, encoding="utf8")
+    args = {"workspace_id": ws["workspace_id"], "input_md": str(md), "no_gpu": True}
+    with studio_http("/api/tool/hwlab_preview_markdown", args) as response:
+        draft = json.load(response)["result"]
+    pages = Path(draft["preview_paths"][0]).parent
+    assert draft["is_draft_preview"] and pages.is_relative_to(root)
+    assert Path(draft["pdf_path"]).stem.endswith("_draft_preview")
+    assert draft["pages"] >= 2
+    with studio_http("/api/tool/hwlab_app_page", {
+        "workspace_id": ws["workspace_id"], "preview_dir": str(pages), "page_num": 2,
+    }) as response:
+        page = json.load(response)["result"]
+    assert page["page_num"] == 2 and page["total_pages"] == draft["pages"]
+    assert page["fallback_hanzi"] and page["fallback_symbols"] and page["boxes"]
+    assert not (root / "experiment_state.json").exists()
+    session = run_studio_state(profile_path=profile)["session"]
+    assert not session["last_pdf"] and not session["last_preview_dir"]
+    with pytest.raises(ValueError, match="状态文件"):
+        dispatch_tool("hwlab_render_markdown", {**args, "profile": profile})
+    with pytest.raises(ValueError, match="草稿预览"):
+        dispatch_tool("hwlab_app_export", {
+            "workspace_id": ws["workspace_id"], "profile": profile, "src_pdf": draft["pdf_path"],
+        })
+
+    other = run_create_workspace("另一合成实验", profile_path=profile)
+    with pytest.raises(PermissionError):
+        dispatch_tool("hwlab_preview_markdown", {**args, "profile": profile, "workspace_id": other["workspace_id"]})
+    with pytest.raises(PermissionError):
+        dispatch_tool("hwlab_app_page", {
+            "workspace_id": other["workspace_id"], "profile": profile, "preview_dir": str(pages),
+        })
+
+
+@pytest.mark.parametrize("data", [{}, {"chars": None}])
+def test_patch_chars_missing_list(synthetic_glyph_profile, data):
+    from hwlab.config import ProfileConfig
+    from hwlab.glyph.pool import GlyphPool
+    from hwlab.service import run_get_capture_queue, run_patch_chars
+
+    profile = ProfileConfig.load(synthetic_glyph_profile)
+    (profile.paths.dataset_dir / "patch_chars.json").write_text(json.dumps(data), encoding="utf8")
+    assert not GlyphPool(profile.paths, profile.model).locked_chars
+    assert run_get_capture_queue("patch", profile_path=synthetic_glyph_profile)["chars"] == []
+    assert run_patch_chars("实实", profile_path=synthetic_glyph_profile)["chars"] == ["实"]
+    assert GlyphPool(profile.paths, profile.model).locked_chars == {"实"}
+
+
+def test_draft_keeps_approved_render_receipt(header_project):
+    args = header_project
+    profile = args["profile"]
+    dispatch_tool("hwlab_exp_approve_report", dict(args, user_quote="合成回归测试批准"))
+    params = {
+        "profile": profile, "workspace_id": args["workspace_id"], "paper": "blank_a4",
+        "input_md": args["md_path"], "no_gpu": True,
+    }
+    formal = dispatch_tool("hwlab_render_markdown", dict(params, qa_enabled=False))
+    before = run_studio_state(profile_path=profile)
+    draft = dispatch_tool("hwlab_preview_markdown", params)
+    after = run_studio_state(profile_path=profile)
+    assert draft["pdf_path"] != formal["pdf_path"] == after["session"]["last_pdf"]
+    assert after["session"]["last_preview_dir"] == before["session"]["last_preview_dir"]
+    assert after["workflow_status"]["approval_valid"]
+    assert after["workflow_status"]["approval_hash"] == before["workflow_status"]["approval_hash"]
+    with pytest.raises(ValueError, match="预览已更新"):
+        dispatch_tool("hwlab_app_export", {
+            "profile": profile, "workspace_id": args["workspace_id"],
+            "expected_preview_dir": str(Path(draft["preview_paths"][0]).parent),
+        })
+
+
+def test_studio_preview_and_export_schema():
+    props = {tool["name"]: tool["inputSchema"]["properties"] for tool in TOOLS_SCHEMA}
+    assert props["hwlab_app_export"]["expected_preview_dir"] == {"type": "string"}
+    assert props["hwlab_preview_markdown"]["workspace_id"] == {"type": "string"}

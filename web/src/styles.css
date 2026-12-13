@@ -161,7 +161,7 @@ html, body, #root {
   font-size: 13.5px;
   letter-spacing: -0.02em;
   white-space: nowrap;
-  overflow: hidden;
+  flex: none;
 }
 
 .nav-btn {
@@ -544,14 +544,22 @@ html, body, #root {
 }
 
 /* 集成导出悬浮弹窗 */
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(15, 23, 42, 0.42);
-  backdrop-filter: blur(4px);
+.modal-backdrop[open] {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  color: inherit;
+  background: transparent;
   display: grid;
   place-items: center;
-  z-index: 80;
+}
+.modal-backdrop::backdrop {
+  background: rgba(15, 23, 42, 0.42);
+  backdrop-filter: blur(4px);
   animation: fadeIn 0.16s ease;
 }
 @keyframes fadeIn {
@@ -597,8 +605,11 @@ html, body, #root {
 /* 轻提示 Toast */
 .toast-wrap {
   position: fixed;
-  top: 58px;
-  right: 16px;
+  bottom: 20px;
+  right: 20px;
+  max-width: min(440px, calc(100vw - 40px));
+  max-height: min(35dvh, max(48px, 100dvh - 240px));
+  overflow: auto;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -607,7 +618,9 @@ html, body, #root {
 }
 .toast {
   pointer-events: auto;
-  padding: 9px 14px;
+  flex: none;
+  overflow-wrap: anywhere;
+  padding: 7px 6px 7px 14px;
   border-radius: 11px;
   background: var(--bg-surface-solid);
   border: 1px solid var(--border-strong);
@@ -617,6 +630,12 @@ html, body, #root {
   align-items: center;
   gap: 8px;
   animation: popIn 0.22s var(--ease-spring);
+}
+.toast .btn {
+  margin-left: auto;
+  flex: none;
+  font-size: 17px;
+  line-height: 1;
 }
 .toast.ok { border-left: 3px solid var(--success); }
 .toast.err { border-left: 3px solid var(--danger); }
@@ -645,6 +664,15 @@ html, body, #root {
   z-index: 45;
   animation: popIn 0.18s var(--ease-spring);
 }
+
+.chapter-search, .dropzone-header, .dropzone-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.dropzone-header { justify-content: space-between; }
+.dropzone-actions { gap: 4px; }
 
 .dropzone {
   border: 1.5px dashed var(--border-strong);

@@ -114,7 +114,7 @@ class GlyphPool:
         self.median_hanzi_h = float(nat.get("median_hanzi_h", 110.0))
         self.box_h = int(nat.get("box_h", 204))
         from hwlab.storage import read_json_safe
-        self.locked_chars = set(read_json_safe(self.paths.dataset_dir / "patch_chars.json", {"chars": []})["chars"])
+        self.locked_chars = set(read_json_safe(self.paths.dataset_dir / "patch_chars.json", {}).get("chars") or [])
         self.natural_chars: Dict[str, List[Dict]] = nat.get("chars", {})
         self.natural_compounds: Dict[str, List[Dict]] = nat.get("compounds", {})
 

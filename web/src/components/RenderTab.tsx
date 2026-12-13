@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Eye,
   FileCode2,
   Loader2,
   Paperclip,
@@ -19,6 +20,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { bridge } from '../bridge';
+import { previewOutput, renderRequest, requiresApproval, type RenderMode } from '../renderMode';
 import type { ExperimentMaterial, GlyphBox, GlyphCompareItem, RenderPageData, StudioState } from '../types';
 
 interface Props {
@@ -68,13 +70,16 @@ export const RenderTab: React.FC<Props> = ({
   const [pageNum, setPageNum] = useState<number>(1);
   const [pageData, setPageData] = useState<RenderPageData | null>(null);
   const [loadingPage, setLoadingPage] = useState(false);
-  const [rendering, setRendering] = useState(false);
-  const [renderLabel, setRenderLabel] = useState('');
+  const [renderMode, setRenderMode] = useState<RenderMode | null>(null);
+  const rendering = renderMode !== null;
+  const [isDraft, setIsDraft] = useState(false);
   const [zoom, setZoom] = useState<number>(100);
   const [showSuspects, setShowSuspects] = useState<boolean>(true);
   const [showMdSplit, setShowMdSplit] = useState<boolean>(false);
   const [mdText, setMdText] = useState<string>('');
   const [mdDirty, setMdDirty] = useState<boolean>(false);
+  const pendingApproval = requiresApproval(activeWorkspaceId, state.workflow_status)
+    || (mdDirty && Boolean(activeWorkspaceId || state.workflow_status));
   const [mdBaseHash, setMdBaseHash] = useState<string>('');
   const [mdConflict, setMdConflict] = useState<{ diskContent: string; diskHash: string } | null>(null);
   const mdDirtyRef = useRef(false);
@@ -129,6 +134,7 @@ export const RenderTab: React.FC<Props> = ({
   );
 
   useEffect(() => {
+    setIsDraft(false);
     setPreviewDir(state.session.last_preview_dir || '');
     setPdfPath(state.session.last_pdf || '');
     setPageData(null);
@@ -241,7 +247,7 @@ export const RenderTab: React.FC<Props> = ({
     }
   };
 
-  const triggerRender = async (noGpu: boolean, extraSeed?: number) => {
+  const triggerRender = async (mode: RenderMode) => {
     if (!activeMd) {
       notify('请先在「配置」页选择一份 Markdown 报告', 'err');
       return;
@@ -250,56 +256,51 @@ export const RenderTab: React.FC<Props> = ({
       notify('分屏正文存在未解决的文件冲突，请先处理后再渲染', 'err');
       return;
     }
-    setRendering(true);
-    setRenderLabel(noGpu ? '极速重排中（免GPU）...' : 'GPU 补字并渲染中...');
+    if (mode !== 'draft' && pendingApproval) {
+      notify('请先完成实验分析并在工作区定稿，或使用草稿预览。', 'info');
+      return;
+    }
+    setRenderMode(mode);
     try {
-      if (mdDirty) {
-        const savedOk = await saveSplitMd(false);
-        if (!savedOk) {
-          setRendering(false);
-          return;
-        }
-      }
+      if (mdDirty && !(await saveSplitMd(false))) return;
       await flushHeader();
-      const res = await bridge.callTool('hwlab_render_markdown', {
+      const { tool, noGpu } = renderRequest(mode);
+      const res = await bridge.callTool(tool, {
         input_md: activeMd,
         paper,
         header,
         stroke_weight: strokeWeight,
         no_gpu: noGpu,
-        seed: extraSeed,
         workspace_id: activeWorkspaceId || undefined,
       });
-      const newPdf = res.pdf_path || '';
-      const newPrev =
-        res.preview_paths && res.preview_paths.length > 0
-          ? res.preview_paths[0].replace(/[\\/][^\\/]+$/, '')
-          : previewDir;
-      setPdfPath(newPdf);
-      setPreviewDir(newPrev);
+      const output = previewOutput(mode, res);
+      setIsDraft(output.draft);
+      setPdfPath(output.pdf);
+      setPreviewDir(output.dir);
       setPageData(null);
       setPageNum(n => Math.min(n, res.pages || n));
       setExportFilename('');
-      await onRefreshState();
-      notify(
-        `渲染完成：共 ${res.pages} 页（耗时 ${res.total_seconds}s，GPU 新补字 ${res.gpu_stats?.generated_images || 0} 张）`,
+      setExportNotice('');
+      if (!output.draft) await onRefreshState();
+      notify(output.draft
+        ? `草稿预览已生成，共 ${res.pages} 页`
+        : `渲染完成：共 ${res.pages} 页（耗时 ${res.total_seconds}s，GPU 新补字 ${res.gpu_stats?.generated_images || 0} 张）`,
         'ok',
       );
     } catch (e: any) {
       notify(e.message || '渲染失败', 'err');
     } finally {
-      setRendering(false);
-      setRenderLabel('');
+      setRenderMode(null);
     }
   };
 
-  // 响应从「工作区」点 ②「确认定稿 · GPU 渲染手写」自动触发一次完整 GPU 补字渲染
+  // 纯 Markdown 工作区的第 ② 步仅生成草稿，完成审批后按设备选择正式渲染方式。
   const lastHandledTrigger = useRef(0);
   useEffect(() => {
     if (autoGpuTrigger > 0 && autoGpuTrigger !== lastHandledTrigger.current) {
       lastHandledTrigger.current = autoGpuTrigger;
       onConsumeTrigger();
-      triggerRender(!state.doctor.gpu.available);
+      triggerRender(pendingApproval ? 'draft' : state.doctor.gpu.available ? 'gpu' : 'cpu');
     }
   }, [autoGpuTrigger]);
 
@@ -430,7 +431,7 @@ export const RenderTab: React.FC<Props> = ({
       notify(`已完成 ${res.repaired?.length || activeTokens.length} 个字高 CFG 手术重修，正在刷新纸面...`, 'ok');
       setSelectedBoxes([]);
       setCompareItems([]);
-      await triggerRender(true);
+      await triggerRender(isDraft || pendingApproval ? 'draft' : 'cpu');
     } catch (e: any) {
       notify(e.message || '定向修字失败', 'err');
     } finally {
@@ -468,8 +469,10 @@ export const RenderTab: React.FC<Props> = ({
     }
   };
 
-  const canExport = Boolean(pageData && pageData.preview_dir === previewDir && !rendering && !loadingPage);
-  const needsApproval = exportFormat === 'pdf' && state.workflow_status?.approval_valid === false;
+  const canExport = Boolean(
+    !isDraft && !pendingApproval && !rendering && !repairing && !loadingPage
+    && pageData && pageData.preview_dir === previewDir,
+  );
   const pdfInBrowser = exportFormat === 'pdf' && bridge.caps.mode === 'local_http';
   const showSaveFilePicker = window === window.top ? (window as Window & {
     showSaveFilePicker?: (options: { suggestedName: string; types: Array<{
@@ -483,7 +486,7 @@ export const RenderTab: React.FC<Props> = ({
   const pageSummary = (body: number, attachments: number, total: number) =>
     `正文 ${body} 页，附件 ${attachments} 页，共 ${total} 页。`;
   const handleExport = async () => {
-    if (!canExport || needsApproval) return;
+    if (!canExport) return;
     setExportError('');
     setExportNotice('');
     setExporting(true);
@@ -536,6 +539,7 @@ export const RenderTab: React.FC<Props> = ({
       const res = await bridge.callTool('hwlab_app_export', {
         src_pdf: pdfPath || undefined,
         preview_dir: previewDir || undefined,
+        expected_preview_dir: previewDir,
         export_format: exportFormat,
         filename: exportFilename.trim() || undefined,
         target_dir: exportDir.trim() || undefined,
@@ -631,13 +635,18 @@ export const RenderTab: React.FC<Props> = ({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-          <button className="btn sm" disabled={rendering} onClick={() => triggerRender(true)} title="仅用已有缓存 1 秒极速重排">
-            {rendering ? <Loader2 size={13} className="spin" /> : <Zap size={13} />}
+          <button className={`btn sm ${pendingApproval ? 'primary' : ''}`} disabled={!activeMd || rendering || repairing}
+            onClick={() => triggerRender('draft')} title="使用现有字形预览排版，不更改定稿记录">
+            {renderMode === 'draft' ? <Loader2 size={13} className="spin" /> : <Eye size={13} />}
+            {renderMode === 'draft' ? '预览生成中...' : '草稿预览'}
+          </button>
+          <button className="btn sm" disabled={rendering || repairing || pendingApproval} onClick={() => triggerRender('cpu')} title="使用已有字形重新排版">
+            {renderMode === 'cpu' ? <Loader2 size={13} className="spin" /> : <Zap size={13} />}
             极速重排
           </button>
-          <button className="btn sm primary" disabled={rendering} onClick={() => triggerRender(false)}>
-            {rendering ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
-            {rendering ? renderLabel : 'GPU 补字并渲染'}
+          <button className="btn sm primary" disabled={rendering || repairing || pendingApproval} onClick={() => triggerRender('gpu')}>
+            {renderMode === 'gpu' ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
+            GPU 补字并渲染
           </button>
           <button
             className={`btn sm ${showSuspects ? 'danger' : ''}`}
@@ -653,7 +662,7 @@ export const RenderTab: React.FC<Props> = ({
             ref={exportButton}
             onClick={() => { setExportError(''); setShowExport(true); }}
             disabled={!canExport}
-            title={rendering ? '渲染完成后可导出' : undefined}
+            title={isDraft || pendingApproval ? '请先定稿并正式渲染' : rendering ? '渲染完成后可导出' : undefined}
           >
             <span className="step-badge" style={{ width: 17, height: 17, fontSize: 10.5 }}>3</span>
             <Download size={13} /> 导出 PDF
@@ -662,6 +671,14 @@ export const RenderTab: React.FC<Props> = ({
       </div>
 
       {exportNotice && <div role="status" className="review-checks">{exportNotice}</div>}
+      {(isDraft || pendingApproval) && (
+        <div role="status" className="review-checks">
+          {isDraft && <strong>当前为草稿预览，仅供检查排版和修字。 </strong>}
+          {pendingApproval
+            ? '完成实验分析并在工作区确认定稿后，才能正式渲染和导出。'
+            : '请点击「极速重排」或「GPU 补字并渲染」生成正式稿后导出。'}
+        </div>
+      )}
       {/* 审批失效及时警告条 */}
       {state.workflow_status && !state.workflow_status.approval_valid && state.workflow_status.approval_stale_reason && (
         <div
@@ -695,9 +712,9 @@ export const RenderTab: React.FC<Props> = ({
           }}
         >
           <span>
-            本页回退 · 汉字 {pageData?.fallback_hanzi} 处，符号及其他 {pageData?.fallback_symbols} 处。
+            本页回退 · 汉字 {pageData?.fallback_hanzi ?? 0} 处，符号及其他 {pageData?.fallback_symbols ?? 0} 处。
           </span>
-          {!!pageData?.fallback_hanzi && <button className="btn sm primary" onClick={() => triggerRender(false)}>
+          {!isDraft && !pendingApproval && !!pageData?.fallback_hanzi && <button className="btn sm primary" disabled={repairing} onClick={() => triggerRender('gpu')}>
             <Sparkles size={12} /> GPU 补齐汉字
           </button>}
         </div>
@@ -784,6 +801,7 @@ export const RenderTab: React.FC<Props> = ({
           >
             <button
               className="btn sm ghost"
+              aria-label="上一页"
               disabled={!pageData || pageNum <= 1 || loadingPage}
               onClick={() => setPageNum((p) => Math.max(1, p - 1))}
             >
@@ -800,6 +818,7 @@ export const RenderTab: React.FC<Props> = ({
             </span>
             <button
               className="btn sm ghost"
+              aria-label="下一页"
               disabled={!pageData || pageNum >= pageData.total_pages || loadingPage}
               onClick={() => setPageNum((p) => Math.min(pageData?.total_pages ?? 1, p + 1))}
             >
@@ -828,11 +847,9 @@ export const RenderTab: React.FC<Props> = ({
             <div className="card" style={{ padding: 32, textAlign: 'center', maxWidth: 420 }}>
               <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 8 }}>还没有渲染预览</div>
               <div style={{ color: 'var(--text-sub)', fontSize: 13, marginBottom: 16 }}>
-                点击上方「GPU 补字并渲染」，即可将全部文字转为你的手写并在此框选修字。
+                {!activeMd ? '请先在配置页选择一份 Markdown 报告。'
+                  : '点击上方「草稿预览」即可翻页、查看回退字形和框选修字。'}
               </div>
-              <button className="btn primary" disabled={!activeMd || rendering} onClick={() => triggerRender(false)}>
-                <Sparkles size={14} /> 立即 GPU 补字并渲染
-              </button>
             </div>
           )}
 
@@ -906,8 +923,10 @@ export const RenderTab: React.FC<Props> = ({
             </span>
             <button
               className="btn sm ghost"
+              aria-label="关闭修字对比"
               onClick={() => {
                 compareRequest.current++;
+                setLoadingCompare(false);
                 setSelectedBoxes([]);
                 setCompareItems([]);
               }}
@@ -986,7 +1005,7 @@ export const RenderTab: React.FC<Props> = ({
               <button
                 className="btn sm primary"
                 style={{ flex: 1 }}
-                disabled={repairing || activeTokens.length === 0}
+                disabled={rendering || repairing || activeTokens.length === 0}
                 onClick={handleRepairSelected}
               >
                 {repairing ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
@@ -1109,13 +1128,13 @@ export const RenderTab: React.FC<Props> = ({
                 </div>
               )}
 
-              {needsApproval && <div role="alert">当前报告需要重新定稿并渲染后才能导出 PDF。</div>}
+              {pendingApproval && <div role="alert">当前报告需要重新定稿并渲染后才能导出 PDF。</div>}
               {exportError && <div role="alert">{exportError}</div>}
               <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
                 <button className="btn" style={{ flex: 1 }} onClick={() => setShowExport(false)}>
                   取消
                 </button>
-                <button className="btn primary" style={{ flex: 1 }} disabled={choosingDir || exporting || !canExport || needsApproval} onClick={handleExport}>
+                <button className="btn primary" style={{ flex: 1 }} disabled={choosingDir || exporting || !canExport} onClick={handleExport}>
                   {exporting ? <Loader2 size={14} className="spin" /> : <Download size={14} />}
                   {chooseLocation ? '选择位置并保存' : saveViaBrowser ? '下载 PDF' : '确认导出'}
                 </button>

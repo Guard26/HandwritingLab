@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Check, FileCheck2, Loader2, Plus, Save, ScrollText, X } from 'lucide-react';
 import { bridge } from '../bridge';
+import { ModalBackdrop } from './ModalBackdrop';
 
 interface Props {
   mode: 'rules' | 'papers' | null;
@@ -114,11 +115,10 @@ export const RulesPapersModal: React.FC<Props> = ({ mode, onClose, onUpdated, no
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <ModalBackdrop label={mode === 'rules' ? '实验报告规范与 AI 环境规则' : '报告纸模板管理与导入'} onClose={onClose}>
       <div
         className="modal-box"
         style={{ width: mode === 'rules' ? 'min(720px, calc(100vw - 32px))' : 'min(780px, calc(100vw - 32px))' }}
-        onClick={(e) => e.stopPropagation()}
       >
         <div className="card-header">
           <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -229,6 +229,6 @@ export const RulesPapersModal: React.FC<Props> = ({ mode, onClose, onUpdated, no
           )}
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };

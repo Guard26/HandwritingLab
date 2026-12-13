@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { bridge } from '../bridge';
+import { ModalBackdrop } from './ModalBackdrop';
 import type { ExperimentMaterial, MarkdownDocData, MarkdownFigureItem, WorkflowStatusSummary } from '../types';
 
 interface Props {
@@ -72,6 +73,7 @@ export const WorkspaceTab: React.FC<Props> = ({
   const [pendingSwitchPath, setPendingSwitchPath] = useState<string | null>(null);
   const readSequence = useRef(0);
   const attachments = materials.filter((item) => item.append_to_pdf);
+  const previewOnly = activeWorkspaceId && !workflowStatus;
   const unresolvedIssues = workflowStatus?.issues.filter(
     (issue) => issue.status === 'open' && ['blocker', 'confirmation'].includes(issue.severity),
   ) || [];
@@ -301,7 +303,7 @@ export const WorkspaceTab: React.FC<Props> = ({
           >
             <span className="step-badge" style={{ width: 17, height: 17, fontSize: 10.5 }}>2</span>
             {approving ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
-            确认定稿并渲染 <ArrowRight size={13} />
+            {previewOnly ? '保存并预览草稿' : '确认定稿并渲染'} <ArrowRight size={13} />
           </button>
         </div>
       </div>
@@ -527,7 +529,7 @@ export const WorkspaceTab: React.FC<Props> = ({
               />
               <div style={{ marginTop: 6, display: 'flex', justifyContent: 'space-between', fontSize: 11.5, color: 'var(--text-muted)' }}>
                 <span className="tabular">字符数：{content.length} · 行数：{content ? content.split('\n').length : 0}</span>
-                <span>左侧 AI 改稿与同名覆盖自动刷新 · 满意后点「② 确认定稿并渲染」</span>
+                <span>{previewOnly ? '预览草稿后，完成实验分析即可审阅定稿。' : '左侧 AI 改稿与同名覆盖自动刷新 · 满意后点「② 确认定稿并渲染」'}</span>
               </div>
             </>
           )}
@@ -535,8 +537,8 @@ export const WorkspaceTab: React.FC<Props> = ({
       </div>
 
       {previewFig && (
-        <div className="modal-backdrop" onClick={() => setPreviewFig(null)}>
-          <div className="modal-box" style={{ width: 'min(760px, calc(100vw - 32px))' }} onClick={(e) => e.stopPropagation()}>
+        <ModalBackdrop label="图表目视审查" onClose={() => setPreviewFig(null)}>
+          <div className="modal-box" style={{ width: 'min(760px, calc(100vw - 32px))' }}>
             <div className="card-header">
               <span>图表目视审查 · {previewFig.name}</span>
               <button className="btn sm ghost" onClick={() => setPreviewFig(null)}>
@@ -547,7 +549,7 @@ export const WorkspaceTab: React.FC<Props> = ({
               <img src={previewFig.data_url} alt={previewFig.name} style={{ width: '100%', display: 'block' }} />
             </div>
           </div>
-        </div>
+        </ModalBackdrop>
       )}
     </div>
   );
