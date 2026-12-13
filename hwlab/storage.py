@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import secrets
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -91,7 +92,9 @@ def file_lock(target_path: Union[str, Path], timeout: float = 5.0) -> Iterator[N
     p.parent.mkdir(parents=True, exist_ok=True)
     key = str(p).lower()
     tlock = _get_thread_lock(p)
-    lock_file = p.with_name(p.name + ".lock")
+    lock_dir = Path(tempfile.gettempdir()) / "hwlab_locks"
+    lock_dir.mkdir(mode=0o777 if os.name == "nt" else 0o700, exist_ok=True)
+    lock_file = lock_dir / f"{sha256_text(key)}.lock"
     deadline = time.monotonic() + max(0.2, float(timeout))
 
     with tlock:
@@ -112,7 +115,7 @@ def file_lock(target_path: Union[str, Path], timeout: float = 5.0) -> Iterator[N
                     if os.name == "nt":
                         import msvcrt
 
-                        fh.seek(0)
+                        fh.seek(0, os.SEEK_END)
                         if fh.tell() == 0:
                             fh.write(b"\x00")
                             fh.flush()

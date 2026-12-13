@@ -153,6 +153,7 @@ def enhance_ink(
     is_ai: bool = False,
     em_px: float = 68.0,
     ch: str = "",
+    sample_scale: int = 1,
 ) -> np.ndarray:
     """
     统一忠实原笔触墨水增强与物理笔宽校准管线（LUT 加速版）。
@@ -178,6 +179,18 @@ def enhance_ink(
     if ch in ("°", "。"):
         target_sw = min(target_sw, 2.85 * sw_factor)
 
+    if sample_scale > 1:
+        # Calibrate font outlines before downsampling. Preserve delicate joins
+        # by limiting the inset to a quarter of the measured stem width.
+        width = measure_stroke_width(out)
+        radius = min(width / 4, (width - target_sw * sample_scale) / 2)
+        if radius > 0:
+            steps = int(radius)
+            fraction = radius - steps
+            inner = cv2.dilate(out, _MORPH_K3, iterations=steps, borderType=cv2.BORDER_CONSTANT, borderValue=255)
+            inset = cv2.dilate(inner, _MORPH_K3, borderType=cv2.BORDER_CONSTANT, borderValue=255)
+            return cv2.addWeighted(inner, 1 - fraction, inset, fraction, 0)
+        target_sw *= sample_scale
     out = normalize_stroke_width(out, target_sw=target_sw)
     return _SECOND_PASS_LUT[out]
 
@@ -202,6 +215,7 @@ def normalize_glyph_metrics(
     stroke_weight: float = 1.0,
     is_ai: bool = False,
     is_cjk_punct: bool = False,
+    is_fallback: bool = False,
 ) -> Tuple[np.ndarray, int, int]:
     """
     6 分类大小初始化 + 视觉重心/基线对齐 + 忠实原笔触增强。
@@ -278,13 +292,19 @@ def normalize_glyph_metrics(
     nw = max(3, int(round(gw * scale)))
     nh = max(3, int(round(gh * scale)))
     interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
-    if ch.isdecimal():
+    sample_scale = 3 if is_fallback and not is_cjk(ch) else 1
+    if sample_scale > 1:
+        resized = cv2.resize(cropped, (nw * sample_scale, nh * sample_scale), interpolation=cv2.INTER_CUBIC)
+    elif ch.isdecimal():
         high = cv2.resize(cropped, (nw * 3, nh * 3), interpolation=cv2.INTER_CUBIC)
         resized = cv2.resize(high, (nw, nh), interpolation=cv2.INTER_AREA)
     else:
         resized = cv2.resize(cropped, (nw, nh), interpolation=interp)
 
-    enhanced = enhance_ink(resized, stroke_weight=stroke_weight, is_ai=is_ai, em_px=em_px, ch=ch)
+    enhanced = enhance_ink(resized, stroke_weight=stroke_weight, is_ai=is_ai, em_px=em_px, ch=ch,
+                           sample_scale=sample_scale)
+    if sample_scale > 1:
+        enhanced = cv2.resize(enhanced, (nw, nh), interpolation=cv2.INTER_AREA)
     nh, nw = enhanced.shape[:2]
     opt_cy = compute_optical_center_y(enhanced)
 

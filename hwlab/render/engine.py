@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from hwlab.config import PaperConfig, is_cjk
+from hwlab.config import PaperConfig
 from hwlab.glyph.pool import GlyphPool
 from hwlab.render.effects import (
     draw_hand_delim,
@@ -117,7 +117,7 @@ class HandwrittenReportEngine:
     def _record_glyph_box(self, ch: str, x: int, y: int, img: np.ndarray) -> None:
         meta = getattr(self.pool, "last_glyph_meta", None) or {}
         src = str(meta.get("source", ""))
-        if not (is_cjk(ch) or src == "fallback"):
+        if len(ch) != 1 or not ch.isprintable() or ch.isspace():
             return
         gh, gw = img.shape[:2]
         self.cur_boxes.append(

@@ -2,6 +2,11 @@ import type { WorkflowStatusSummary } from './types';
 
 export type RenderMode = 'draft' | 'cpu' | 'gpu';
 
+export function pageSummary(body?: number, records?: number, total?: number) {
+  const pages = total ?? (body !== undefined && records !== undefined ? body + records : undefined);
+  return `正文 ${body ?? '?'} 页 + 原始记录 ${records ?? '?'} 页 = 共 ${pages ?? '?'} 页`;
+}
+
 export function requiresApproval(workspaceId?: string | null, status?: Pick<WorkflowStatusSummary, 'approval_valid'> | null) {
   // Standalone Markdown without an experiment retains its existing render path.
   return (Boolean(workspaceId) || Boolean(status)) && status?.approval_valid !== true;

@@ -1,6 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { previewOutput, renderRequest, requiresApproval } from '../src/renderMode.ts';
+import { HwlabBridge } from '../src/bridge.ts';
+import { pageSummary, previewOutput, renderRequest, requiresApproval } from '../src/renderMode.ts';
+
+test('only embedded approval calls carry the UI nonce', async (t) => {
+  const bridge = new HwlabBridge();
+  const calls = [];
+  bridge.caps.mode = 'mcp_app';
+  bridge.mcpApp = { callServerTool: async request => {
+    calls.push(request);
+    return { structuredContent: {} };
+  } };
+  const args = { expected_hash: 'synthetic' };
+  const original = globalThis.document;
+  t.after(() => {
+    if (original === undefined) delete globalThis.document;
+    else globalThis.document = original;
+  });
+  globalThis.document = { querySelector: selector => {
+    assert.equal(selector, 'meta[name="hwlab-ui-nonce"]');
+    return { content: 'fixture' };
+  } };
+  await bridge.callTool('hwlab_app_approve_report', args);
+  await bridge.callTool('hwlab_exp_approve_report', args);
+  await bridge.callTool('hwlab_app_state', args);
+  assert.deepEqual(calls.map(call => call.arguments._ui_nonce), ['fixture', 'fixture', undefined]);
+  assert.deepEqual(args, { expected_hash: 'synthetic' });
+});
 
 test('registered workspaces need explicit approval even without experiment state', () => {
   assert.equal(requiresApproval('synthetic', null), true);
@@ -8,6 +34,12 @@ test('registered workspaces need explicit approval even without experiment state
   assert.equal(requiresApproval('synthetic', { approval_valid: true }), false);
   assert.equal(requiresApproval(null, null), false);
   assert.equal(requiresApproval(null, { approval_valid: false }), true);
+});
+
+test('export panel counts record pages and keeps unknown counts visible', () => {
+  assert.equal(pageSummary(2, 3), '正文 2 页 + 原始记录 3 页 = 共 5 页');
+  assert.equal(pageSummary(2, 0, 2), '正文 2 页 + 原始记录 0 页 = 共 2 页');
+  assert.equal(pageSummary(2), '正文 2 页 + 原始记录 ? 页 = 共 ? 页');
 });
 
 test('draft uses the CPU preview tool and keeps the PDF out of export state', () => {

@@ -472,11 +472,12 @@ class GlyphPool:
 
     def _fallback_drawn(self, ch: str, em_px: float, is_cjk_punct: bool) -> Tuple[np.ndarray, int, int]:
         """未收录极少数符号兜底：经系统楷体渲染后再过统一 SWN 与墨色增强，融入亲笔质感。"""
-        sz = max(24, int(round(em_px * 1.15)))
+        # Oversample font outlines before area downsampling, especially thin Latin diagonals.
+        sz = max(24, int(round(em_px * 1.15))) * (1 if is_cjk(ch) else 3)
         font = load_pil_font("kai", sz)
         tmp = Image.new("L", (sz * 2, sz * 2), 255)
         d = ImageDraw.Draw(tmp)
-        d.text((sz // 2, sz // 2), ch, fill=int(self.target_ink_dark), font=font)
+        d.text((sz // 2, sz // 2), "μ" if ch == "µ" else ch, fill=int(self.target_ink_dark), font=font)
         arr = np.array(tmp)
         ys, xs = np.where(arr < 235)
         if len(xs) == 0:
@@ -489,6 +490,7 @@ class GlyphPool:
             self.median_hanzi_h,
             stroke_weight=self.stroke_weight,
             is_ai=True,
+            is_fallback=True,
             is_cjk_punct=is_cjk_punct,
         )
 
@@ -507,7 +509,8 @@ class GlyphPool:
         is_cjk_punct = ch in self.CJK_PUNCT_SET
 
         # 1) 特例中文标点（含 `。`、`、`、`·`）
-        if ch in ("。", "、", "·", "•"):
+        locked = ch in self.locked_chars and bool(self.natural_chars.get(ch))
+        if not locked and ch in ("。", "、", "·", "•"):
             ck = ("__special__", ch, em_key, sw_key, is_cjk_punct)
             if ck not in self._norm_cache:
                 spec = self._get_special_raw(ch)
@@ -523,7 +526,7 @@ class GlyphPool:
                 self.last_glyph_meta = {"char": ch, "source": "special", "variant": 0, "is_cjk": False}
             return self._norm_cache[ck]
 
-        mapped = self.CHAR_ALIAS.get(ch, ch)
+        mapped = ch if locked else self.CHAR_ALIAS.get(ch, ch)
         pool = self._build_candidates(mapped)
         if pool:
             if not advance_variant or len(pool) == 1:

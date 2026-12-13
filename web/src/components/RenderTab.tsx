@@ -20,7 +20,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { bridge } from '../bridge';
-import { previewOutput, renderRequest, requiresApproval, type RenderMode } from '../renderMode';
+import { pageSummary, previewOutput, renderRequest, requiresApproval, type RenderMode } from '../renderMode';
 import type { ExperimentMaterial, GlyphBox, GlyphCompareItem, RenderPageData, StudioState } from '../types';
 
 interface Props {
@@ -128,7 +128,7 @@ export const RenderTab: React.FC<Props> = ({
   const appendCandidates = useMemo(
     () =>
       materials.filter(
-        (m) => Boolean(m.append_to_pdf) && ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.pdf'].includes(m.ext),
+        (m) => m.kind === 'raw_data' && Boolean(m.append_to_pdf) && ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.pdf'].includes(m.ext),
       ),
     [materials],
   );
@@ -408,27 +408,26 @@ export const RenderTab: React.FC<Props> = ({
     if (hits.length > 0) {
       openCompareForBoxes(hits);
     } else if (!isClick) {
-      notify('选框内未命中汉字，请拖动框住手写文字区域', 'info');
+      notify('选框内未命中字符，请拖动框住手写文字区域', 'info');
     }
   };
 
-  const activeTokens = useMemo(() => {
-    return compareItems
-      .map((it) => `${it.char}:${it.variant}`)
-      .filter((k) => checkedKeys[k] !== false);
-  }, [compareItems, checkedKeys]);
+  const selectedItems = compareItems.filter(it => checkedKeys[`${it.char}:${it.variant}`] !== false);
+  const activeTokens = selectedItems.map(it => `${it.char}:${it.variant}`);
+  const selectedChars = Array.from(new Set(selectedItems.map(it => it.char))).join('');
+  const repairTokens = activeTokens.filter(token => /^[\u3400-\u4dbf\u4e00-\u9fff]/u.test(token));
 
   const handleRepairSelected = async () => {
-    if (activeTokens.length === 0) return;
+    if (repairTokens.length === 0) return;
     setRepairing(true);
     try {
       const res = await bridge.callTool('hwlab_repair_glyphs', {
-        items: activeTokens,
+        items: repairTokens,
         cfg_boost: cfgBoost,
         num_candidates: 4,
         warp_strength: 0.18,
       });
-      notify(`已完成 ${res.repaired?.length || activeTokens.length} 个字高 CFG 手术重修，正在刷新纸面...`, 'ok');
+      notify(`已完成 ${res.repaired?.length || repairTokens.length} 个字高 CFG 手术重修，正在刷新纸面...`, 'ok');
       setSelectedBoxes([]);
       setCompareItems([]);
       await triggerRender(isDraft || pendingApproval ? 'draft' : 'cpu');
@@ -440,27 +439,24 @@ export const RenderTab: React.FC<Props> = ({
   };
 
   const setLock = async (locked: boolean) => {
-    const chars = activeTokens.map(t => t.split(':')[0]).join('');
     try {
-      await bridge.callTool('hwlab_app_patch_chars', { chars, locked });
+      await bridge.callTool('hwlab_app_patch_chars', { chars: selectedChars, locked });
       notify(locked ? '已加入在线采字的锁定补写表，重新渲染时优先使用最新亲笔' : '已解除亲笔锁定', 'ok');
     } catch (e:any) { notify(e.message, 'err'); }
   };
 
   const handleMakePatchSheet = async () => {
-    const uniqChars = Array.from(new Set(activeTokens.map((t) => t.split(':')[0]))).join('');
-    if (!uniqChars) return;
+    if (!selectedChars) return;
     try {
-      const res = await bridge.callTool('hwlab_generate_sheet', { extra_chars: uniqChars });
-      notify(`已为「${uniqChars}」生成顽固字补写格：${res.out_dir}`, 'ok');
+      const res = await bridge.callTool('hwlab_generate_sheet', { extra_chars: selectedChars });
+      notify(`已为「${selectedChars}」生成顽固字补写格：${res.out_dir}`, 'ok');
     } catch (e: any) {
       notify(e.message || '生成补写格失败', 'err');
     }
   };
 
   const handleSendBoxesToAI = async () => {
-    const chars = Array.from(new Set(activeTokens.map((t) => t.split(':')[0]))).join('');
-    const prompt = `我在手写报告第 ${pageNum} 页框选了以下字符需要核查/调整：[${activeTokens.join(', ')}]（汉字：${chars}），报告文件：${activeMd}`;
+    const prompt = `我在手写报告第 ${pageNum} 页框选了以下字符需要核查/调整：[${activeTokens.join(', ')}]（字符：${selectedChars}），报告文件：${activeMd}`;
     try {
       const mode = await bridge.sendToAgent(prompt);
       notify(mode === 'copied' ? '已复制框选批注指令至剪贴板' : '已将框选批注发回 AI 对话', 'ok');
@@ -483,8 +479,8 @@ export const RenderTab: React.FC<Props> = ({
   const saveViaBrowser = pdfInBrowser && saveMethod !== 'server';
   const chooseLocation = saveViaBrowser && saveMethod === 'picker' && !!showSaveFilePicker;
   const suggestedFilename = (pdfPath.split(/[\\/]/).pop()?.replace(/\.pdf$/i, '') || '实验报告') + '_final';
-  const pageSummary = (body: number, attachments: number, total: number) =>
-    `正文 ${body} 页，附件 ${attachments} 页，共 ${total} 页。`;
+  const recordPages = appendCandidates.every(m => m.page_count)
+    ? appendCandidates.reduce((n, m) => n + (m.page_count ?? 0), 0) : undefined;
   const handleExport = async () => {
     if (!canExport) return;
     setExportError('');
@@ -492,7 +488,7 @@ export const RenderTab: React.FC<Props> = ({
     setExporting(true);
     try {
       await flushHeader();
-      const appendIds = exportFormat === 'pdf' ? appendCandidates.map((m) => m.id) : [];
+      const appendIds = exportFormat === 'pdf' && appendCandidates.length ? appendCandidates.map(m => m.id) : undefined;
       if (saveViaBrowser) {
         const name = (exportFilename.trim() || suggestedFilename).replace(/[\\/:*?"<>|]/g, '_');
         const filename = /\.pdf$/i.test(name) ? name : `${name}.pdf`;
@@ -1005,11 +1001,11 @@ export const RenderTab: React.FC<Props> = ({
               <button
                 className="btn sm primary"
                 style={{ flex: 1 }}
-                disabled={rendering || repairing || activeTokens.length === 0}
+                disabled={rendering || repairing || repairTokens.length === 0}
                 onClick={handleRepairSelected}
               >
                 {repairing ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
-                {repairing ? 'GPU 重修中...' : `高 CFG 重修 (${activeTokens.length})`}
+                {repairing ? 'GPU 重修中...' : `高 CFG 重修 (${repairTokens.length})`}
               </button>
               <button className="btn sm" disabled={loadingCompare || !activeTokens.length} onClick={() => setLock(true)}>补写并锁定亲笔</button>
               <button className="btn sm" disabled={loadingCompare || !activeTokens.length} onClick={() => setLock(false)}>解锁</button>
@@ -1108,7 +1104,7 @@ export const RenderTab: React.FC<Props> = ({
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, fontWeight: 600 }}>
                     <Paperclip size={13} color="var(--accent)" />
-                    正文 {pageData?.total_pages ?? "?"} 页 · 附件 {appendCandidates.length} 份 · 共 {pageData && appendCandidates.every(m => m.page_count) ? pageData.total_pages + appendCandidates.reduce((n,m) => n + (m.page_count || 0), 0) : "?"} 页
+                    {pageSummary(pageData?.total_pages, recordPages)}
                   </div>
                   {appendCandidates.length > 0 ? (
                     <ol style={{ margin: 0, paddingInlineStart: 20 }}>

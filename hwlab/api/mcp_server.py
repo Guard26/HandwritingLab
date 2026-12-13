@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import secrets
 import sys
-import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -69,6 +70,8 @@ from hwlab.service import (
 )
 
 PROTOCOL_VERSION = "2024-11-05"
+_UI_SESSION_NONCE = secrets.token_urlsafe(24)
+_APPROVAL_TOOLS = ("hwlab_exp_approve_report", "hwlab_app_approve_report")
 STUDIO_APP_URI = "ui://hwlab/studio.html"
 STUDIO_MIME_TYPE = "text/html;profile=mcp-app"
 
@@ -552,7 +555,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "switch", "current", "bind_md", "open", "save_header", "choose_dir"]},
+                "action": {"type": "string", "enum": ["list", "switch", "current", "bind_md", "open", "scan", "save_header", "choose_dir"]},
                 "directory": {"type": "string"},
                 "header": {"type": "object"},
                 "expected_revision": {"type": "integer"},
@@ -585,7 +588,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
     },
     {
         "name": "hwlab_app_export",
-        "description": "[App-Only] 按指定文件名、格式（pdf / png_dir）与目标目录导出手写报告。",
+        "description": "[App-Only] 导出报告。PDF 默认按顺序追加已勾选原始记录，显式传 append_material_ids=[] 仅导出正文。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -747,6 +750,7 @@ RESOURCES_SCHEMA: List[Dict[str, Any]] = [
     {
         "uri": STUDIO_APP_URI,
         "name": "HandwritingLab Studio UI",
+        "annotations": {"audience": ["user"]},
         "description": "HandwritingLab 交互式手写画布、图片版实验书检索与纸面框选修字面板",
         "mimeType": STUDIO_MIME_TYPE,
         "_meta": {"ui": {"prefersBorder": False}},
@@ -1014,7 +1018,7 @@ def _execute_tool(
             workspace_dir=a.get("workspace_dir"),
             profile_path=a.get("profile"),
         )
-    if name in ("hwlab_exp_approve_report", "hwlab_app_approve_report"):
+    if name in _APPROVAL_TOOLS:
         return run_exp_approve_report(
             operation_source=eff_source,
             decision_basis=eff_basis,
@@ -1078,7 +1082,7 @@ def _execute_tool(
     if name == "hwlab_app_materials":
         return run_manage_materials(
             action=str(a.get("action", "list")),
-            kind=str(a.get("kind", "raw_data")),
+            kind=str(a.get("kind", "auto")),
             paths=a.get("paths"),
             item_id=a.get("item_id"),
             append_to_pdf=a.get("append_to_pdf"),
@@ -1182,7 +1186,13 @@ def handle_jsonrpc_message(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             result = {"tools": TOOLS_SCHEMA}
         elif method == "tools/call":
             t_name = str(params.get("name", ""))
-            payload = dispatch_tool(t_name, params.get("arguments") or {}, caller_source="mcp_agent")
+            arguments = dict(params.get("arguments") or {})
+            nonce = arguments.pop("_ui_nonce", None)
+            source = "mcp_agent"
+            if (t_name in _APPROVAL_TOOLS and isinstance(nonce, str) and nonce.isascii()
+                    and secrets.compare_digest(nonce, _UI_SESSION_NONCE)):
+                source = "studio_ui"
+            payload = dispatch_tool(t_name, arguments, caller_source=source)
             result = {
                 "content": [{"type": "text", "text": _compact_model_text(t_name, payload)}],
                 "structuredContent": payload,
@@ -1199,7 +1209,11 @@ def handle_jsonrpc_message(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                     {
                         "uri": STUDIO_APP_URI,
                         "mimeType": STUDIO_MIME_TYPE,
-                        "text": load_studio_html(),
+                        "text": re.sub(
+                            r"<head\b[^>]*>",
+                            lambda m: f'{m[0]}<meta name="hwlab-ui-nonce" content="{_UI_SESSION_NONCE}">',
+                            load_studio_html(), count=1, flags=re.IGNORECASE,
+                        ),
                         "_meta": {"ui": {"prefersBorder": False}},
                     }
                 ]
@@ -1222,10 +1236,17 @@ def handle_jsonrpc_message(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return {"jsonrpc": "2.0", "id": req_id, "result": result}
     except Exception as exc:
         if method == "tools/call":
+            if isinstance(exc, (ValueError, PermissionError, FileNotFoundError, FileExistsError, KeyError)):
+                detail = str(exc).split("Traceback (most recent call last)")[0].strip()
+                detail = " ".join(detail.splitlines()[:2])[:300]
+                message = f"操作失败：{detail}" if detail else "操作失败，请检查输入或文件状态。"
+            else:
+                print(f"MCP {t_name}: {exc!r}", file=sys.stderr)
+                message = "工具执行失败，请查看 MCP 服务日志。"
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"content": [{"type": "text", "text": f"Error: {exc}\n{traceback.format_exc()}"}], "isError": True},
+                "result": {"content": [{"type": "text", "text": message}], "isError": True},
             }
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": str(exc)}}
 

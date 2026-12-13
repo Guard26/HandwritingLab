@@ -56,13 +56,19 @@ def _jpeg(image: Image.Image, quality: int) -> bytes:
     return buf.getvalue()
 
 
-def _add_image_page(doc: Any, image: Image.Image, quality: int, margin: float = 0) -> None:
+def _add_image_page(doc: Any, image: Image.Image, quality: int | None, margin: float = 0) -> None:
     import pymupdf
 
     width, height = _a4_size(image.width, image.height, 1.18)
     page = doc.new_page(width=width, height=height)
     area = pymupdf.Rect(margin, margin, width - margin, height - margin)
-    page.insert_image(area, stream=_jpeg(image, quality), keep_proportion=True)
+    if quality is None:
+        data = io.BytesIO()
+        image.save(data, format="PNG")
+        stream = data.getvalue()
+    else:
+        stream = _jpeg(image, quality)
+    page.insert_image(area, stream=stream, keep_proportion=True)
 
 
 def _append_pdf_pages(dst: Any, src: Any) -> None:
@@ -122,7 +128,7 @@ def _open_pdf(path: Path, body: bytes | None = None, *, attachment: bool = False
         yield doc
 
 
-def _append_file(doc: Any, path: Path) -> None:
+def _append_file(doc: Any, path: Path, preserve_records: bool) -> None:
     if not path.is_file():
         raise FileNotFoundError(f"附件已丢失: {path.name}")
     ext = path.suffix.lower()
@@ -135,7 +141,7 @@ def _append_file(doc: Any, path: Path) -> None:
                 oriented = ImageOps.exif_transpose(image).convert("RGBA")
                 rgb = Image.new("RGB", oriented.size, "white")
                 rgb.paste(oriented, mask=oriented.getchannel("A"))
-                _add_image_page(doc, rgb, quality=90, margin=24)
+                _add_image_page(doc, rgb, quality=None if preserve_records else 90, margin=24)
         except OSError as exc:
             if exc.errno:
                 raise
@@ -295,7 +301,7 @@ def _publish_pdf(candidate: Path, destination: Path, overwrite: bool, expected_p
 
 def _finish_pdf(
     baseline: Path, destination: Path, body_pages: int, max_mb: float, initial_quality: int | None = None,
-    *, expected_pages: int, overwrite: bool = True,
+    *, expected_pages: int, overwrite: bool = True, preserve_records: bool = False,
 ) -> dict[str, Any]:
     import pymupdf
 
@@ -313,6 +319,11 @@ def _finish_pdf(
         smallest = temporary_files.enter_context(_temporary_pdf(destination))
         with pymupdf.open(baseline) as doc:
             assets = _rasters(doc, body_pages, max(32_768, target // len(doc) // 3))
+            if preserve_records:
+                # Deduplication can share image streams between the body and a record.
+                protected = {info["xref"] for i in range(body_pages, len(doc))
+                             for info in doc[i].get_image_info(xrefs=True)}
+                assets = [a for a in assets if a.in_body and (not a.xref or a.xref not in protected)]
         attachments = [asset for asset in assets if not asset.in_body]
         attempts = []
         if len(attachments) < len(assets) and sum(asset.size for asset in attachments) > original - hard_limit:
@@ -375,7 +386,7 @@ def write_image_pdf(
 
 def export_pdf(
     source: Path, destination: Path, attachments: Sequence[str], body: bytes | None,
-    max_mb: float, *, overwrite: bool = False,
+    max_mb: float, *, overwrite: bool = False, preserve_records: bool = False,
 ) -> dict[str, Any]:
     import pymupdf
 
@@ -413,7 +424,7 @@ def export_pdf(
                     _append_pdf_pages(doc, src)
                     for path in attachments:
                         previous_pages = len(doc)
-                        _append_file(doc, Path(path).expanduser().resolve())
+                        _append_file(doc, Path(path).expanduser().resolve(), preserve_records)
                         attachment_pages.append({
                             "name": Path(path).name, "first_page": previous_pages + 1,
                             "last_page": len(doc), "page_count": len(doc) - previous_pages,
@@ -421,7 +432,7 @@ def export_pdf(
                     total_pages = len(doc)
                     doc.save(baseline, **_SAVE_OPTIONS)
         info = _finish_pdf(baseline, destination, body_pages, max_mb,
-                           expected_pages=total_pages, overwrite=overwrite)
+                           expected_pages=total_pages, overwrite=overwrite, preserve_records=preserve_records)
     return {
         "body_pages": body_pages, "appended_pages": total_pages - body_pages, "total_pages": total_pages,
         "attachment_pages": attachment_pages, **info,

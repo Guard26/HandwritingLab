@@ -90,7 +90,7 @@ export class HwlabBridge {
         window.location.protocol === 'https:');
 
     // 当作为 DeepSeek Harness 侧栏 iframe (http://127.0.0.1:8767) 或独立浏览器打开时，0ms 瞬连本地 HTTP + SSE
-    if (inIframe && !isHttpHosted) {
+    if (inIframe && (!isHttpHosted || document.querySelector('meta[name="hwlab-ui-nonce"]'))) {
       try {
         const app = new App({ name: 'FreeHand Studio', version: '0.6.2-alpha.2' }, {});
         app.ontoolresult = (result: any) => {
@@ -183,6 +183,10 @@ export class HwlabBridge {
 
   async callTool<T = any>(name: string, args: Record<string, unknown> = {}): Promise<T> {
     if (this.mcpApp) {
+      if (this.caps.mode === 'mcp_app' && ['hwlab_app_approve_report', 'hwlab_exp_approve_report'].includes(name)) {
+        const nonce = document.querySelector<HTMLMetaElement>('meta[name="hwlab-ui-nonce"]')?.content;
+        if (nonce) args = { ...args, _ui_nonce: nonce };
+      }
       const res: any = await this.mcpApp.callServerTool({ name, arguments: args });
       if (res?.isError) {
         const txt = res?.content?.[0]?.text || `工具调用失败: ${name}`;
@@ -217,7 +221,7 @@ export class HwlabBridge {
   async downloadReportPdf(args: {
     workspace_id?: string;
     expected_preview_dir: string;
-    append_material_ids: string[];
+    append_material_ids?: string[];
   }): Promise<Response> {
     const response = await fetch('/api/export/pdf', {
       method: 'POST',

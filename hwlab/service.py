@@ -171,8 +171,8 @@ def parse_repair_items(raw_items: Sequence[str]) -> List[Tuple[str, int]]:
         s = tok.strip()
         if not s:
             continue
-        if ":" in s:
-            ch_part, v_part = s.split(":", 1)
+        if ":" in s and len(s) > 1:
+            ch_part, v_part = s.rsplit(":", 1)
             ch = ch_part.strip()
             v = int(v_part.strip()) if v_part.strip().isdigit() else 0
             if len(ch) == 1:
@@ -399,6 +399,12 @@ def run_manage_workspaces(
         reg = _load_workspace_registry(profile)
         wss = reg.setdefault("workspaces", {})
 
+        if act == "scan":
+            target_id = workspace_id or reg.get("active_workspace_id")
+            if target_id and target_id not in wss:
+                raise ValueError("指定实验工作区不存在或已失效")
+            if target_id and _discover_raw_records(_checked_project(wss[target_id])):
+                _save_workspace_registry(profile, reg)
         if act == "save_header":
             ws = _checked_project(wss[workspace_id])
             if expected_revision != ws.get("header_revision", 0):
@@ -553,6 +559,14 @@ def run_train(
     return {"ckpt_dir": str(out_ckpt), "steps": steps}
 
 
+def _render_cache(profile: ProfileConfig, workspace: Optional[Path]) -> Path:
+    root = workspace or profile.paths.output_dir.parent.resolve()
+    cache = root / ".hwlab" / "render_cache"
+    if cache.resolve() != cache:
+        raise PermissionError("渲染缓存目录不能重定向")
+    return cache
+
+
 def run_render_markdown(
     input_md: str,
     output_pdf: Optional[str] = None,
@@ -623,7 +637,7 @@ def run_render_markdown(
         if eff_state_p and eff_state_p != canonical_state:
             raise ValueError("工作区状态文件与报告不匹配")
         eff_state_p = canonical_state
-        for path in (images_dir, summary_path, output_pdf, preview_dir):
+        for path in (images_dir, summary_path, output_pdf, preview_dir, qa_dir):
             if path:
                 _resolve_workspace_for_path(profile, path, report_ws)
     if eff_state_p and not eff_state_p.is_file():
@@ -760,7 +774,7 @@ def run_render_markdown(
         engine.render_blocks(blocks)
         cpu_layout_sec = round(time.perf_counter() - t_cpu0, 3)
 
-        out_pdf_p = Path(output_pdf).resolve() if output_pdf else ((ws_root / "output" if ws_root else profile.paths.output_dir) / f"{md_path.stem}_手写版.pdf")
+        out_pdf_p = Path(output_pdf).resolve() if output_pdf else (_render_cache(profile, ws_root) / f"{md_path.stem}_手写版.pdf")
         eff_dpi = float(dpi if dpi is not None else profile.render.dpi)
         eff_q = int(jpeg_quality if jpeg_quality is not None else profile.render.jpeg_quality)
 
@@ -790,6 +804,8 @@ def run_render_markdown(
         qa_info = None
         if qa_on:
             qa_out = Path(qa_dir).resolve() if qa_dir else (out_pdf_p.parent / f"{out_pdf_p.stem}_qa")
+            if qa_out.resolve() != qa_out:
+                raise PermissionError("质检目录不能重定向")
             qa_info = build_qa_sheets(pool, all_chars, out_dir=qa_out)
     finally:
         if is_shared:
@@ -843,11 +859,14 @@ def run_preview_markdown(
     """
     profile = ProfileConfig.load(profile_path)
     md_path = Path(input_md).resolve()
-    draft_dir = profile.paths.output_dir
+    workspace_id = _resolve_workspace_for_path(profile, md_path, workspace_id)
+    ws_root = None
     if workspace_id:
         _, ws = _resolve_active_workspace(profile, workspace_id)
-        draft_dir = Path(ws["workspace_dir"]) / "output" / "drafts"
-        for path in (md_path, images_dir, output_pdf or draft_dir):
+        ws_root = Path(ws["workspace_dir"])
+    draft_dir = _render_cache(profile, ws_root) / "drafts"
+    if workspace_id:
+        for path in (images_dir, output_pdf or draft_dir):
             if path:
                 _resolve_workspace_for_path(profile, path, workspace_id)
     if not md_path.exists():
@@ -1005,7 +1024,7 @@ def _infer_material_kind(path: Path) -> str:
     name, ext = path.stem.casefold(), path.suffix.lower()
     tokens = set(re.findall(r"[a-z]+", name))
     if ext in {".ppt", ".pptx", ".doc", ".docx", ".md"} or (
-        tokens & {"handout", "lecture", "textbook", "instruction", "instructions", "worksheet"}
+        tokens & {"handout", "lecture", "textbook", "instruction", "instructions", "worksheet", "ppt", "pptx", "slides"}
         or any(word in name for word in ("讲义", "教材", "实验指导", "课件"))
     ):
         return "handout"
@@ -1014,6 +1033,45 @@ def _infer_material_kind(path: Path) -> str:
     ):
         return "raw_data"
     return "unclassified"
+
+
+def _material_entry(path: Path, kind: str, source: str, append: bool) -> Dict[str, Any]:
+    from uuid import uuid4
+
+    return {
+        "id": f"mat_{uuid4().hex}", "kind": kind, "classification_source": source,
+        "name": path.name, "path": str(path), "ext": path.suffix.lower(),
+        "size_kb": round(path.stat().st_size / 1024, 1), "append_to_pdf": append,
+    }
+
+
+def _discover_raw_records(ws: Dict[str, Any]) -> bool:
+    """Called with the registry locked. Never infer a record from its directory alone."""
+    root = Path(ws["workspace_dir"])
+    items = ws.setdefault("materials", [])
+    seen = {os.path.normcase(m["path"]) for m in items}
+    seen.update(ws.get("excluded_records", []))
+    before = len(items)
+    for folder in (root / "Data", root):
+        if not folder.is_dir() or folder.resolve() != folder:
+            continue
+        for path in sorted(folder.iterdir(), key=lambda p: p.name.casefold()):
+            key = os.path.normcase(str(path))
+            if key in seen or path.suffix.lower() not in _APPENDABLE_MATERIAL_EXTS or path.name.startswith("."):
+                continue
+            name = path.stem.casefold()
+            if not re.search(r"原始记录|原始数据|签字|(?<![a-z])raw[_ -](?:record|data)(?![a-z])", name):
+                continue
+            if _infer_material_kind(path) != "raw_data" or re.search(
+                r"讲稿|讲解|指导书|幻灯|教案|报告|手写版|预览|输出|拟合|图表|曲线|结果图|示意图|示例|模板|"
+                r"ppt|(?<![a-z])(?:slides?|output|plots?|fig(?:ure)?s?|charts?|graphs?|fit|tables?|"
+                r"preview|pages?|qa|draft|report|final|template|example)(?![a-z])", name
+            ):
+                continue
+            if path.is_file() and path.resolve() == path:
+                items.append(_material_entry(path, "raw_data", "auto", True))
+                seen.add(key)
+    return len(items) != before
 
 
 def _material_view(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -1101,6 +1159,7 @@ def _register_workspace(
             }
         if project_id:
             wss[ws_id]["project_id"] = project_id
+            _discover_raw_records(wss[ws_id])
         if activate or not reg.get("active_workspace_id"):
             reg["active_workspace_id"] = ws_id
         _save_workspace_registry(profile, reg)
@@ -1427,7 +1486,9 @@ def run_studio_state(
         recent_mds = _discover_recent_markdowns(profile, extra=[active_md] if active_md else [], workspace_dir=ws_dir)
         if not active_md and recent_mds:
             active_md = recent_mds[0]["path"]
-        raw_mats = active_ws.get("materials") or []
+        raw_mats = run_manage_materials("list", workspace_id=active_ws_id, profile_path=profile_path)["materials"]
+        active_ws["materials"] = raw_mats
+        wss[active_ws_id] = active_ws
         eff_last_pdf = active_ws.get("last_pdf")
         eff_last_pages = active_ws.get("last_pages", 0)
     else:
@@ -1476,6 +1537,14 @@ def run_studio_state(
                 item["thumbnail"] = "data:image/png;base64," + base64.b64encode(png).decode()
         except Exception:
             item["preview_error"] = True
+            # WebP and BMP support differs between MuPDF builds. Export uses Pillow.
+            if item["ext"] != ".pdf":
+                try:
+                    with Image.open(item["path"]) as image:
+                        image.verify()
+                    item["page_count"] = 1
+                except (OSError, ValueError, SyntaxError):
+                    pass
 
     project_header = _effective_header(profile, active_ws) if active_ws is not None else None
     workflow_status: Optional[Dict[str, Any]] = None
@@ -1617,18 +1686,7 @@ def run_manage_materials(
                 if append_to_pdf and not can_append:
                     raise ValueError(f"仅已确认的原始记录图片或 PDF 可作为附件: {p.name}")
                 default_append = can_append if append_to_pdf is None else bool(append_to_pdf)
-                items.append(
-                    {
-                        "id": f"mat_{int(time.time() * 1000)}_{len(items)}",
-                        "kind": eff_kind,
-                        "classification_source": "explicit" if explicit_kind else "auto",
-                        "name": p.name,
-                        "path": sp,
-                        "ext": ext,
-                        "size_kb": round(p.stat().st_size / 1024, 1),
-                        "append_to_pdf": default_append,
-                    }
-                )
+                items.append(_material_entry(p, eff_kind, "explicit" if explicit_kind else "auto", default_append))
                 existing_paths.add(sp.lower())
         elif action in ("toggle_append", "set_kind") and item_id:
             for m in items:
@@ -1682,8 +1740,14 @@ def run_manage_materials(
             if action == "bind_pending":
                 raise ValueError("请在注册工作区内重新选择要导入的材料")
             cur_ws = _checked_project(wss[eff_ws_id])
-            new_items = _apply_ops(list(cur_ws.get("materials") or []))
-            if action != "list":
+            discovered = action == "list" and _discover_raw_records(cur_ws)
+            old_items = cur_ws.get("materials") or []
+            new_items = _apply_ops(old_items)
+            if action in ("remove", "clear"):
+                excluded = set(cur_ws.get("excluded_records", []))
+                excluded.update(os.path.normcase(m["path"]) for m in old_items if m not in new_items)
+                cur_ws["excluded_records"] = sorted(excluded)
+            if action != "list" or discovered:
                 cur_ws["materials"] = new_items
                 cur_ws["updated_at"] = int(time.time())
                 _save_workspace_registry(profile, reg)
@@ -2017,15 +2081,19 @@ def run_manage_papers(
     }
 
 
+def _patch_characters(chars: Sequence[str]) -> List[str]:
+    return list(dict.fromkeys(c for c in chars
+                              if isinstance(c, str) and len(c) == 1 and c.isprintable() and not c.isspace()))
+
+
 def run_patch_chars(chars: str, locked: bool = True, profile_path=None):
-    from hwlab.glyph.normalizer import is_cjk
     path = ProfileConfig.load(profile_path).paths.dataset_dir / "patch_chars.json"
-    selected = list(dict.fromkeys(c for c in chars if is_cjk(c)))
+    selected = _patch_characters(chars)
     if not selected:
-        raise ValueError("请先选择要补写的汉字")
+        raise ValueError("请先选择要补写的可打印字符")
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock(path):
-        current = read_json_safe(path, {}).get("chars") or []
+        current = _patch_characters(read_json_safe(path, {}).get("chars") or [])
         result = list(dict.fromkeys(current + selected)) if locked else [c for c in current if c not in selected]
         atomic_write_json(path, {"chars": result})
     return {"chars": result}
@@ -2050,10 +2118,10 @@ def run_get_capture_queue(
             existing = set()
 
     if preset == "patch":
-        raw_list = read_json_safe(profile.paths.dataset_dir / "patch_chars.json", {}).get("chars") or []
+        raw_list = _patch_characters(read_json_safe(profile.paths.dataset_dir / "patch_chars.json", {}).get("chars") or [])
         skip_existing = False
     elif custom_chars:
-        raw_list = [c for c in dict.fromkeys(custom_chars.strip()) if c.strip()]
+        raw_list = _patch_characters(custom_chars)
     elif preset == "300":
         eng = get_default_ids_engine()
         hanzi = eng.select_optimal_charset(target_size=300)
@@ -2090,8 +2158,8 @@ def run_save_handwriting_char(
 
     profile = ProfileConfig.load(profile_path)
     ch = str(char).strip()
-    if not ch:
-        raise ValueError("字符不能为空")
+    if not ch or not ch.isprintable():
+        raise ValueError("请输入可打印字符")
     raw_b64 = image_data_url.split(",", 1)[1] if "," in image_data_url else image_data_url
     img_bytes = base64.b64decode(raw_b64)
     im_rgba = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
@@ -2400,12 +2468,12 @@ def run_save_markdown(
 
 def _append_attachments_to_pdf(
     src_pdf: Path, dst_pdf: Path, append_files: Sequence[str], body: Optional[bytes] = None,
-    max_pdf_mb: float = 20.0,
+    max_pdf_mb: float = 20.0, *, preserve_records: bool = False,
 ) -> Dict[str, Any]:
     """Write a standard A4 export, appending the selected attachments in order."""
     from hwlab.render.pdf_export import export_pdf
 
-    return export_pdf(src_pdf, dst_pdf, append_files, body, max_pdf_mb)
+    return export_pdf(src_pdf, dst_pdf, append_files, body, max_pdf_mb, preserve_records=preserve_records)
 
 
 def _unused_output_path(path: Path, stem_suffix: str = "") -> Path:
@@ -2466,6 +2534,8 @@ def run_export_output(
         if not filename:
             dst = dst_dir / (pdf_p.stem + "_final.pdf")
 
+        if append_material_ids is not None and not isinstance(append_material_ids, (list, tuple)):
+            raise ValueError("附件材料 ID 必须为列表")
         raw_candidates: List[str] = []
         if not active_ws and str(pdf_p) != sess.get("last_pdf"):
             prior = sess.get("pdf_receipts", {}).get(os.path.normcase(str(pdf_p)))
@@ -2502,7 +2572,7 @@ def run_export_output(
                     if str(mid) not in allowed_by_id:
                         raise PermissionError(f"附件材料不属于当前工作区或未勾选追加至 PDF: {mid}")
                     raw_candidates.append(allowed_by_id[str(mid)])
-            elif append_files is not None:
+            elif append_files:
                 for f in append_files:
                     if not f:
                         continue
@@ -2557,15 +2627,17 @@ def run_export_output(
             if matched_document and not registered:
                 context = wf.approval.get("context") or {}
                 selected, raw = context.get("attachments", []), context.get("raw_material_paths", [])
-                if append_files is None and append_material_ids is None:
+                if not append_files and append_material_ids is None:
                     valid_appends = selected
             wf.assert_ready_for_render(
                 require_approval=True, attachments=selected, raw_material_paths=raw,
                 header=_project_header(profile, state) if active_ws is not None else None,
             )
-            if valid_appends != selected:
+            # Even a body-only export must pass the full approval and snapshot checks above.
+            omit_records = append_material_ids == []
+            if not omit_records and valid_appends != selected:
                 raise ValueError("导出附件及顺序须与审批清单一致")
-            merge_paths = wf.approval["snapshot_attachments"]
+            merge_paths = [] if omit_records else wf.approval["snapshot_attachments"]
         with file_lock(dst):
             if filename and dst.exists() and dst.samefile(pdf_p):
                 raise ValueError("导出文件不能覆盖已审正文，请指定其他文件名")
@@ -2574,6 +2646,7 @@ def run_export_output(
             dst = _unused_output_path(dst)
             merge_info = _append_attachments_to_pdf(
                 pdf_p, dst, merge_paths, body,
+                preserve_records=bool(merge_paths and (active_ws or registered or body is not None)),
                 max_pdf_mb=profile.render.max_pdf_mb if max_pdf_mb is None else max_pdf_mb,
             )
         for entry, source in zip(merge_info["attachment_pages"], valid_appends, strict=True):

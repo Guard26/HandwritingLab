@@ -4,7 +4,7 @@
 核心职责（v0.5.0）：
 1. generate_report_draft():
    直接读取确定性的 `analysis_summary.json` 生成精简 Markdown（附不可见 `<!-- hwlab:val ... -->` 溯源锚点）：
-   - 精简 1–3 部分；4–7 部分严格呈现代入数值、不确定度合成占比与图表贴图位；
+   - 精简 1–3 部分；4–6 部分严格呈现代入数值、不确定度合成占比与图表贴图位；
    - 如实写明异常值处理方式、未知的不确定度和课程明确忽略的 B 类分量；
    - 严禁脑补：任何 `MISSING` 数据显式插入 `【数据缺失待补充：...】` 并阻止误交付。
 2. validate_report():
@@ -206,18 +206,13 @@ def generate_report_draft(
         lines.append(f"- **误差分析与改进**：{hint}。")
     lines.append("")
 
-    # 六、思考题 & 七、附件
+    # 六、思考题
     questions = meta.get("questions") or []
     if questions:
         lines.append("## 六、思考题\n")
         for q in questions:
             lines.append(f"- {q}")
         lines.append("")
-
-    attachment_note = meta.get("attachment_note")
-    if attachment_note:
-        lines.append("## 七、附件\n")
-        lines.append(f"- {attachment_note}\n")
 
     out_p = Path(out_md).resolve()
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -235,6 +230,20 @@ def generate_report_draft(
 
 # ===================== 结构化正文赋值与溯源锚点解析 =====================
 
+def _normalize_math_tokens(text: str) -> str:
+    from hwlab.render.math_ast import LATEX_MACROS
+
+    def greek(match: re.Match) -> str:
+        macro = match[0]
+        char = LATEX_MACROS.get(macro, "")
+        return char if re.fullmatch(r"[Α-Ωα-ω]", char) else macro
+
+    text = re.sub(r"\\[A-Za-z]+", greek, text)
+    text = re.sub(r"Δ[ \t]+(?=[Α-Ωα-ω])", "Δ", text)
+    text = re.sub(r"_\{(\d+)\}", r"_\1", text)
+    return re.sub(r"\^\s*(?:\{\s*\\circ\s*\}|\\circ(?![A-Za-z]))", "°", text)
+
+
 def _parse_report_claims(text: str) -> Dict[str, List[Dict[str, Any]]]:
     """
     从 Markdown 中结构化提取两类声明：
@@ -245,7 +254,7 @@ def _parse_report_claims(text: str) -> Dict[str, List[Dict[str, Any]]]:
     claims: Dict[str, List[Dict[str, Any]]] = {}
 
     def _add(sym: str, val: float, unit: str, source: str, line_no: int) -> None:
-        claims.setdefault(sym, []).append(
+        claims.setdefault(_normalize_math_tokens(sym), []).append(
             {"symbol": sym, "value": float(val), "unit": unit.strip(), "source": source, "line": line_no}
         )
 
@@ -262,17 +271,17 @@ def _parse_report_claims(text: str) -> Dict[str, List[Dict[str, Any]]]:
         for am in anchor_re.finditer(raw_ln):
             _add(am.group(1), float(am.group(2)), am.group(4) or "", "anchor", line_no)
 
-        clean_ln = anchor_re.sub("", raw_ln).strip()
+        clean_ln = _normalize_math_tokens(anchor_re.sub("", raw_ln).strip())
         if not clean_ln or clean_ln.startswith("<!--"):
             continue
         # 仅解析声明物理结果行的赋值形式，避开数学通用表达式 (如 y = kx + b)
         # 匹配形如：E = (1.99 ± 0.04) × 10^{11} \text{ Pa} 或 T = 2.005 \pm 0.001 s 或 k = 0.0002122
         assign_pat = re.compile(
-            r"(?<![A-Za-z0-9_\\])([A-Za-z][A-Za-z0-9_]{0,15})\s*=\s*"
+            r"(?<![A-Za-zΑ-Ωα-ω0-9_\\])([A-Za-zΑ-Ωα-ω][A-Za-zΑ-Ωα-ω0-9_]{0,31})\s*=\s*"
             r"\(?\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"
             r"(?:\s*(?:±|\\pm)\s*\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)?\s*\)?"
             r"(?:\s*(?:×|x|\\times|\*)\s*10\^\{?([+-]?\d+)\}?)?"
-            r"(?:\s*\\text\{\s*([^}]+)\s*\}|\s+([A-Za-zΩμ°/][A-Za-z0-9Ωμ°/\^\-·]{0,10}))?"
+            r"(?:\s*\\text\{\s*([^}]+)\s*\}|\s*(?:\\,\s*)?([A-Za-zΩμ°/][A-Za-z0-9Ωμ°/\^\-·]{0,10})(?![A-Za-z0-9_]|\s*=))?"
         )
         for m in assign_pat.finditer(clean_ln):
             sym = m.group(1)
@@ -312,12 +321,16 @@ def _numbers_consistent(claimed: float, target: float, decimals: int = 0) -> boo
 def _units_consistent(claimed_unit: str, expected_unit: str) -> bool:
     if not claimed_unit or not expected_unit:
         return True
-    if claimed_unit.strip() == expected_unit.strip():
+    claimed_unit = _normalize_math_tokens(claimed_unit).strip()
+    expected_unit = _normalize_math_tokens(expected_unit).strip()
+    if claimed_unit == expected_unit:
         return True
     u1 = parse_unit(claimed_unit)
     u2 = parse_unit(expected_unit)
     if u1 is None or u2 is None:
         return claimed_unit.strip().lower() == expected_unit.strip().lower()
+    if {claimed_unit, expected_unit} & {"°", "deg", "度"}:
+        return {claimed_unit, expected_unit} <= {"°", "deg", "度"}
     return dimensions_compatible(u1.dims, u2.dims)
 
 
@@ -528,7 +541,7 @@ def validate_report(
                 target_v = float(item["mean"])
                 decimals = int(item.get("decimals") or 0)
                 exp_unit = str(item.get("unit") or "")
-                sym_claims = claims.get(sym) or []
+                sym_claims = claims.get(_normalize_math_tokens(sym)) or []
                 prose_claims = [c for c in sym_claims if c["source"] == "prose"]
                 check_pool = prose_claims if prose_claims else sym_claims
                 if check_pool:
@@ -594,7 +607,7 @@ def validate_report(
                 target_v = float(d["value"])
                 decimals = int(d.get("decimals") or 0)
                 exp_unit = str(d.get("unit") or "")
-                sym_claims = claims.get(sym) or []
+                sym_claims = claims.get(_normalize_math_tokens(sym)) or []
                 prose_claims = [c for c in sym_claims if c["source"] == "prose"]
                 # 只要正文中出现了该符号的赋值声明，就绝不参考注释锚点放水，严格按正文校验！
                 check_pool = prose_claims if prose_claims else sym_claims

@@ -283,7 +283,7 @@ export const HandwritingPadTab: React.FC<Props> = ({ state, onRefreshState, noti
               <div style={{ width: '100%', display: 'flex', gap: 6 }}>
                 <input
                   className="input"
-                  placeholder="输入想亲笔补写的汉字（如：风飘武）..."
+                  placeholder="输入想亲笔补写的字符（如：入YJ9θ）..."
                   value={customInput}
                   onChange={(e) => setCustomInput(e.target.value)}
                 />
