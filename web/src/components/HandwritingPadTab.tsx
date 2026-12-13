@@ -25,7 +25,7 @@ interface StrokePt {
 }
 
 export const HandwritingPadTab: React.FC<Props> = ({ state, onRefreshState, notify }) => {
-  const [preset, setPreset] = useState<'150' | '300' | '300-delta' | 'custom'>('150');
+  const [preset, setPreset] = useState<'150' | '300' | '300-delta' | 'patch' | 'custom'>('150');
   const [customInput, setCustomInput] = useState('');
   const [queue, setQueue] = useState<string[]>([]);
   const [doneCount, setDoneCount] = useState(0);
@@ -268,13 +268,13 @@ export const HandwritingPadTab: React.FC<Props> = ({ state, onRefreshState, noti
           <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 12, alignItems: 'center' }}>
             {/* 字表模式切换 */}
             <div style={{ width: '100%', display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-              {(['150', '300-delta', '300', 'custom'] as const).map((k) => (
+              {(['150', '300-delta', '300', 'patch', 'custom'] as const).map((k) => (
                 <button
                   key={k}
                   className={`btn sm ${preset === k ? 'primary' : ''}`}
                   onClick={() => setPreset(k)}
                 >
-                  {k === '150' ? '基础 150 字' : k === '300-delta' ? '老用户补盲 150 字' : k === '300' ? '最优 300 字' : '自定义补字'}
+                  {k === 'patch' ? '锁定补写表' : k === '150' ? '基础 150 字' : k === '300-delta' ? '老用户补盲 150 字' : k === '300' ? '最优 300 字' : '自定义补字'}
                 </button>
               ))}
             </div>

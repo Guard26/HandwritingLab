@@ -672,6 +672,14 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "_meta": APP_ONLY_META,
     },
     {
+        "name": "hwlab_app_patch_chars",
+        "description": "加入补写表并优先采用最新亲笔，或解除锁定",
+        "inputSchema": {"type": "object", "properties": {
+            "chars": {"type": "string"}, "locked": {"type": "boolean"}, "profile": {"type": "string"}
+        }, "required": ["chars"]},
+        "_meta": APP_ONLY_META,
+    },
+    {
         "name": "hwlab_app_capture_queue",
         "description": "[App-Only] 获取在线压感手写采字板的待写字队列（150/300/300-delta/自定义）。",
         "inputSchema": {
@@ -1102,6 +1110,9 @@ def _execute_tool(
             layout_overrides=a.get("layout_overrides"),
             profile_path=a.get("profile"),
         )
+    if name == "hwlab_app_patch_chars":
+        from hwlab.service import run_patch_chars
+        return run_patch_chars(a["chars"], a.get("locked", True), a.get("profile"))
     if name == "hwlab_app_capture_queue":
         return run_get_capture_queue(
             preset=str(a.get("preset", "150")),

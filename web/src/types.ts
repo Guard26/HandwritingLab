@@ -177,6 +177,8 @@ export interface RenderPageData {
   boxes: GlyphBox[];
   fidelity_map: Record<string, FidelityEntry>;
   flagged_count: number;
+  fallback_hanzi?: number;
+  fallback_symbols?: number;
   fallback_count?: number | null;
 }
 

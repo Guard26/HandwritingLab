@@ -113,6 +113,8 @@ class GlyphPool:
             nat = json.load(f)
         self.median_hanzi_h = float(nat.get("median_hanzi_h", 110.0))
         self.box_h = int(nat.get("box_h", 204))
+        from hwlab.storage import read_json_safe
+        self.locked_chars = set(read_json_safe(self.paths.dataset_dir / "patch_chars.json", {"chars": []})["chars"])
         self.natural_chars: Dict[str, List[Dict]] = nat.get("chars", {})
         self.natural_compounds: Dict[str, List[Dict]] = nat.get("compounds", {})
 
@@ -256,6 +258,8 @@ class GlyphPool:
 
         tasks: List[Tuple[str, int]] = []
         for ch, cnt in counts.items():
+            if ch in self.locked_chars and self.natural_chars.get(ch):
+                continue
             existing_ai = len(self.ai_cache.get(ch, []))
             if mode == "ai_only":
                 target_ai = min(max(cnt, min_v), max_v)
@@ -415,6 +419,9 @@ class GlyphPool:
         return idx
 
     def _build_candidates(self, mapped: str) -> List[Tuple[Path, bool]]:
+        if mapped in self.locked_chars and self.natural_chars.get(mapped):
+            latest = self.natural_chars[mapped][-1]
+            return [(self._resolve_asset(latest["file"], self.paths.chars_natural_dir), False)]
         cached = self._candidates_cache.get(mapped)
         if cached is not None:
             return cached

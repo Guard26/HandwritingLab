@@ -244,3 +244,26 @@ def test_open_and_version_project_headers(tmp_path, synthetic_glyph_profile):
     call("open", directory=str(b))
     with pytest.raises(ValueError):
         call("switch", workspace_id=wid)
+
+
+def test_patch_persists_across_pool_restart(synthetic_glyph_profile):
+    from hwlab.config import ProfileConfig
+    from hwlab.glyph.pool import GlyphPool
+
+    profile = ProfileConfig.load(synthetic_glyph_profile)
+    profile.model.hanzi_mode = "ai_only"
+    path = profile.paths.natural_index_path
+    data = json.loads(path.read_text("utf8"))
+    data["chars"]["入"] = data["chars"]["实"]
+    path.write_text(json.dumps(data))
+    args = dict(profile=synthetic_glyph_profile, chars="入入")
+    dispatch_tool("hwlab_app_patch_chars", args)
+    queue = dispatch_tool("hwlab_app_capture_queue", dict(profile=synthetic_glyph_profile, preset="patch"))
+    assert queue["chars"] == ["入"]
+    pool = GlyphPool(profile.paths, profile.model)
+    assert not pool.compute_variant_tasks("入入")[1]
+    pool.ai_cache["入"] = [{"file": "unused.png"}]
+    pool.get_glyph("入", 48, advance_variant=True)
+    assert pool.last_glyph_meta["source"] == "natural"
+    dispatch_tool("hwlab_app_patch_chars", dict(args, locked=False))
+    assert GlyphPool(profile.paths, profile.model).compute_variant_tasks("入")[1]

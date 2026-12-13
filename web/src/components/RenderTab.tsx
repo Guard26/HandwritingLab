@@ -129,11 +129,24 @@ export const RenderTab: React.FC<Props> = ({
     setPreviewDir(state.session.last_preview_dir || '');
     setPdfPath(state.session.last_pdf || '');
     setPageData(null);
-    setPageNum(1);
+
     setShowExport(false);
     setExportFilename('');
     setExportNotice('');
   }, [state.session.last_preview_dir, state.session.last_pdf]);
+
+  useEffect(() => { setPageNum(1); }, [activeMd]);
+  useEffect(() => {
+    const navigate = (e: KeyboardEvent) => {
+      if (!pageData || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.defaultPrevented ||
+          (e.target as HTMLElement)?.closest?.('input,textarea,select,[contenteditable],dialog,[role="dialog"]') ||
+          showExport || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+      e.preventDefault();
+      setPageNum(n => Math.max(1, Math.min(pageData.total_pages, n + (e.key === 'ArrowRight' ? 1 : -1))));
+    };
+    window.addEventListener('keydown', navigate);
+    return () => window.removeEventListener('keydown', navigate);
+  }, [pageData, showExport]);
 
   const pageRequest = useRef(0);
   const loadPage = async (dir: string, num: number) => {
@@ -261,7 +274,7 @@ export const RenderTab: React.FC<Props> = ({
       setPdfPath(newPdf);
       setPreviewDir(newPrev);
       setPageData(null);
-      setPageNum(1);
+      setPageNum(n => Math.min(n, res.pages || n));
       setExportFilename('');
       await onRefreshState();
       notify(
@@ -402,6 +415,14 @@ export const RenderTab: React.FC<Props> = ({
     } finally {
       setRepairing(false);
     }
+  };
+
+  const setLock = async (locked: boolean) => {
+    const chars = activeTokens.map(t => t.split(':')[0]).join('');
+    try {
+      await bridge.callTool('hwlab_app_patch_chars', { chars, locked });
+      notify(locked ? '已加入在线采字的锁定补写表，重新渲染时优先使用最新亲笔' : '已解除亲笔锁定', 'ok');
+    } catch (e:any) { notify(e.message, 'err'); }
   };
 
   const handleMakePatchSheet = async () => {
@@ -652,11 +673,11 @@ export const RenderTab: React.FC<Props> = ({
           }}
         >
           <span>
-            本页有 <strong>{fallbackCount}</strong> 处字形使用楷体回退。
+            本页回退 · 汉字 {pageData?.fallback_hanzi} 处，符号及其他 {pageData?.fallback_symbols} 处。
           </span>
-          <button className="btn sm primary" onClick={() => triggerRender(false)}>
-            <Sparkles size={12} /> 立即 GPU 补齐全部新字
-          </button>
+          {!!pageData?.fallback_hanzi && <button className="btn sm primary" onClick={() => triggerRender(false)}>
+            <Sparkles size={12} /> GPU 补齐汉字
+          </button>}
         </div>
       )}
 
@@ -747,7 +768,13 @@ export const RenderTab: React.FC<Props> = ({
               <ChevronLeft size={15} />
             </button>
             <span className="tabular" style={{ fontSize: 12.5, fontWeight: 600 }}>
-              {pageData ? `第 ${pageData.page_num} / ${pageData.total_pages} 页` : '暂无预览'}
+              {pageData ? <>第 <input key={pageNum} aria-label="跳转页码" type="number" min={1} max={pageData.total_pages}
+                defaultValue={pageNum} style={{ width: 54 }} onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+                onBlur={e => {
+                  const n = Math.max(1, Math.min(pageData.total_pages, Math.trunc(e.currentTarget.valueAsNumber) || pageNum));
+                  e.currentTarget.value = String(n);
+                  setPageNum(n);
+                }} /> / {pageData.total_pages} 页</> : '暂无预览'}
             </span>
             <button
               className="btn sm ghost"
@@ -942,6 +969,8 @@ export const RenderTab: React.FC<Props> = ({
                 {repairing ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
                 {repairing ? 'GPU 重修中...' : `高 CFG 重修 (${activeTokens.length})`}
               </button>
+              <button className="btn sm" onClick={() => setLock(true)}>补写并锁定亲笔</button>
+              <button className="btn sm" onClick={() => setLock(false)}>解锁</button>
               <button className="btn sm" onClick={handleMakePatchSheet} disabled={activeTokens.length === 0}>
                 <PenTool size={13} /> 生成补写单
               </button>

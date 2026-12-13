@@ -40,6 +40,7 @@ from hwlab.data.ingest import create_workspace, ingest_asset, inspect_image_hint
 from hwlab.data.template_gen import generate_templates
 from hwlab.data.textbook import TextbookStore
 from hwlab.glyph.pool import GlyphPool
+from hwlab.glyph.normalizer import is_cjk
 from hwlab.glyph.qa import FidelityScoreCache, build_qa_sheets, compute_skeleton_fidelity, repair_glyphs
 from hwlab.hardware import detect_hardware, resolve_max_variants
 from hwlab.model.fontdiffuser_backend import FontDiffuserBackend, render_content_char
@@ -1961,6 +1962,20 @@ def run_manage_papers(
     }
 
 
+def run_patch_chars(chars: str, locked: bool = True, profile_path=None):
+    from hwlab.glyph.normalizer import is_cjk
+    path = ProfileConfig.load(profile_path).paths.dataset_dir / "patch_chars.json"
+    selected = list(dict.fromkeys(c for c in chars if is_cjk(c)))
+    if not selected:
+        raise ValueError("请先选择要补写的汉字")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(path):
+        current = read_json_safe(path, {"chars": []})["chars"]
+        result = list(dict.fromkeys(current + selected)) if locked else [c for c in current if c not in selected]
+        atomic_write_json(path, {"chars": result})
+    return {"chars": result}
+
+
 def run_get_capture_queue(
     preset: str = "150",
     custom_chars: Optional[str] = None,
@@ -1979,7 +1994,10 @@ def run_get_capture_queue(
         except Exception:
             existing = set()
 
-    if custom_chars:
+    if preset == "patch":
+        raw_list = read_json_safe(profile.paths.dataset_dir / "patch_chars.json", {"chars": []})["chars"]
+        skip_existing = False
+    elif custom_chars:
         raw_list = [c for c in dict.fromkeys(custom_chars.strip()) if c.strip()]
     elif preset == "300":
         eng = get_default_ids_engine()
@@ -2196,6 +2214,8 @@ def run_get_render_page(
         "fidelity_map": fidelity_map,
         "flagged_count": flagged_count,
         "fallback_count": fallback_count,
+        "fallback_hanzi": sum(b.get("src") == "fallback" and is_cjk(b.get("ch") or " ") for b in boxes),
+        "fallback_symbols": sum(b.get("src") == "fallback" and not is_cjk(b.get("ch") or " ") for b in boxes),
     }
 
 
