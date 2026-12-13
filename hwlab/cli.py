@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+from contextlib import redirect_stdout
 from pathlib import Path
 import sys
 from typing import Dict, List, Optional
@@ -288,8 +289,26 @@ def cmd_export_base_ckpt(args: argparse.Namespace) -> int:
 
 
 def cmd_render(args: argparse.Namespace) -> int:
+    with redirect_stdout(sys.stderr if args.json else sys.stdout):
+        res = _render_from_args(args)
+    if args.json:
+        _emit_json(res)
+    else:
+        qa_info = res.get("qa_info")
+        qa_msg = f" | 质检板 {len(qa_info['qa_sheets'])} 张 (初筛 {qa_info['flagged_count']})" if qa_info else ""
+        print(
+            f"[Render] {res['pdf_path']} 正文 {res['body_pages']} 页，附件 {res['appended_pages']} 页，"
+            f"共 {res['total_pages']} 页 ({res['size_mb']} MB)，嵌入图表 {res['images_embedded']} 张{qa_msg} | "
+            f"CPU 排版 {res['cpu_layout_seconds']:.2f}s | GPU 补字 {res['gpu_stats']['gpu_seconds']}s | 总耗时 {res['total_seconds']:.2f}s"
+        )
+        if res.get("compression_warning"):
+            print(res["compression_warning"])
+    return 0
+
+
+def _render_from_args(args: argparse.Namespace) -> dict:
     qa_flag: Optional[bool] = True if args.qa else (False if args.no_qa else None)
-    res = run_render_markdown(
+    return run_render_markdown(
         input_md=args.input,
         output_pdf=args.output,
         profile_path=args.profile,
@@ -318,17 +337,10 @@ def cmd_render(args: argparse.Namespace) -> int:
         summary_path=args.summary,
         state_path=args.state,
         enforce_validation=True if args.enforce_validation else None,
+        append_files=args.append,
+        append_material_ids=args.material_id,
+        no_attachments=args.no_attachments,
     )
-    if args.json:
-        _emit_json(res)
-    else:
-        qa_info = res.get("qa_info")
-        qa_msg = f" | 质检板 {len(qa_info['qa_sheets'])} 张 (初筛 {qa_info['flagged_count']})" if qa_info else ""
-        print(
-            f"[Render] 完成！共 {res['pages']} 页 ({res['size_mb']} MB)，嵌入图表 {res['images_embedded']} 张{qa_msg} | "
-            f"CPU 排版 {res['cpu_layout_seconds']:.2f}s | GPU 补字 {res['gpu_stats']['gpu_seconds']}s | 总耗时 {res['total_seconds']:.2f}s"
-        )
-    return 0
 
 
 def cmd_qa_sheet(args: argparse.Namespace) -> int:
@@ -397,6 +409,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         workspace_dir=args.workspace_dir,
         sheet_id=args.sheet_id,
         target_name=args.target_name,
+        append_to_pdf=args.append_to_pdf,
         move=args.move,
         dry_run=args.dry_run,
         profile_path=args.profile,
@@ -608,6 +621,8 @@ def cmd_exp_revert(args: argparse.Namespace) -> int:
 
 def cmd_exp_approve(args: argparse.Namespace) -> int:
     res = run_exp_approve_report(
+        append_files=args.append,
+        append_material_ids=args.material_id,
         operation_source="cli",
         decision_basis="direct_user_cli",
         md_path=args.report,
@@ -624,6 +639,14 @@ def cmd_exp_approve(args: argparse.Namespace) -> int:
         app_h = (res.get("approval") or {}).get("approval_hash", "")[:12]
         print(f"[Approve] 最终报告已正式审核批准 (hash={app_h}, state={res['state']})")
     return 0
+
+
+def _attachment_options(parser, *, allow_omit=True):
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--append", action="append", help="按给定顺序追加附件路径，可重复")
+    options.add_argument("--material-id", action="append", help="按给定顺序追加已勾选材料，可重复")
+    if allow_omit:
+        options.add_argument("--no-attachments", action="store_true", help="仅输出正文")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -645,10 +668,7 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--workspace-id")
     export.add_argument("--profile")
     export.add_argument("--max-pdf-mb", type=float)
-    attachments = export.add_mutually_exclusive_group()
-    attachments.add_argument("--append", action="append", help="按给定顺序追加附件路径，可重复")
-    attachments.add_argument("--material-id", action="append", help="按给定顺序追加已勾选材料，可重复")
-    attachments.add_argument("--no-attachments", action="store_true")
+    _attachment_options(export)
     export.add_argument("--json", action="store_true")
     export.set_defaults(func=cmd_export)
 
@@ -754,6 +774,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rd.add_argument("--max-pdf-mb", type=float, default=None, help="PDF 大小上限（十进制 MB），小于等于 0 时不限制")
     p_rd.add_argument("--preview-dir", type=str, default=None)
     p_rd.add_argument("--no-preview", action="store_true")
+    _attachment_options(p_rd)
     p_rd.add_argument("--seed", type=int, default=None)
     p_rd.add_argument("--no-gpu", action="store_true")
     p_rd.add_argument("--qa", action="store_true")
@@ -819,6 +840,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ing.add_argument("--sheet-id", type=str, default=None)
     p_ing.add_argument("--target-name", type=str, default=None)
     p_ing.add_argument("--move", action="store_true")
+    p_ing.add_argument("--append-to-pdf", action=argparse.BooleanOptionalAction, default=None)
     p_ing.add_argument("--dry-run", action="store_true")
     p_ing.add_argument("--profile", type=str, default=None)
     p_ing.add_argument("--json", action="store_true")
@@ -945,6 +967,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_eap = exp_sub.add_parser("approve", help="正式审核批准当前报告并生成不可变渲染快照")
     p_eap.add_argument("--report", type=str, default=None)
+    _attachment_options(p_eap, allow_omit=False)
     p_eap.add_argument("--images-dir", type=str, default=None)
     p_eap.add_argument("--paper", type=str, default=None)
     p_eap.add_argument("--header", action="append", default=None, help="页眉键值如 title=单摆实验")

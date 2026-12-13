@@ -22,7 +22,7 @@ from hwlab.config import personal_home
 from hwlab.config import ProfileConfig
 from hwlab.data.extractor import detect_magenta_markers
 
-VALID_CATEGORIES = ("filled_sheet", "paper_template", "figure", "table", "raw_data")
+VALID_CATEGORIES = ("filled_sheet", "paper_template", "figure", "table", "raw_data", "handout")
 
 
 def create_workspace(base_dir: Path, name: str) -> Dict[str, Any]:
@@ -125,7 +125,7 @@ def ingest_asset(
       - filled_sheet   -> local/filled_sheets/sheet_XX.<ext>
       - paper_template -> local/papers/<target_name or stem>.<ext>
       - figure / table -> <workspace_dir>/figures/ (或 local/output/figures/)
-      - raw_data       -> <workspace_dir>/raw_photos/ (或 local/output/raw_photos/)
+      - raw_data / handout -> <workspace_dir>/raw_photos/ (或 local/output/raw_photos/)
     """
     src_path = Path(src_path).resolve()
     if not src_path.exists():
@@ -164,25 +164,26 @@ def ingest_asset(
         dst_path = dst_dir / f"{stem}{ext}"
         next_action = "可在 configs/papers/ 中新增或绑定对应 YAML 版心与页眉坐标配置"
 
-    elif category in ("figure", "table"):
+    else:
         base = Path(workspace_dir).resolve() if workspace_dir else profile.paths.output_dir
-        dst_dir = base / "figures"
+        figure = category in ("figure", "table")
+        dst_dir = base / ("figures" if figure else "raw_photos")
+        if dst_dir.resolve() != dst_dir:
+            raise PermissionError("归档目录不能重定向")
         dst_dir.mkdir(parents=True, exist_ok=True)
-        fname = target_name if target_name else src_path.name
+        fname = target_name or src_path.name
+        if Path(fname).name != fname or fname in (".", ".."):
+            raise ValueError("归档名称必须为单个文件名")
         if not Path(fname).suffix:
             fname += ext
         dst_path = dst_dir / fname
-        next_action = f"渲染报告时传入 `--images-dir {dst_dir}` 即可自动 Multiply 嵌入"
-
-    else:  # raw_data
-        base = Path(workspace_dir).resolve() if workspace_dir else profile.paths.output_dir
-        dst_dir = base / "raw_photos"
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        fname = target_name if target_name else src_path.name
-        if not Path(fname).suffix:
-            fname += ext
-        dst_path = dst_dir / fname
-        next_action = "可交由实验数据处理脚本或 physics-lab-report 技能读取原始测量值"
+        if dst_path == src_path:
+            return {"source": str(src_path), "destination": str(dst_path), "category": category,
+                    "operation": "register", "next_action": "请核对实验材料的分类及附页选择"}
+        if dst_path.exists() or dst_path.is_symlink():
+            raise FileExistsError("归档目标已存在，请使用新文件名以保留原件")
+        next_action = (f"渲染报告时传入 `--images-dir {dst_dir}` 即可自动 Multiply 嵌入" if figure
+                       else "请核对实验材料的分类及附页选择")
 
     if move:
         shutil.move(str(src_path), str(dst_path))

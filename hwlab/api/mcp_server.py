@@ -120,7 +120,14 @@ EXPERIMENT_REPORT_WORKFLOW_PROMPT = """你现在是 HandwritingLab 的「AI 物�
    - **影响：** ……
    - **建议：** ……（给出清晰选项如 `keep` / `exclude` 或确认读数）
 4. 学生回复选择后调 `hwlab_exp_resolve_issue` 或 `hwlab_exp_update_data` 自动重算并更新报告；
-5. 审稿通过、经学生明确确认后，再调 `hwlab_render_markdown(qa_enabled=true)` 产出多页手写 PDF（未通过审计闸门会被自动阻断）。"""
+5. 审稿通过、经学生明确确认后，调 `hwlab_exp_approve_report` 冻结正文与已勾选原始记录，再调 `hwlab_render_markdown(qa_enabled=true)` 产出含附页的手写 PDF。"""
+
+_ATTACHMENT_PROPERTIES = {
+    "append_files": {"type": "array", "items": {"type": "string"},
+                     "description": "按顺序指定附件路径，工作区内须已登记并勾选。与材料 ID 二选一。"},
+    "append_material_ids": {"type": "array", "items": {"type": "string"},
+                            "description": "按顺序指定已勾选的原始记录 ID。渲染时须与审批清单一致。"},
+}
 
 TOOLS_SCHEMA: List[Dict[str, Any]] = [
     {
@@ -214,6 +221,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 "workspace_dir": {"type": "string"},
                 "sheet_id": {"type": "string"},
                 "target_name": {"type": "string"},
+                "append_to_pdf": {"type": "boolean", "description": "原始记录默认追加，讲义和图表默认排除。"},
                 "move": {"type": "boolean"},
                 "dry_run": {"type": "boolean"},
                 "profile": {"type": "string"},
@@ -261,6 +269,8 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "input_md": {"type": "string"},
+                **_ATTACHMENT_PROPERTIES,
+                "no_attachments": {"type": "boolean", "default": False, "description": "通过审批校验后仅输出正文。"},
                 "output_pdf": {"type": "string"},
                 "max_pdf_mb": {"type": "number", "description": "PDF 大小上限（十进制 MB），小于等于 0 时不限制"},
                 "paper": {"type": "string"},
@@ -466,6 +476,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                **_ATTACHMENT_PROPERTIES,
                 "user_quote": {"type": "string", "description": "学生在聊天中明确同意定稿渲染的原话"},
                 "expected_hash": {"type": "string"},
                 "expected_header_revision": {"type": "integer"},
@@ -864,6 +875,7 @@ def _execute_tool(
             workspace_dir=a.get("workspace_dir"),
             sheet_id=a.get("sheet_id"),
             target_name=a.get("target_name"),
+            append_to_pdf=a.get("append_to_pdf"),
             move=bool(a.get("move", False)),
             dry_run=bool(a.get("dry_run", False)),
             profile_path=a.get("profile"),
@@ -906,6 +918,9 @@ def _execute_tool(
             summary_path=a.get("summary_path"),
             state_path=a.get("state_path"),
             attachments=a.get("attachments"),
+            append_files=a.get("append_files"),
+            append_material_ids=a.get("append_material_ids"),
+            no_attachments=a.get("no_attachments", False),
             workspace_id=a.get("workspace_id"),
         )
     if name == "hwlab_preview_markdown":
@@ -1028,6 +1043,8 @@ def _execute_tool(
             md_path=a.get("md_path"),
             images_dir=a.get("images_dir"),
             attachments=a.get("attachments"),
+            append_files=a.get("append_files"),
+            append_material_ids=a.get("append_material_ids"),
             paper=a.get("paper"),
             header=a.get("header"),
             state_path=a.get("state_path"),

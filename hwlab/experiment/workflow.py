@@ -1112,6 +1112,11 @@ class ExperimentWorkflow:
             if not snapshot.get("snapshot_dir") or "background_hash" not in snapshot["approval_manifest"]:
                 raise ValueError("缺少完整审批快照，请重新审核")
             directory = Path(snapshot["snapshot_dir"])
+            # The verifier hashes files inside this snapshot. Export must use those exact paths.
+            for source in snapshot.get("snapshot_attachments", []):
+                path = Path(source)
+                if path != directory / "attachments" / path.name or path.resolve() != path:
+                    raise ValueError("审批快照附件路径已变化，请重新审核")
             summary_hash = snapshot["approval_manifest"].get("analysis_summary_hash")
             if summary_hash and (not (directory / "analysis_summary.json").is_file()
                                  or sha256_file(directory / "analysis_summary.json") != summary_hash):
