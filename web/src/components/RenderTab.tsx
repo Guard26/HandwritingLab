@@ -1013,6 +1013,12 @@ export const RenderTab: React.FC<Props> = ({
                   value={exportDir}
                   onChange={(e) => setExportDir(e.target.value)}
                 />
+                <button type="button" className="btn sm" onClick={async () => {
+                  try {
+                    const path = (await bridge.callTool('hwlab_app_workspaces', { action:'choose_dir' })).directory;
+                    if (path) setExportDir(path);
+                  } catch { notify('系统选择器不可用，请输入目录路径', 'err'); }
+                }}>选择目录</button>
               </label>}
 
               {exportFormat === 'pdf' && (
@@ -1029,12 +1035,12 @@ export const RenderTab: React.FC<Props> = ({
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, fontWeight: 600 }}>
                     <Paperclip size={13} color="var(--accent)" />
-                    随 PDF 导出的附件（{appendCandidates.length} 份）
+                    正文 {pageData?.total_pages ?? "?"} 页 · 附件 {appendCandidates.length} 份 · 共 {pageData && appendCandidates.every(m => m.page_count) ? pageData.total_pages + appendCandidates.reduce((n,m) => n + (m.page_count || 0), 0) : "?"} 页
                   </div>
                   {appendCandidates.length > 0 ? (
                     <ol style={{ margin: 0, paddingInlineStart: 20 }}>
                       {appendCandidates.map((m) => (
-                        <li key={m.id}>{m.name}{m.missing ? '（文件缺失）' : ''}</li>
+                        <li key={m.id}>{m.thumbnail && <img width={52} src={m.thumbnail} alt="" />} {m.name} · {m.page_count ?? "?"} 页{m.missing ? '（文件缺失）' : ''}</li>
                       ))}
                     </ol>
                   ) : (

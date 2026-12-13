@@ -119,6 +119,25 @@ export const App: React.FC = () => {
     setTab(next);
   };
 
+  const writes = useRef(Promise.resolve());
+  const revision = useRef(0);
+  const currentHeader = useRef(header);
+  const pending = useRef(0);
+  const editHeader: typeof setHeader = (update) => {
+    const value = typeof update === 'function' ? update(currentHeader.current) : update;
+    currentHeader.current = value;
+    setHeader(value);
+    const workspace_id = state?.active_workspace_id;
+    if (!workspace_id) return;
+    pending.current++;
+    writes.current = writes.current.then(async () => {
+      const saved = await bridge.callTool('hwlab_app_workspaces', {
+        action: 'save_header', workspace_id, header: value, expected_revision: revision.current,
+      });
+      revision.current = saved.header_revision;
+    }).finally(() => { pending.current--; });
+    writes.current.catch(e => notify(e.message + '，请复制表头并刷新页面', 'err'));
+  };
   const stateRequest = useRef(0);
   const selectedMarkdown = useRef(activeMd);
   selectedMarkdown.current = activeMd;
@@ -146,7 +165,12 @@ export const App: React.FC = () => {
           return prev;
         });
       }
-      setHeader((prev) => (!wsChanged && Object.keys(prev).length > 0 ? prev : { ...(s.session.last_header || s.default_header || {}) }));
+      const version = s.session.header_revision || 0;
+      if (wsChanged || (!pending.current && (version > revision.current || !Object.keys(currentHeader.current).length))) {
+        revision.current = version;
+        currentHeader.current = { ...(s.session.last_header || s.default_header || {}) };
+        setHeader(currentHeader.current);
+      }
     } catch (e: any) {
       notify(e.message || '初始化状态失败', 'err');
     }
@@ -159,6 +183,7 @@ export const App: React.FC = () => {
   const handleSwitchWorkspace = useCallback(
     async (wsId: string) => {
       try {
+        await writes.current;
         await bridge.callTool('hwlab_app_workspaces', { action: 'switch', workspace_id: wsId });
         setExtractedChapter(null);
         await loadState();
@@ -461,12 +486,12 @@ export const App: React.FC = () => {
         )}
 
         {tab === 'prepare' && (
-          <PrepareTab
+          <PrepareTab key={state.active_workspace_id || "standalone"}
             state={state}
             activeMd={activeMd}
             setActiveMd={setActiveMd}
             header={header}
-            setHeader={setHeader}
+            setHeader={editHeader} flushHeader={() => writes.current}
             extractedChapter={extractedChapter}
             setExtractedChapter={setExtractedChapter}
             onRefreshState={loadState}

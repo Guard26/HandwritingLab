@@ -78,6 +78,8 @@ export interface RecentMdItem {
 }
 
 export interface ExperimentMaterial {
+  thumbnail?: string;
+  page_count?: number;
   id: string;
   kind: 'handout' | 'raw_data' | 'unclassified';
   name: string;
@@ -140,6 +142,7 @@ export interface StudioState {
     last_pages?: number;
     last_paper?: string | null;
     last_stroke_weight?: number;
+    header_revision?: number;
     last_header?: Record<string, string>;
     materials?: ExperimentMaterial[];
     updated_at?: number;

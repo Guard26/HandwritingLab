@@ -345,6 +345,12 @@ def cmd_workspace_create(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_workspace_open(args: argparse.Namespace) -> int:
+    result = run_manage_workspaces("open", directory=args.directory, profile_path=args.profile)
+    print(result["active_workspace_id"])
+    return 0
+
+
 def cmd_workspace_list(args: argparse.Namespace) -> int:
     res = run_manage_workspaces(action="list", profile_path=args.profile)
     if args.json:
@@ -765,6 +771,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_wsc.add_argument("--json", action="store_true")
     p_wsc.set_defaults(func=cmd_workspace_create)
 
+    opener = ws_sub.add_parser("open", help="直接打开已有实验目录")
+    opener.add_argument("directory")
+    opener.add_argument("--profile")
+    opener.set_defaults(func=cmd_workspace_open)
     p_wsl = ws_sub.add_parser("list", help="列举已注册实验工作区")
     p_wsl.add_argument("--profile", type=str, default=None)
     p_wsl.add_argument("--json", action="store_true")

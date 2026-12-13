@@ -215,3 +215,24 @@ def test_render_destination_cannot_replace_an_existing_original(tmp_path, synthe
         run_render_markdown(input_md=str(source), output_pdf=str(original), profile_path=synthetic_glyph_profile,
                             no_gpu=True, qa_enabled=False, no_preview=True)
     assert original.read_bytes() == before
+
+
+def test_open_and_version_project_headers(tmp_path, synthetic_glyph_profile):
+    def call(action, **kw):
+        return dispatch_tool("hwlab_app_workspaces", dict(profile=synthetic_glyph_profile, action=action, **kw))
+
+    a, b = [tmp_path / name / "same" for name in ("one", "two")]
+    for path in (a, b):
+        path.mkdir(parents=True)
+        (path / "report.md").write_text("# synthetic")
+    wid = call("open", directory=str(a))["active_workspace_id"]
+    assert (a / ".hwlab/project.json").is_file()
+    draft = dict(workspace_id=wid, expected_revision=0, header={"title": "first"})
+    call("save_header", **draft)
+    with pytest.raises(ValueError):
+        call("save_header", **draft)
+    assert call("open", directory=str(b))["active_workspace_id"] != wid
+    assert call("open", directory=str(a))["active_workspace_id"] == wid
+    state = run_studio_state(profile_path=synthetic_glyph_profile)
+    assert state["session"]["last_header"]["title"] == "first"
+    assert Path(state["session"]["active_md"]).parent == a

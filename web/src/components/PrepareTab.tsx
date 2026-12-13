@@ -25,6 +25,7 @@ interface Props {
   activeMd: string;
   setActiveMd: (path: string) => void;
   header: Record<string, string>;
+  flushHeader: () => Promise<void>;
   setHeader: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   extractedChapter: any;
   setExtractedChapter: (val: any) => void;
@@ -39,7 +40,7 @@ export const PrepareTab: React.FC<Props> = ({
   activeMd,
   setActiveMd,
   header,
-  setHeader,
+  setHeader, flushHeader,
   extractedChapter,
   setExtractedChapter,
   onRefreshState,
@@ -148,8 +149,10 @@ export const PrepareTab: React.FC<Props> = ({
     }
   };
 
-  const handleFilesDropOrPick = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+  const [failed, setFailed] = useState<File[]>([]);
+  const [directory, setDirectory] = useState('');
+  const handleFilesDropOrPick = async (files: FileList | File[] | null) => {
+    if (uploading || !files || files.length === 0) return;
     if (!bridge.caps.canUploadFiles) {
       setShowPathInput(true);
       notify('插件内嵌模式请粘贴本地文件路径，或直接拖进左侧 AI 对话框', 'info');
@@ -157,10 +160,15 @@ export const PrepareTab: React.FC<Props> = ({
     }
     setUploading(true);
     try {
+      const retry: File[] = [];
       for (const f of Array.from(files)) {
+        try {
         await bridge.uploadMaterial(f, 'auto', state.active_workspace_id, activeMd);
+        } catch { retry.push(f); }
       }
+      setFailed(retry);
       await onRefreshState();
+      if (retry.length) return notify('部分上传失败，请重试', 'err');
       notify(`已投递 ${files.length} 份实验材料（AI 将自动识别讲义与原始数据）`, 'ok');
     } catch (e: any) {
       notify(e.message || '上传失败', 'err');
@@ -174,22 +182,25 @@ export const PrepareTab: React.FC<Props> = ({
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean);
-    if (lines.length === 0) return;
-    try {
+    if (!lines.length || uploading) return;
+    setUploading(true);
+    const retry: string[] = [];
+    for (const path of lines) try {
       await bridge.callTool('hwlab_app_materials', {
         action: 'add_paths',
         kind: 'auto',
-        paths: lines,
+        paths: [path],
         workspace_id: state.active_workspace_id,
         md_path: activeMd,
       });
-      setManualPaths('');
-      setShowPathInput(false);
-      await onRefreshState();
-      notify(`已登记 ${lines.length} 份材料路径`, 'ok');
     } catch (e: any) {
+      retry.push(path);
       notify(e.message || '登记路径失败', 'err');
     }
+    setManualPaths(retry.join('\n'));
+    setShowPathInput(!!retry.length);
+    setUploading(false);
+    await onRefreshState();
   };
 
   const handleRemoveMaterial = async (itemId: string) => {
@@ -270,6 +281,7 @@ export const PrepareTab: React.FC<Props> = ({
     if (!newWsName.trim()) return;
     setCreatingWs(true);
     try {
+      await flushHeader();
       const res = await bridge.callTool('hwlab_create_workspace', { name: newWsName.trim(), activate: true });
       setNewWsName('');
       setExtractedChapter(null);
@@ -466,11 +478,13 @@ export const PrepareTab: React.FC<Props> = ({
                     onClick={() => setShowPathInput((v) => !v)}
                     title="粘贴本地文件路径（可多行批量添加）"
                   >
-                    <Plus size={13} /> 贴路径
+                    <Plus size={13} /> 本机路径批量导入
                   </button>
                 </div>
               </div>
 
+              {!!failed.length && <button className="btn" disabled={uploading} onClick={() => handleFilesDropOrPick(failed)}>
+                重试失败文件 · {failed.map(f => f.name).join('、')}</button>}
               {materials.length === 0 ? (
                 <div
                   style={{
@@ -496,6 +510,7 @@ export const PrepareTab: React.FC<Props> = ({
                   )}
                   {materials.map((m) => (
                     <div key={m.id} className="mat-chip">
+                      {m.thumbnail && <img src={m.thumbnail} alt={m.name} width={40} />}
                       <span
                         style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}
                         title={m.path}
@@ -719,6 +734,19 @@ export const PrepareTab: React.FC<Props> = ({
               {state.active_workspace_id && <span className="pill ok">已隔离</span>}
             </div>
             <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <input className="input" value={directory} placeholder="已有实验目录的完整路径" onChange={e => setDirectory(e.target.value)} />
+              <button className="btn" disabled={uploading} onClick={async () => {
+                try {
+                  await flushHeader();
+                  const path = directory.trim() || (await bridge.callTool('hwlab_app_workspaces', {action:'choose_dir'})).directory;
+                  if (path) {
+                    await bridge.callTool('hwlab_app_workspaces', {action:'open', directory:path});
+                    setExtractedChapter(null);
+                    await onRefreshState();
+                  }
+                } catch (e:any) { notify(e.message || '请直接输入路径', 'err'); }
+              }}>打开已有实验目录</button>
+              <small>表头按项目自动保存。修改后需重新审核定稿。</small>
               {(state.workspaces?.length || 0) > 0 && (
                 <select
                   className="select"

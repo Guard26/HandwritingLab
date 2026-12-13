@@ -312,20 +312,65 @@ def run_create_workspace(
     return {**res, "workspace_id": ws_id, "active": bool(activate)}
 
 
+def _project_header(profile, md_path):
+    wid = _resolve_workspace_for_path(profile, md_path)
+    ws = _load_workspace_registry(profile)["workspaces"].get(wid, {})
+    return {**profile.default_header, **ws.get("draft_header", {})}
+
+
 def run_manage_workspaces(
     action: str = "list",
     workspace_id: Optional[str] = None,
     active_md: Optional[str] = None,
     profile_path: Optional[str] = None,
+    directory: Optional[str] = None,
+    header: Optional[Dict[str, str]] = None,
+    expected_revision: Optional[int] = None,
 ) -> Dict[str, Any]:
     """管理与切换隔离的实验工作区（list / switch / current / bind_md）。"""
     profile = ProfileConfig.load(profile_path)
+    if action == "choose_dir":
+        import tkinter as tk
+        from tkinter.filedialog import askdirectory
+        window = tk.Tk()
+        window.withdraw()
+        try:
+            return {"directory": askdirectory(parent=window, mustexist=True)}
+        finally:
+            window.destroy()
+    if action == "open":
+        if not directory or not Path(directory).is_absolute():
+            raise ValueError("请选择已有实验目录的绝对路径")
+        root = Path(directory).resolve(strict=True)
+        if not root.is_dir() or root == root.parent or root == Path.home() or _is_sensitive_system_dir(root):
+            raise ValueError("请选择独立实验目录")
+        meta = root / ".hwlab" / "project.json"
+        if meta.parent.resolve() != meta.parent or meta.resolve() != meta:
+            raise ValueError("项目元数据不能重定向")
+        meta.parent.mkdir(exist_ok=True)
+        with file_lock(meta):
+            if not meta.exists():
+                from uuid import uuid4
+                atomic_write_json(meta, {"project_id": uuid4().hex})
+            import json
+            from uuid import UUID
+            pid = UUID(json.loads(meta.read_text("utf8"))["project_id"]).hex
+        _register_workspace(profile, root.name, root, project_id=pid)
     rf = _workspaces_file(profile)
     with file_lock(rf):
         reg = _load_workspace_registry(profile)
         wss = reg.setdefault("workspaces", {})
         act = str(action or "list").strip().lower()
 
+        if act == "save_header":
+            ws = wss[workspace_id]
+            if expected_revision != ws.get("header_revision", 0):
+                raise ValueError("表头已更新，请重新加载后合并修改")
+            if not isinstance(header, dict) or not all(isinstance(v, str) for v in header.values()):
+                raise ValueError("表头格式错误")
+            ws.update(draft_header=header, header_revision=expected_revision + 1)
+            _save_workspace_registry(profile, reg)
+            return {"header_revision": ws["header_revision"]}
         if act == "switch":
             if not workspace_id or workspace_id not in wss:
                 raise KeyError(f"找不到目标实验工作区: {workspace_id}")
@@ -564,7 +609,7 @@ def run_render_markdown(
         or (summary_path is not None)
         or bool(enforce_validation)
     )
-    header_info = dict(profile.default_header)
+    header_info = _project_header(profile, md_path)
     if header_overrides:
         header_info.update({str(k): str(v) for k, v in header_overrides.items()})
 
@@ -767,7 +812,7 @@ def run_preview_markdown(
                 img_dir = cand
                 break
 
-    header_info = dict(profile.default_header)
+    header_info = _project_header(profile, md_path)
     if header_overrides:
         header_info.update({str(k): str(v) for k, v in header_overrides.items()})
     header_info["note"] = "[草稿预览·未经最终审核]"
@@ -959,12 +1004,17 @@ def _register_workspace(
     name: str,
     workspace_dir: Path,
     activate: bool = True,
+    project_id: Optional[str] = None,
 ) -> str:
     rf = _workspaces_file(profile)
     ws_dir_s = str(workspace_dir.resolve())
     with file_lock(rf):
         reg = _load_workspace_registry(profile)
         wss = reg.setdefault("workspaces", {})
+        for other in wss.values():
+            parent = Path(other["workspace_dir"]).resolve()
+            if parent != workspace_dir and (parent in workspace_dir.parents or workspace_dir in parent.parents):
+                raise ValueError("实验目录不能互相嵌套")
         # 若同路径已注册则复用其 workspace_id
         existing_id = next(
             (wid for wid, w in wss.items() if str(Path(w.get("workspace_dir", "")).resolve()).lower() == ws_dir_s.lower()),
@@ -976,7 +1026,7 @@ def _register_workspace(
             wss[ws_id]["name"] = name
             wss[ws_id]["updated_at"] = now
         else:
-            ws_id = f"ws_{workspace_dir.name}"
+            ws_id = f"ws_{project_id or workspace_dir.name}"
             base_id = ws_id
             idx = 2
             while ws_id in wss:
@@ -1350,6 +1400,20 @@ def run_studio_state(
 
     materials = [{**_material_view(m), "missing": not Path(m.get("path") or "").is_file()} for m in raw_mats]
 
+    for item in materials:
+        if item["missing"] or item.get("ext") not in _APPENDABLE_MATERIAL_EXTS:
+            continue
+        try:
+            import pymupdf
+            with pymupdf.open(item["path"]) as doc:
+                item["page_count"] = len(doc)
+                page = doc[0]
+                scale = min(1, 120 / max(page.rect.width, page.rect.height))
+                png = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale)).tobytes("png")
+                item["thumbnail"] = "data:image/png;base64," + base64.b64encode(png).decode()
+        except Exception:
+            item["preview_error"] = True
+
     workflow_status: Optional[Dict[str, Any]] = None
     state_path = ws_dir / "experiment_state.json" if ws_dir is not None else (
         _state_for_markdown(Path(active_md)) if active_md else None
@@ -1369,7 +1433,7 @@ def run_studio_state(
                         context = (workflow.approval or {}).get("context") or {}
                         selected = context.get("attachments", selected)
                         raw = context.get("raw_material_paths", raw)
-                    workflow.assert_ready_for_render(require_approval=True, attachments=selected, raw_material_paths=raw, invalidate_stale=False)
+                    workflow.assert_ready_for_render(require_approval=True, attachments=selected, raw_material_paths=raw, header=_project_header(profile, active_md) if active_md and active_ws and "draft_header" in active_ws else None, invalidate_stale=False)
                 except (OSError, ValueError) as exc:
                     snap.update(approval_valid=False, ready_for_final_pdf=False, approval_stale_reason=str(exc))
             workflow_status = {
@@ -1430,7 +1494,8 @@ def run_studio_state(
         "materials": materials,
         "session": {
             **(session if active_ws is None else {}),
-            "last_header": (active_ws or session).get("last_header", profile.default_header),
+            "header_revision": (active_ws or {}).get("header_revision", 0),
+            "last_header": (active_ws or session).get("draft_header", (active_ws or session).get("last_header", profile.default_header)),
             "last_paper": (active_ws or session).get("last_paper", profile.render.paper),
             "active_md": active_md,
             "last_pdf": eff_last_pdf,
@@ -1747,7 +1812,7 @@ def run_sync_check(
 
     return {
         "active_workspace_id": active_ws_id,
-        "session_mtime": int(sf.stat().st_mtime) if sf.exists() else 0,
+        "session_mtime": max((p.stat().st_mtime_ns for p in (sf, _workspaces_file(profile)) if p.exists()), default=0),
         "md_mtime": md_mtime,
         "md_mtime_ns": md_mtime_ns,
         "md_hash": md_hash,
@@ -2812,7 +2877,7 @@ def run_exp_approve_report(
             paper_tpl = cand_tpl.resolve()
             break
 
-    eff_header = dict(profile.default_header)
+    eff_header = _project_header(profile, p)
     if header:
         eff_header.update({str(k): str(v) for k, v in header.items()})
 

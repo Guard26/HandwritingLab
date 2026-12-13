@@ -550,7 +550,10 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "switch", "current", "bind_md"]},
+                "action": {"type": "string", "enum": ["list", "switch", "current", "bind_md", "open", "save_header", "choose_dir"]},
+                "directory": {"type": "string"},
+                "header": {"type": "object"},
+                "expected_revision": {"type": "integer"},
                 "workspace_id": {"type": "string"},
                 "active_md": {"type": "string"},
                 "profile": {"type": "string"},
@@ -1019,6 +1022,7 @@ def _execute_tool(
             action=str(a.get("action", "list")),
             workspace_id=a.get("workspace_id"),
             active_md=a.get("active_md"),
+            directory=a.get("directory"), header=a.get("header"), expected_revision=a.get("expected_revision"),
             profile_path=a.get("profile"),
         )
     if name == "hwlab_app_page":
