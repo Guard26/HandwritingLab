@@ -83,3 +83,18 @@ def test_previous_approval_status_requests_recalculation(tmp_path):
     status = wf.snapshot()
     assert not status["can_render"] and not status["approval_valid"]
     assert "重新分析" in status["approval_stale_reason"]
+
+
+@pytest.mark.parametrize("expr", ["sqrt(x*x)", "(x*x)**0.5", "asin(1-x*x)", "acos(x*x-1)", "abs(x)"])
+def test_singular_outer_derivative_is_not_zero(expr):
+    result = analyze_experiment({"constants": {"x": {"value": 0, "uncertainty": .01}},
+                                 "derived": [{"symbol": "out", "expr": expr}]})
+    assert not result["can_render"]
+    assert result["derived"][0]["u_c"] is None
+    assert any(issue["code"] == "MATH_DOMAIN_ERROR" for issue in result["issues"])
+
+
+def test_independent_zero_and_integer_power_have_finite_derivatives():
+    result = analyze_experiment({"constants": {"x": {"value": 0, "uncertainty": .01}},
+                                 "derived": [{"symbol": "out", "expr": "sqrt(0)+x+x**2"}]})
+    assert result["derived"][0]["u_c"] == pytest.approx(.01)

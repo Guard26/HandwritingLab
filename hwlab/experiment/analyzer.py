@@ -161,6 +161,10 @@ def _eval_ast_node(node: ast.AST, env: Dict[str, float]) -> float:
     raise ValueError(f"不安全的表达式节点: {type(node).__name__}")
 
 
+def _depends_on(node: ast.AST, variable: str) -> bool:
+    return any(isinstance(part, ast.Name) and part.id == variable for part in ast.walk(node))
+
+
 def _value_and_partial(node: ast.AST, env: Dict[str, float], variable: str) -> Tuple[float, float]:
     """Forward differentiation on the validated expression, avoiding scale-dependent steps."""
     if isinstance(node, (ast.Constant, ast.Name)):
@@ -180,6 +184,10 @@ def _value_and_partial(node: ast.AST, env: Dict[str, float], variable: str) -> T
         if isinstance(node.op, ast.Div):
             return value, (dx - value * dy) / y
         if isinstance(node.op, ast.Pow):
+            if x <= 0 and _depends_on(node.right, variable):
+                raise ValueError("非正底数的变指数无法使用实数链式求导")
+            if x == 0 and not y.is_integer() and _depends_on(node.left, variable):
+                raise ValueError("零底数的非整数幂处无法直接应用一阶链式法则")
             # Avoid log(x) for constant integer powers of nonpositive bases.
             base = dx * y * math.pow(x, y - 1) if dx and y else 0.0
             exponent = dy * value * math.log(x) if dy else 0.0
@@ -188,10 +196,13 @@ def _value_and_partial(node: ast.AST, env: Dict[str, float], variable: str) -> T
         name = node.func.id
         x, dx = _value_and_partial(node.args[0], env, variable)
         value = _SAFE_FUNCS[name](x)
+        # An inner zero derivative cannot cancel an undefined outer derivative.
+        singular = ((name in ("abs", "sqrt") and x == 0)
+                    or (name in ("asin", "acos") and abs(x) == 1))
+        if singular and _depends_on(node.args[0], variable):
+            raise ValueError(f"{name} 在 {x} 处无法直接应用一阶链式法则")
         if not dx:
             return value, 0.0
-        if name == "abs" and x == 0:
-            raise ValueError("绝对值在零点不可导")
         factor = {
             "sin": lambda: math.cos(x), "cos": lambda: -math.sin(x),
             "tan": lambda: 1.0 + value * value,
