@@ -98,3 +98,38 @@ def test_specific_lock_survives_patch_and_old_box(synthetic_glyph_profile):
     assert item["sample_id"] == last["id"]
     with pytest.raises(ValueError, match="旧样本"):
         run_get_glyph_compare(["入"],synthetic_glyph_profile,[dict(last,sha256="0"*64)])
+
+def test_studio_library_actions_and_no_overwrite(tmp_path, synthetic_glyph_profile):
+    import base64
+    from hwlab.api.mcp_server import dispatch_tool
+    from hwlab.service import run_save_handwriting_char
+
+    profile = synthetic_glyph_profile
+    cfg, lib = synthetic_library(profile)
+    def call(action, **args):
+        return dispatch_tool("hwlab_app_library", {"profile":profile,"action":action, **args},
+                             caller_source="studio_ui")
+
+    with pytest.raises(PermissionError):
+        dispatch_tool("hwlab_app_library", {"profile":profile, "action":"list"})
+    rows = call("candidates", text="入")["items"]
+    assert len(rows)==3 and rows[1]["locked"]
+    call("lock", text="入", sample_id=rows[0]["id"])
+    assert call("candidates", text="入")["items"][0]["locked"]
+    with pytest.raises(ValueError):
+        call("lock", text="入", sample_id=rows[2]["id"])
+    call("undo",text="入")
+    assert call("candidates",text="入")["items"][1]["locked"]
+    original = lib.directory/"U03C9_v2.png"
+    original.write_bytes(b"do not replace")
+    ink=(lib.directory/"0.png").read_bytes()
+    entry=run_save_handwriting_char("ω",base64.b64encode(ink).decode(),profile)
+    assert original.read_bytes()==b"do not replace"
+    call("lock",text="ω",sample_id=entry["id"])
+    exported=call("export",labels=["ω","入"])
+    path=tmp_path/"hand.zip"
+    path.write_bytes(base64.b64decode(exported["archive"]))
+    assert gl.read(path,"ω")[0]["id"]==entry["id"]
+    assert gl.read(path,"入")[0]["id"]==rows[1]["id"]
+    call("unlock",text="入")
+    assert not any(row["locked"] for row in call("candidates",text="入")["items"])

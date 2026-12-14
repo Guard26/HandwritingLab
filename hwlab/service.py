@@ -2259,6 +2259,77 @@ def _patch_characters(chars: Sequence[str]) -> List[str]:
                               if isinstance(c, str) and len(c) == 1 and c.isprintable() and not c.isspace()))
 
 
+def run_library(action="list", text="", sample_id=None, labels=None, profile_path=None):
+    """Studio-local operations. No import, deletion or replacement of image data."""
+    from hwlab.glyph_library import Library, PERSONAL
+    from hwlab.render.math_ast import LATEX_MACROS, OPERATORS
+
+    paths = ProfileConfig.load(profile_path).paths
+    preferences = paths.dataset_dir / "patch_chars.json"
+    with file_lock(preferences):
+        lib = Library(paths.dataset_dir, paths.glyph_cache_dir)
+        prefs = lib.prefs
+        locks = prefs.setdefault("locks", {})
+        queue = _patch_characters(prefs.get("chars", []))
+        if action == "export":
+            if not isinstance(labels, list) or not labels or not all(isinstance(label, str) for label in labels):
+                raise ValueError("请先选择需要导出的字符")
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "FreeHand-Glyphs.zip"
+                commands = {**LATEX_MACROS, **{chr(92)+k: v for k, v in OPERATORS.items()}}
+                manifest = lib.export(path, labels, commands=commands)
+                if path.stat().st_size > 24_000_000:
+                    raise ValueError("文件较大，请分批选择或使用 hwlab glyph-export")
+                return {"archive": base64.b64encode(path.read_bytes()).decode(), "count": len(manifest["samples"])}
+        if action == "list":
+            return {"labels": list(lib.chars), "locked": list(dict.fromkeys(queue + list(locks))),
+                    "generated": list(lib.ai), "packs": {
+                        "微积分": "∑∏∫∮∬∂∇∞±≈≠≤≥",
+                        "物理": "ℏΔθλμΩωπσρτϕφ°×·",
+                        "希腊字母": "αβγδεζηθικλμνξοπρςστυφχψωϵϑϖϱ",
+                        "化学与单位": "→⇌+-=()[]·molKPaJVA°C",
+                    }}
+        if _patch_characters(text) != [text]:
+            raise ValueError("请选择单个可打印字符")
+        if action in ("lock", "unlock", "undo"):
+            history = prefs.setdefault("history", {}).setdefault(text, [])
+            if action == "undo":
+                if not history:
+                    raise ValueError("没有可撤回的偏好")
+                previous = history.pop()
+                sample_id = previous["id"]
+                queued = previous["queued"]
+            else:
+                if action == "lock" and not any(
+                    row["id"] == sample_id and row["source"] in PERSONAL
+                    for row, _, _ in lib.records(text, include_unknown=True)
+                ):
+                    raise ValueError("请选择有来源依据的亲笔字形")
+                history.append({"id": locks.get(text), "queued": text in queue})
+                del history[:-20]
+                queued = action == "lock"
+                if not queued:
+                    sample_id = None
+            if sample_id:
+                locks[text] = sample_id
+            else:
+                locks.pop(text, None)
+            prefs["chars"] = _patch_characters(queue+[text]) if queued else [c for c in queue if c != text]
+            atomic_write_json(preferences, prefs)
+            return {"text": text, "id": sample_id}
+        if action != "candidates":
+            raise ValueError("未知字库操作")
+        rows = []
+        for row, data, pinned in lib.records(text, include_ai=True, include_unknown=True):
+            with Image.open(io.BytesIO(data)) as im:
+                im.thumbnail((144, 144))
+                buf = io.BytesIO()
+                im.save(buf, "PNG")
+            rows.append({**row, "locked": pinned,
+                         "image": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()})
+        return {"items": rows, "undo": bool(prefs.get("history", {}).get(text))}
+
+
 def run_patch_chars(chars: str, locked: bool = True, profile_path=None):
     path = ProfileConfig.load(profile_path).paths.dataset_dir / "patch_chars.json"
     selected = _patch_characters(chars)

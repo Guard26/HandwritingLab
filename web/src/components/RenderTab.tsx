@@ -1,3 +1,4 @@
+import {GlyphEditor} from './GlyphLibrary';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -362,7 +363,7 @@ export const RenderTab: React.FC<Props> = ({
         num_candidates: 4,
         warp_strength: 0.18,
       });
-      notify(`已完成 ${res.repaired?.length || repairTokens.length} 个字高 CFG 手术重修，正在刷新纸面...`, 'ok');
+      notify(`已完成 ${res.repaired?.length || repairTokens.length} 个字个性化重修，正在刷新纸面...`, 'ok');
       setSelectedBoxes([]);
       setCompareItems([]);
       await triggerRender(isDraft || pendingApproval ? 'draft' : 'cpu');
@@ -818,7 +819,7 @@ export const RenderTab: React.FC<Props> = ({
                     </div>
                     <div style={{ marginTop: 4, display: 'flex', justifyContent: 'space-between', fontSize: 11.5 }}>
                       <strong>
-                        {it.char} <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>v{it.variant}</span>
+                        {it.char} <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>{it.source==='ai'?'AI':it.source==='natural'?'亲笔':'回退'}</span>
                       </strong>
                       <span
                         className="tabular"
@@ -844,30 +845,20 @@ export const RenderTab: React.FC<Props> = ({
               gap: 8,
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12 }}>
-              <span style={{ color: 'var(--text-sub)' }}>高保真 CFG 强度（推荐 8.0~8.4）</span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <input
-                  type="range"
-                  min={7.2}
-                  max={9.0}
-                  step={0.2}
-                  value={cfgBoost}
-                  onChange={(e) => setCfgBoost(parseFloat(e.target.value))}
-                  style={{ width: 90, accentColor: 'var(--accent)' }}
-                />
-                <span className="tabular" style={{ fontWeight: 600 }}>{cfgBoost.toFixed(1)}</span>
-              </div>
-            </div>
+            {selectedItems.length===1&&<GlyphEditor key={selectedItems[0].char} text={selectedItems[0].char}
+             used={selectedItems[0].sample_id} notify={notify} changed={async()=>{
+               await onRefreshState();
+               await triggerRender(isDraft||pendingApproval?'draft':'cpu');
+             }}/>}
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               <button
                 className="btn sm primary"
                 style={{ flex: 1 }}
-                disabled={rendering || repairing || repairTokens.length === 0}
+                disabled={!canAccelerate || rendering || repairing || repairTokens.length === 0}
                 onClick={handleRepairSelected}
               >
                 {repairing ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
-                {repairing ? 'GPU 重修中...' : `高 CFG 重修 (${repairTokens.length})`}
+                {repairing ? 'GPU 重修中...' : `重新生成 (${repairTokens.length})`}
               </button>
               <button className="btn sm" disabled={loadingCompare || !activeTokens.length} onClick={() => setLock(true)}>补写并锁定亲笔</button>
               <button className="btn sm" disabled={loadingCompare || !activeTokens.length} onClick={() => setLock(false)}>解锁</button>

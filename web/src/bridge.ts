@@ -183,7 +183,7 @@ export class HwlabBridge {
 
   async callTool<T = any>(name: string, args: Record<string, unknown> = {}): Promise<T> {
     if (this.mcpApp) {
-      if (this.caps.mode === 'mcp_app' && ['hwlab_app_approve_report', 'hwlab_exp_approve_report'].includes(name)) {
+      if (this.caps.mode === 'mcp_app' && ['hwlab_app_approve_report', 'hwlab_exp_approve_report', 'hwlab_app_library'].includes(name)) {
         const nonce = document.querySelector<HTMLMetaElement>('meta[name="hwlab-ui-nonce"]')?.content;
         if (nonce) args = { ...args, _ui_nonce: nonce };
       }

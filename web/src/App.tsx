@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import {initialView} from './renderMode';
 import { bridge } from './bridge';
-import { HandwritingPadTab } from './components/HandwritingPadTab';
+import {GlyphLibrary} from './components/GlyphLibrary';
 import { PrepareTab } from './components/PrepareTab';
 import { RenderTab } from './components/RenderTab';
 import { RulesPapersModal } from './components/RulesPapersModal';
@@ -476,7 +476,7 @@ export const App: React.FC = () => {
         <aside className="fh-drawer" role="dialog" onClick={e=>e.stopPropagation()}>
           <header><b>{drawer==='capture'?'个人字库':'高级设置'}</b><button className="fh-icon" title="关闭面板" onClick={()=>setDrawer(null)}><X size={18}/></button></header>
         {drawer === 'capture' && (
-          <HandwritingPadTab state={state} onRefreshState={loadState} notify={notify} />
+          <GlyphLibrary state={state} onRefreshState={loadState} notify={notify} />
         )}
 
         {drawer === 'settings' && (

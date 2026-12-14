@@ -86,6 +86,7 @@ FULL_WRITE_TOOLS: FrozenSet[str] = frozenset(
         "hwlab_app_approve_report",
         "hwlab_app_export",
         "hwlab_app_materials",
+        "hwlab_app_library",
         "hwlab_app_patch_chars",
         "hwlab_app_rules",
         "hwlab_app_papers",

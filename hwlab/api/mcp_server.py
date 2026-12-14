@@ -693,6 +693,16 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "_meta": APP_ONLY_META,
     },
     {
+        "name": "hwlab_app_library",
+        "description": "FreeHand 个人字库，仅限已验证的画布交互。",
+        "inputSchema": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["list", "candidates", "lock", "unlock", "undo", "export"]},
+            "text": {"type": "string"}, "sample_id": {"type": "string"}, "_ui_nonce": {"type": "string"},
+            "labels": {"type": "array", "items": {"type": "string"}}
+        }},
+        "_meta": APP_ONLY_META,
+    },
+    {
         "name": "hwlab_app_patch_chars",
         "description": "加入补写表并优先采用最新亲笔，或解除锁定",
         "inputSchema": {"type": "object", "properties": {
@@ -1141,6 +1151,12 @@ def _execute_tool(
             layout_overrides=a.get("layout_overrides"),
             profile_path=a.get("profile"),
         )
+    if name == "hwlab_app_library":
+        if eff_source != "studio_ui":
+            raise PermissionError("个人字库仅允许本机或已验证的画布操作")
+        from hwlab.service import run_library
+        return run_library(a.get("action", "list"), a.get("text", ""), a.get("sample_id"),
+                           a.get("labels"), a.get("profile"))
     if name == "hwlab_app_patch_chars":
         from hwlab.service import run_patch_chars
         return run_patch_chars(a["chars"], a.get("locked", True), a.get("profile"))
@@ -1175,6 +1191,8 @@ _dispatch_tool = dispatch_tool
 
 def _compact_model_text(name: str, payload: Dict[str, Any]) -> str:
     """对返回大 base64 图像数据的 app-only 工具省略 data_url 文本，防止日志膨胀。"""
+    if name == "hwlab_app_library":
+        return "个人字库操作已完成"
     if name in ("hwlab_app_page", "hwlab_app_glyph_compare", "hwlab_app_textbook_page", "hwlab_app_image_preview", "hwlab_app_papers"):
         summary = {k: v for k, v in payload.items() if k not in ("data_url", "boxes", "items")}
         if "boxes" in payload:
@@ -1210,7 +1228,7 @@ def handle_jsonrpc_message(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             arguments = dict(params.get("arguments") or {})
             nonce = arguments.pop("_ui_nonce", None)
             source = "mcp_agent"
-            if (t_name in _APPROVAL_TOOLS and isinstance(nonce, str) and nonce.isascii()
+            if (t_name in (*_APPROVAL_TOOLS, "hwlab_app_library") and isinstance(nonce, str) and nonce.isascii()
                     and secrets.compare_digest(nonce, _UI_SESSION_NONCE)):
                 source = "studio_ui"
             payload = dispatch_tool(t_name, arguments, caller_source=source)

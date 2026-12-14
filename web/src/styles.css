@@ -786,3 +786,25 @@ html, body, #root {
 [data-theme=dark] .fh-tabs button[aria-pressed=true]{color:#75d8bd}
 @media(max-width:960px){.fh-bar{gap:5px;padding:7px}.fh-tabs{order:5}.fh-side{flex-basis:270px}.fh-scroll{padding:12px}.fh-print{padding:34px 42px 34px 20px}}
 @media(max-width:700px){.fh-area{position:relative}.fh-side{position:absolute;inset:0 auto 0 0;z-index:15;width:min(310px,86vw);box-shadow:var(--shadow-float)}.fh-tools{flex-wrap:wrap;padding:8px}.fh-brand{font-size:16px}.fh-tabs button{padding:6px 9px}.fh-project{max-width:126px}}
+
+.fh-shell .popover-card{overflow:auto;max-height:86vh}
+.fh-shell .popover-card>*{flex-shrink:0}
+.fh-shell .glyph-compare-grid{max-height:195px}
+.glyph-nav,.glyph-line,.glyph-samples,.glyph-labels{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.glyph-nav{padding:10px 22px;border-bottom:1px solid var(--border)}
+.glyph-manager{display:grid;grid-template-columns:1fr 1fr;gap:20px;overflow:auto;align-items:start;padding:18px;background:var(--bg-app);height:100%}
+.glyph-manager>div{padding:20px;min-width:0;background:var(--bg-surface-solid);border-radius:14px;border:1px solid var(--border)}
+.glyph-manager h3{font-size:15px;margin:12px 0}.glyph-manager p,.glyph-editor{font:13px/1.6 system-ui;color:var(--text-sub)}
+.glyph-manager summary{padding:9px 0;cursor:pointer}
+.glyph-manager .input{width:100%;margin:8px 0}
+.glyph-labels{max-height:300px;overflow:auto;margin:12px 0}
+.glyph-labels button,.glyph-samples button{position:relative;border:1px solid var(--border);background:var(--bg-subtle);color:var(--text-main);border-radius:9px;cursor:pointer;display:grid;place-items:center;font-size:19px;padding:7px;min-width:42px;min-height:42px}
+.glyph-labels svg{position:absolute;right:1px;top:1px}
+.glyph-labels .chosen,.glyph-samples .chosen{color:var(--accent);border-color:var(--accent);background:var(--accent-soft)}
+.glyph-samples{max-height:210px;overflow:auto;margin:10px 0}
+.glyph-samples img{object-fit:contain;background:white;width:68px;height:68px;padding:5px;border-radius:6px}
+.glyph-samples span,.glyph-samples small{font-size:11px}
+.glyph-line{margin:9px 0}.glyph-line b{font-size:26px;color:var(--text-main)}.glyph-line span{flex:1}
+.glyph-write{display:grid;justify-items:center}
+.glyph-write canvas{background:linear-gradient(45deg,transparent 49.8%,#b6c9c2 50%,transparent 50.2%),linear-gradient(-45deg,transparent 49.8%,#b6c9c2 50%,transparent 50.2%),linear-gradient(90deg,transparent 49.8%,#abbdb3 50%,transparent 50.2%),linear-gradient(0deg,transparent 49.8%,#abbdb3 50%,transparent 50.2%),white;border:1px solid #aac5bd;cursor:crosshair;touch-action:none;width:min(240px,100%);height:auto}
+@media(max-width:730px){.glyph-manager{grid-template-columns:1fr}.glyph-manager>div{padding:12px}}
