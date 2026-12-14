@@ -24,6 +24,7 @@ import { pageSummary, previewOutput, renderRequest, requiresApproval, type Rende
 import type { ExperimentMaterial, GlyphBox, GlyphCompareItem, RenderPageData, StudioState } from '../types';
 
 interface Props {
+  visible: boolean;
   state: StudioState;
   activeMd: string;
   activeWorkspaceId?: string | null;
@@ -47,7 +48,7 @@ interface Rect {
 }
 
 export const RenderTab: React.FC<Props> = ({
-  state,
+  state, visible,
   activeMd,
   activeWorkspaceId,
   header,
@@ -75,20 +76,7 @@ export const RenderTab: React.FC<Props> = ({
   const [isDraft, setIsDraft] = useState(false);
   const [zoom, setZoom] = useState<number>(100);
   const [showSuspects, setShowSuspects] = useState<boolean>(true);
-  const [showMdSplit, setShowMdSplit] = useState<boolean>(false);
-  const [mdText, setMdText] = useState<string>('');
-  const [mdDirty, setMdDirty] = useState<boolean>(false);
-  const pendingApproval = requiresApproval(activeWorkspaceId, state.workflow_status)
-    || (mdDirty && Boolean(activeWorkspaceId || state.workflow_status));
-  const [mdBaseHash, setMdBaseHash] = useState<string>('');
-  const [mdConflict, setMdConflict] = useState<{ diskContent: string; diskHash: string } | null>(null);
-  const mdDirtyRef = useRef(false);
-  const mdLoadedPathRef = useRef('');
-  mdDirtyRef.current = mdDirty;
-  useEffect(() => {
-    onDirtyChange?.(mdDirty);
-  }, [mdDirty, onDirtyChange]);
-
+  const pendingApproval = requiresApproval(activeWorkspaceId, state.workflow_status);
   // 鼠标框选修字状态
   const frameRef = useRef<HTMLDivElement | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -146,6 +134,7 @@ export const RenderTab: React.FC<Props> = ({
 
   useEffect(() => { setPageNum(1); }, [activeMd]);
   useEffect(() => {
+    if(!visible)return;
     const navigate = (e: KeyboardEvent) => {
       if (!pageData || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.defaultPrevented ||
           (e.target as HTMLElement)?.closest?.('input,textarea,select,[contenteditable],dialog,[role="dialog"]') ||
@@ -155,7 +144,7 @@ export const RenderTab: React.FC<Props> = ({
     };
     window.addEventListener('keydown', navigate);
     return () => window.removeEventListener('keydown', navigate);
-  }, [pageData, showExport]);
+  }, [pageData, showExport, visible]);
 
   const pageRequest = useRef(0);
   const loadPage = async (dir: string, num: number) => {
@@ -180,89 +169,22 @@ export const RenderTab: React.FC<Props> = ({
   };
 
   useEffect(() => {
-    if (previewDir) loadPage(previewDir, pageNum);
+    if (visible && previewDir) loadPage(previewDir, pageNum);
     return () => { pageRequest.current++; };
-  }, [previewDir, pageNum, refreshToken]);
-
-  useEffect(() => {
-    if (!showMdSplit || !activeMd) return;
-    let cancelled = false;
-    const isSameFile = mdLoadedPathRef.current === activeMd;
-    bridge
-      .callTool('hwlab_app_read_md', { md_path: activeMd, workspace_id: activeWorkspaceId || undefined })
-      .then((res) => {
-        if (cancelled) return;
-        const diskHash = res.content_hash || '';
-        const diskText = res.content || '';
-        if (!isSameFile || !mdBaseHash) {
-          mdLoadedPathRef.current = activeMd;
-          setMdText(diskText);
-          setMdBaseHash(diskHash);
-          setMdDirty(false);
-          setMdConflict(null);
-        } else if (diskHash && diskHash !== mdBaseHash) {
-          if (!mdDirtyRef.current) {
-            setMdText(diskText);
-            setMdBaseHash(diskHash);
-            setMdConflict(null);
-            notify('检测到分屏稿件已被外部更新，已自动刷新', 'info');
-          } else {
-            setMdConflict({ diskContent: diskText, diskHash });
-          }
-        }
-      })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [showMdSplit, activeMd, syncTick]);
-
-  const saveSplitMd = async (force = false): Promise<boolean> => {
-    if (!activeMd || mdLoadedPathRef.current !== activeMd || !mdBaseHash) return false;
-    try {
-      const saved = await bridge.callTool('hwlab_app_save_md', {
-        workspace_id: activeWorkspaceId || undefined,
-        md_path: activeMd,
-        content: mdText,
-        expected_hash: force ? undefined : mdBaseHash || undefined,
-        force,
-      });
-      setMdBaseHash(saved.content_hash || '');
-      setMdDirty(false);
-      setMdConflict(null);
-      await onRefreshState();
-      return true;
-    } catch (e: any) {
-      const msg = e?.message || '分屏保存失败';
-      if (msg.includes('FILE_CONFLICT')) {
-        try {
-          const latest = await bridge.callTool('hwlab_app_read_md', { md_path: activeMd, workspace_id: activeWorkspaceId || undefined });
-          setMdConflict({ diskContent: latest.content || '', diskHash: latest.content_hash || '' });
-        } catch {
-          // ignore
-        }
-        notify('检测到后台已更新报告正文，已阻止静默覆盖，请在分屏顶部处理冲突', 'err');
-      } else {
-        notify(msg, 'err');
-      }
-      return false;
-    }
-  };
+  }, [previewDir, pageNum, refreshToken,visible]);
 
   const triggerRender = async (mode: RenderMode) => {
+    if(!state.doctor.glyphs.natural_unique_chars)return notify("请先录入个人笔迹","err");
     if (!activeMd) {
       notify('请先在「配置」页选择一份 Markdown 报告', 'err');
       return;
     }
-    if (mdConflict) {
-      notify('分屏正文存在未解决的文件冲突，请先处理后再渲染', 'err');
-      return;
-    }
     if (mode !== 'draft' && pendingApproval) {
-      notify('请先完成实验分析并在工作区定稿，或使用草稿预览。', 'info');
+      notify('请先完成实验分析并在印刷审阅中定稿，或使用草稿预览。', 'info');
       return;
     }
     setRenderMode(mode);
     try {
-      if (mdDirty && !(await saveSplitMd(false))) return;
       await flushHeader();
       const { tool, noGpu } = renderRequest(mode);
       const res = await bridge.callTool(tool, {
@@ -594,14 +516,6 @@ export const RenderTab: React.FC<Props> = ({
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <button
-            className={`btn sm ${showMdSplit ? 'primary' : ''}`}
-            onClick={() => setShowMdSplit((v) => !v)}
-            title="展开/收起左侧 Markdown 实时对照编辑"
-          >
-            <FileCode2 size={13} /> {showMdSplit ? '收起原文' : '分屏改稿'}
-          </button>
-
           <select
             className="select"
             style={{ width: 132, padding: '5px 8px', fontSize: 12 }}
@@ -640,7 +554,7 @@ export const RenderTab: React.FC<Props> = ({
             {renderMode === 'cpu' ? <Loader2 size={13} className="spin" /> : <Zap size={13} />}
             极速重排
           </button>
-          <button className="btn sm primary" disabled={rendering || repairing || pendingApproval} onClick={() => triggerRender('gpu')}>
+          <button hidden={!state.doctor.gpu.available} className="btn sm primary" disabled={rendering || repairing || pendingApproval} onClick={() => triggerRender('gpu')}>
             {renderMode === 'gpu' ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
             GPU 补字并渲染
           </button>
@@ -660,7 +574,7 @@ export const RenderTab: React.FC<Props> = ({
             disabled={!canExport}
             title={isDraft || pendingApproval ? '请先定稿并正式渲染' : rendering ? '渲染完成后可导出' : undefined}
           >
-            <span className="step-badge" style={{ width: 17, height: 17, fontSize: 10.5 }}>3</span>
+
             <Download size={13} /> 导出 PDF
           </button>
         </div>
@@ -671,7 +585,7 @@ export const RenderTab: React.FC<Props> = ({
         <div role="status" className="review-checks">
           {isDraft && <strong>当前为草稿预览，仅供检查排版和修字。 </strong>}
           {pendingApproval
-            ? '完成实验分析并在工作区确认定稿后，才能正式渲染和导出。'
+            ? '完成实验分析并在印刷审阅中确认定稿后，才能正式渲染和导出。'
             : '请点击「极速重排」或「GPU 补字并渲染」生成正式稿后导出。'}
         </div>
       )}
@@ -718,71 +632,6 @@ export const RenderTab: React.FC<Props> = ({
 
       {/* 主舞台：可选 MD 对比 + 仿真手写纸框选画布 */}
       <div className="render-stage">
-        {showMdSplit && (
-          <div className="render-md-pane">
-            <div style={{ padding: '8px 12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border)' }}>
-              <span style={{ fontSize: 12, fontWeight: 600 }}>实时改稿（带冲突锁保护）</span>
-              <button
-                className="btn sm"
-                disabled={!mdDirty}
-                onClick={async () => {
-                  const ok = await saveSplitMd(false);
-                  if (ok) notify('已保存并同步最新文件哈希', 'ok');
-                }}
-              >
-                <Save size={12} /> 保存
-              </button>
-            </div>
-            {mdConflict && (
-              <div
-                style={{
-                  padding: '7px 10px',
-                  background: 'var(--danger-soft)',
-                  borderBottom: '1px solid rgba(239,68,68,0.35)',
-                  fontSize: 11.5,
-                  color: 'var(--danger)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 6,
-                }}
-              >
-                <span>⚠️ 检测到磁盘文档已被后台更新，已拦截盲覆盖：</span>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <button
-                    className="btn sm primary"
-                    onClick={() => {
-                      setMdText(mdConflict.diskContent);
-                      setMdBaseHash(mdConflict.diskHash);
-                      setMdDirty(false);
-                      setMdConflict(null);
-                    }}
-                  >
-                    刷新最新磁盘稿
-                  </button>
-                  <button
-                    className="btn sm"
-                    onClick={async () => {
-                      const ok = await saveSplitMd(true);
-                      if (ok) notify('已强制使用当前分屏版本覆盖磁盘文件', 'info');
-                    }}
-                  >
-                    强制覆盖保存
-                  </button>
-                </div>
-              </div>
-            )}
-            <textarea
-              className="textarea"
-              style={{ flex: 1, border: 'none', borderRadius: 0 }}
-              value={mdText}
-              onChange={(e) => {
-                setMdText(e.target.value);
-                setMdDirty(true);
-              }}
-            />
-          </div>
-        )}
-
         <div className="paper-viewport">
           <div
             className="card"
@@ -829,7 +678,7 @@ export const RenderTab: React.FC<Props> = ({
               <ZoomIn size={14} />
             </button>
             <span style={{ fontSize: 11.5, color: 'var(--text-muted)', paddingLeft: 4 }}>
-              💡 在纸面上直接拖拽框选歪字，原地高 CFG 修补
+              {pageData?.is_attachment?'原始记录 · 只读':'拖动框选文字，即可修字'}
             </span>
           </div>
 
@@ -843,7 +692,7 @@ export const RenderTab: React.FC<Props> = ({
             <div className="card" style={{ padding: 32, textAlign: 'center', maxWidth: 420 }}>
               <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 8 }}>还没有渲染预览</div>
               <div style={{ color: 'var(--text-sub)', fontSize: 13, marginBottom: 16 }}>
-                {!activeMd ? '请先在配置页选择一份 Markdown 报告。'
+                {!activeMd ? '请先在侧栏选择一份 Markdown 报告。'
                   : '点击上方「草稿预览」即可翻页、查看回退字形和框选修字。'}
               </div>
             </div>
@@ -1104,7 +953,7 @@ export const RenderTab: React.FC<Props> = ({
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, fontWeight: 600 }}>
                     <Paperclip size={13} color="var(--accent)" />
-                    {pageSummary(pageData?.total_pages, recordPages)}
+                    {pageSummary(pageData?.body_pages ?? pageData?.total_pages, recordPages)}
                   </div>
                   {appendCandidates.length > 0 ? (
                     <ol style={{ margin: 0, paddingInlineStart: 20 }}>

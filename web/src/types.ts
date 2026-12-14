@@ -167,6 +167,8 @@ export interface FidelityEntry {
 }
 
 export interface RenderPageData {
+  body_pages?: number;
+  is_attachment?: boolean;
   preview_dir: string;
   page_num: number;
   total_pages: number;

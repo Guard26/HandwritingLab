@@ -2445,11 +2445,30 @@ def run_get_render_page(
     if not page_files:
         raise FileNotFoundError(f"预览目录中未找到 page_*.png: {pdir}")
 
-    total_pages = len(page_files)
-    pno = max(1, min(total_pages, int(page_num)))
-    img_path = page_files[pno - 1]
-
-    im = Image.open(img_path).convert("RGB")
+    body_pages = total_pages = len(page_files)
+    receipt = ws if ws is not None else _load_studio_session(profile)
+    # For a formal render, show the delivered bytes (including appended scans).
+    # Retain original canvas coordinates for hit testing on the body.
+    delivered = receipt.get("last_pdf")
+    if delivered and receipt.get("last_preview_dir") == str(pdir) and receipt.get("last_pdf_hash"):
+        import pymupdf
+        pdf = Path(delivered).resolve()
+        _resolve_workspace_for_path(profile, pdf, wid)
+        payload = pdf.read_bytes()
+        if sha256_bytes(payload) != receipt["last_pdf_hash"]:
+            raise ValueError("成品已改变，请重新生成预览")
+        with pymupdf.open(stream=payload, filetype="pdf") as document:
+            total_pages = len(document)
+            pno = max(1, min(total_pages, int(page_num)))
+            page = document[pno - 1]
+            scale = max(128, min(2048, max_width)) / max(page.rect)
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB)
+            im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            img_path = pdf
+    else:
+        pno = max(1, min(total_pages, int(page_num)))
+        img_path = page_files[pno - 1]
+        im = Image.open(img_path).convert("RGB")
     orig_w, orig_h = im.size
     if orig_w > max_width:
         nh = int(round(orig_h * (max_width / orig_w)))
@@ -2467,6 +2486,8 @@ def run_get_render_page(
         try:
             lb = json.loads(lb_path.read_text(encoding="utf-8"))
             pages_list = lb.get("pages", [])
+            if pno <= body_pages and lb.get("page_size"):
+                orig_w, orig_h = lb["page_size"]
             fallback_count = sum(box.get("src") == "fallback" for page in pages_list for box in page)
             if 0 <= pno - 1 < len(pages_list):
                 boxes = pages_list[pno - 1]
@@ -2479,6 +2500,8 @@ def run_get_render_page(
     return {
         "preview_dir": str(pdir),
         "page_num": pno,
+        "body_pages": body_pages,
+        "is_attachment": pno > body_pages,
         "total_pages": total_pages,
         "orig_size": [orig_w, orig_h],
         "scaled_size": [im_scaled.width, im_scaled.height],

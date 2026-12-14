@@ -88,6 +88,10 @@ def test_agent_end_to_end_and_reexport(tmp_path, synthetic_glyph_profile, capsys
     assert Path(result["pdf_path"]).stat().st_size < 20_000_000
     _assert_records(result["pdf_path"], n, sources)
     _assert_records(result["body_pdf_path"], n, [])
+    preview = service.run_get_render_page(str(Path(result["preview_paths"][0]).parent),
+                                          page_num=n+2, workspace_id=wid, profile_path=profile)
+    assert preview["is_attachment"] and not preview["boxes"]
+    assert preview["total_pages"] == n+2 and preview["body_pages"] == n
     for params in ({}, {"src_pdf": result["pdf_path"], "append_material_ids": ids},
                    {"src_pdf": result["body_pdf_path"]}):
         export = call("app_export", workspace_id=wid, **params)

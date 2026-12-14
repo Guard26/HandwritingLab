@@ -738,3 +738,51 @@ html, body, #root {
 .fh-request input{flex:1;min-width:0;color:#15272b;background:white}
 .fh-warn{color:#994006;background:#fff0d7}
 @media(hover:none){.fh-ask{opacity:1;right:-29px}}
+
+/* FreeHand workbench */
+.fh-shell{--accent:#126957;--accent-hover:#0c5749;--accent-soft:#e2f3eb;display:flex;flex-direction:column;height:100dvh;background:var(--bg-app);font-size:14px}
+.fh-shell [hidden]{display:none!important}
+.fh-bar,.fh-area,.fh-tabs,.fh-inline,.fh-dialog footer,.fh-drawer>header,.fh-brand,.fh-library,.fh-project-panel h3{display:flex;align-items:center;gap:8px}
+.fh-bar{padding:12px 18px;flex-wrap:wrap;background:var(--bg-surface-solid);border-bottom:1px solid var(--border)}
+.fh-brand{font-size:19px;letter-spacing:-.6px;font-weight:750;padding-right:14px;border-right:1px solid var(--border)}
+.fh-brand svg{color:var(--accent)}
+.fh-icon,.fh-tabs button,.fh-project,.fh-library{display:flex;align-items:center;gap:6px;border:0;background:transparent;color:var(--text-sub);cursor:pointer;font:inherit}
+.fh-project{font-weight:650;max-width:180px;color:var(--text-main);background:var(--bg-surface-solid)}
+.fh-icon{padding:8px;border-radius:7px}
+.fh-icon:hover,.fh-library:hover{background:var(--bg-subtle)}
+.fh-tabs{padding:4px;gap:3px;background:var(--bg-subtle);border-radius:10px;margin:0 auto}
+.fh-tabs button{padding:7px 14px;font-weight:600;font-size:13px;border-radius:7px}
+.fh-tabs button[aria-pressed=true]{color:var(--accent);background:var(--bg-surface-solid);box-shadow:0 1px 4px #1629281a}
+.fh-area,.fh-stage,.fh-hand,.fh-side,.fh-drawer{display:flex;flex:1;min-height:0;min-width:0;flex-direction:column}
+.fh-area{gap:0;align-items:stretch;flex-direction:row}
+.fh-side{flex:0 0 310px;border-right:1px solid var(--border);background:var(--bg-surface-solid)}
+.fh-project-panel{flex:1;min-height:0;overflow:auto}
+.fh-project-panel section{padding:18px 16px;border-bottom:1px solid var(--border)}
+.fh-project-panel h3{font:600 14px system-ui;margin:0 0 14px}
+.fh-project-panel small,.fh-library span{font-weight:400;color:var(--text-muted);margin-left:auto}
+.fh-project-panel details{font-size:13px;color:var(--text-sub);margin-top:12px}
+.fh-project-panel summary{cursor:pointer;padding:3px 0 8px}
+.fh-project-panel .dropzone{padding:10px;border-radius:11px;min-width:0;gap:10px}
+.fh-project-panel .dropzone>div:first-child{display:flex;flex-wrap:wrap;gap:8px}
+.fh-project-panel .mat-chip{display:flex;flex-wrap:wrap;padding:7px;border-radius:8px;gap:6px}
+.fh-project-panel .mat-chip span[title]{min-width:105px}
+.fh-project-panel .mat-chip select{width:auto;font-size:12px}
+.fh-project-panel .mat-chip label{font-size:11px}
+.fh-project-panel .input,.fh-project-panel .select{width:100%;min-width:0}
+.fh-library{border-top:1px solid var(--border);padding:18px;font-weight:600}
+.fh-shade{position:fixed;inset:0;display:grid;place-items:center;z-index:300;background:#12202d65}
+.fh-dialog,.fh-drawer{background:var(--bg-surface-solid);box-shadow:var(--shadow-float)}
+.fh-dialog{padding:24px;border-radius:16px;width:min(410px,94vw)}
+.fh-dialog h2{margin:0 0 18px;font-size:18px}
+.fh-dialog footer{margin-top:18px;justify-content:end}
+.fh-drawer{width:min(940px,96vw);height:100%;justify-self:end}
+.fh-drawer>header{justify-content:space-between;padding:12px 22px;border-bottom:1px solid var(--border)}
+.fh-shell .toast-wrap{z-index:500}
+.fh-shell .btn.primary{background:var(--accent);color:white;border:1px solid transparent;box-shadow:none}
+.fh-shell .btn.primary:hover{background:var(--accent-hover)}
+.fh-shell .btn:disabled{opacity:.5}
+.fh-shell .review-checks{max-height:120px;overflow:auto}
+[data-theme=dark] .fh-shell{--accent:#27886d;--accent-soft:#154438}
+[data-theme=dark] .fh-tabs button[aria-pressed=true]{color:#75d8bd}
+@media(max-width:960px){.fh-bar{gap:5px;padding:7px}.fh-tabs{order:5}.fh-side{flex-basis:270px}.fh-scroll{padding:12px}.fh-print{padding:34px 42px 34px 20px}}
+@media(max-width:700px){.fh-area{position:relative}.fh-side{position:absolute;inset:0 auto 0 0;z-index:15;width:min(310px,86vw);box-shadow:var(--shadow-float)}.fh-tools{flex-wrap:wrap;padding:8px}.fh-brand{font-size:16px}.fh-tabs button{padding:6px 9px}.fh-project{max-width:126px}}

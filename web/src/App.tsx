@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
+  PanelLeft, Plus, FolderOpen, FileText, X, AlertTriangle,
   BookCheck,
   Cpu,
   Download,
@@ -38,8 +38,8 @@ function headerQueue(revision: number) {
 }
 
 export const App: React.FC = () => {
-  const [tab, setTab] = useState<TabId>('prepare');
-  const [railExpanded, setRailExpanded] = useState<boolean>(false);
+  const [tab, setTab] = useState<TabId>('workspace');
+  const [railExpanded, setRailExpanded] = useState<boolean>(true);
   const [themeMode, setThemeMode] = useState<ThemeMode>('system');
   const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>('light');
   const [ready, setReady] = useState(false);
@@ -164,6 +164,38 @@ export const App: React.FC = () => {
       }
     });
   };
+  const [entry,setEntry]=useState<'new'|'open'|null>(null);
+  const [input,setInput]=useState('');
+  const [changing,setChanging]=useState(false);
+  const [drawer,setDrawer]=useState<'capture'|'settings'|null>(null);
+
+  const selectReport=async(path:string)=>{
+    try{
+      if(!path.trim())return;
+      await flushHeader();
+      if(state?.active_workspace_id) await bridge.callTool('hwlab_app_workspaces',{action:'bind_md',active_md:path,workspace_id:state.active_workspace_id});
+      selectedMarkdown.current=path;
+      setActiveMd(path);
+      await loadState();
+      setSyncTick(n=>n+1);
+    }catch(e:any){notify(e.message,'err')}
+  };
+  async function openProject(){
+    setChanging(true);
+    try{
+      await flushHeader();
+      const name=input.trim();
+      if(entry==='new'){
+        if(!name)return;
+        await bridge.callTool('hwlab_create_workspace',{name,activate:true});
+      }else{
+        const directory=name||(await bridge.callTool('hwlab_app_workspaces',{action:'choose_dir'})).directory;
+        if(!directory)return;
+        await bridge.callTool('hwlab_app_workspaces',{action:'open',directory});
+      }
+      setEntry(null);await loadState();setSyncTick(n=>n+1);
+    }catch(e:any){notify(e.message,'err')}finally{setChanging(false)}
+  }
   const stateRequest = useRef(0);
   const selectedMarkdown = useRef(activeMd);
   selectedMarkdown.current = activeMd;
@@ -308,10 +340,10 @@ export const App: React.FC = () => {
   };
 
   useEffect(() => {
-    if (tab === 'settings' && !coverage) {
+    if (drawer === 'settings' && !coverage) {
       loadCoverage();
     }
-  }, [tab]);
+  }, [drawer]);
 
   const cycleTheme = () => {
     const order: ThemeMode[] = ['system', 'light', 'dark'];
@@ -340,189 +372,31 @@ export const App: React.FC = () => {
   const missingPersonalModel = !doc.models.personal_ckpt_ready;
 
   return (
-    <div className="shell">
-      {/* 左侧轻盈导航栏 */}
-      <aside className={`rail ${railExpanded ? 'expanded' : ''}`}>
-        <div className="brand" onClick={() => setRailExpanded((v) => !v)} title="点击展开/收起导航标题">
-          <div className="brand-badge">
-            <PenLine size={18} />
-          </div>
-          {railExpanded && <span className="brand-title">FreeHand</span>}
+    <div className="fh-shell">
+      <header className="fh-bar">
+        <button className="fh-icon" title="折叠或展开侧栏" aria-expanded={railExpanded} onClick={()=>setRailExpanded(v=>!v)}><PanelLeft size={18}/></button>
+        <div className="fh-brand"><PenLine size={19}/>FreeHand</div>
+        <select className="fh-project" aria-label="切换实验" value={state.active_workspace_id||''} onChange={e=>handleSwitchWorkspace(e.target.value)}>
+          {!state.active_workspace_id&&<option value="">独立报告</option>}
+          {state.workspaces?.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}
+        </select>
+        <button className="btn ghost sm" onClick={()=>{setEntry('new');setInput('')}}><Plus size={15}/>新建实验</button>
+        <button className="btn ghost sm" onClick={()=>{setEntry('open');setInput('')}}><FolderOpen size={15}/>打开目录</button>
+        <div className="fh-tabs">
+          <button aria-pressed={tab==='workspace'} onClick={()=>changeTab('workspace')}><FileText size={15}/>印刷审阅</button>
+          <button aria-pressed={tab==='render'} onClick={()=>changeTab('render')}><PenLine size={15}/>手写预览</button>
         </div>
-
-        <button className={`nav-btn ${tab === 'prepare' ? 'active' : ''}`} onClick={() => changeTab('prepare')} title="1. 配置与材料">
-          <SlidersHorizontal size={18} />
-          {railExpanded && <span>配置</span>}
-        </button>
-
-        <button className={`nav-btn ${tab === 'workspace' ? 'active' : ''}`} onClick={() => changeTab('workspace')} title="2. 工作区审稿">
-          <FileEdit size={18} />
-          {railExpanded && <span>工作区</span>}
-        </button>
-
-        <button className={`nav-btn ${tab === 'render' ? 'active' : ''}`} onClick={() => changeTab('render')} title="3. 渲染与框选修字">
-          <Sparkles size={18} />
-          {railExpanded && <span>渲染导出</span>}
-        </button>
-
-        <button className={`nav-btn ${tab === 'capture' ? 'active' : ''}`} onClick={() => changeTab('capture')} title="在线压感手写采字板">
-          <PenTool size={18} />
-          {railExpanded && <span>在线采字</span>}
-        </button>
-
-        <div className="rail-spacer" />
-
-        <button className="nav-btn" onClick={cycleTheme} title="切换明暗外观（跟随系统 / 浅色 / 深色）">
-          {themeMode === 'system' ? <Monitor size={17} /> : resolvedTheme === 'dark' ? <Moon size={17} /> : <Sun size={17} />}
-          {railExpanded && <span>{themeMode === 'system' ? '跟随系统' : resolvedTheme === 'dark' ? '深色' : '浅色'}</span>}
-        </button>
-
-        <button className={`nav-btn ${tab === 'settings' ? 'active' : ''}`} onClick={() => changeTab('settings')} title="设置与字库体检">
-          <Settings size={18} />
-          {railExpanded && <span>设置</span>}
-        </button>
+        <button className="fh-icon" title="切换外观" onClick={cycleTheme}>{resolvedTheme==='dark'?<Moon size={16}/>:<Sun size={16}/>}</button>
+        <button className="fh-icon" title="高级设置" onClick={()=>setDrawer('settings')}><Settings size={17}/></button>
+      </header>
+      <div className="fh-area">
+      <aside className="fh-side" hidden={!railExpanded}>
+        <PrepareTab key={state.active_workspace_id || "standalone"} state={state} activeMd={activeMd}
+          setActiveMd={selectReport} header={header} setHeader={editHeader} onRefreshState={loadState} notify={notify}/>
+        <button className="fh-library" onClick={()=>setDrawer('capture')}><PenTool size={17}/>个人字库 <span>{doc.glyphs.natural_unique_chars} 字</span></button>
       </aside>
-
-      {/* 右侧主区域 */}
-      <div className="main">
-        {/* 顶部就绪状态胶囊 + 规则入口 + 纸张入口 */}
-        <header className="topbar">
-          <span className="pill ok" title="左右工作区 2.5s 实时自动同步">
-            <span className="dot pulse" />
-            {bridge.caps.mode === 'mcp_app' ? '插件已同步' : '本地画布已同步'}
-          </span>
-
-          <button
-            className={`pill ${!missingHandwriting && !missingPersonalModel ? 'ok' : 'warn'}`}
-            style={{ cursor: 'pointer' }}
-            onClick={() => changeTab('capture')}
-            title="点击打开在线压感手写采字板"
-          >
-            <span className="dot" />
-            笔迹 {doc.glyphs.natural_unique_chars}字 · {doc.models.personal_ckpt_ready ? `${doc.models.personal_ckpt_mb}MB` : '未微调'}
-          </button>
-
-          <span className={`pill ${state.textbooks.length > 0 ? 'ok' : 'warn'}`}>
-            <BookCheck size={13} />
-            实验书 {state.textbooks.length > 0 ? `${state.textbooks[0].chapter_count}章` : '未导入'}
-          </span>
-
-          <button
-            className="pill accent"
-            style={{ cursor: 'pointer' }}
-            onClick={() => setModalMode('papers')}
-            title="切换、预览或导入新学校报告纸模板"
-          >
-            <FileCheck2 size={13} />
-            纸张：{state.render_defaults.paper}
-          </button>
-
-          <button
-            className="pill"
-            style={{ cursor: 'pointer' }}
-            onClick={() => setModalMode('rules')}
-            title="查看或自定义实验报告规范与 AI 环境规则"
-          >
-            <ScrollText size={13} />
-            规则
-          </button>
-
-          <span
-            className={`pill ${doc.gpu.available ? 'accent' : doc.gpu.diagnostic_warning ? 'warn' : ''}`}
-            title={
-              doc.gpu.available
-                ? `后端: ${doc.gpu.backend?.toUpperCase() || 'GPU'} · 精度: ${doc.gpu.amp_dtype || 'auto'} · 自动批大小: ${doc.gpu.recommended_batch ?? '-'} · 步数: ${doc.gpu.recommended_steps ?? 12}`
-                : doc.gpu.diagnostic_warning || 'CPU 轻量化模式（已自动精简步数与变体上限）'
-            }
-          >
-            <Cpu size={13} />
-            {doc.gpu.available
-              ? `${(doc.gpu.name || 'GPU').replace('NVIDIA GeForce ', '').replace(' Laptop GPU', ' Laptop')}${doc.gpu.amp_dtype ? ` · ${doc.gpu.amp_dtype}` : ''}`
-              : doc.gpu.diagnostic_warning
-              ? 'CPU (需修复CUDA)'
-              : 'CPU 轻量模式'}
-          </span>
-
-          <div style={{ flex: 1 }} />
-          <button
-            className="btn sm ghost"
-            onClick={async () => {
-              await writes.current.tail;
-              await loadState(true);
-              setSyncTick((n) => n + 1);
-              setRefreshToken((n) => n + 1);
-            }}
-            title="手动立即刷新"
-          >
-            <RefreshCw size={13} />
-          </button>
-        </header>
-
-        {/* NVIDIA 显卡驱动/PyTorch 失配诊断条：防止有独显用户静默回退 CPU 龟速运行 */}
-        {doc.gpu.diagnostic_warning && (
-          <div
-            style={{
-              padding: '8px 14px',
-              background: 'var(--warn-soft)',
-              borderBottom: '1px solid rgba(245,158,11,0.32)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 10,
-              fontSize: 12.2,
-              color: 'var(--text)',
-            }}
-          >
-            <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-              <AlertTriangle size={14} color="var(--warn)" />
-              {doc.gpu.diagnostic_warning}
-            </span>
-            {doc.gpu.diagnostic_fix_cmd && (
-              <button
-                className="btn sm"
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(doc.gpu.diagnostic_fix_cmd || '');
-                    notify('已复制 CUDA 修复命令，请在终端粘贴执行', 'ok');
-                  } catch {
-                    notify(doc.gpu.diagnostic_fix_cmd || '', 'info');
-                  }
-                }}
-              >
-                复制一键修复命令
-              </button>
-            )}
-          </div>
-        )}
-
-        {/* 硬性手写数据缺失强提示横幅（只要没录字或没微调，全页面顶部强制可见并直达在线手写板！） */}
-        {(missingHandwriting || missingPersonalModel) && tab !== 'capture' && (
-          <div
-            style={{
-              padding: '9px 14px',
-              background: 'var(--danger-soft)',
-              borderBottom: '1px solid rgba(239,68,68,0.32)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 10,
-              fontSize: 12.5,
-              color: 'var(--danger)',
-              fontWeight: 500,
-            }}
-          >
-            <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-              <AlertTriangle size={15} />
-              {missingHandwriting
-                ? '硬性提示：你尚未录入任何手写字库数据！请先在内置画布直接书写采字后再渲染个人手写报告。'
-                : '硬性提示：已录入亲笔字但尚未微调个人笔迹模型（personal_ckpt 缺失），无法用 AI 生成你的专属手写汉字。'}
-            </span>
-            <button className="btn sm primary" onClick={() => changeTab('capture')}>
-              <PenTool size={13} /> 立即去手写录入 / 微调
-            </button>
-          </div>
-        )}
-
+      <main className="fh-stage">
+        {missingHandwriting && tab==='render'&&<div className="review-checks">尚未录入个人笔迹。请先在个人字库采字，再生成手写报告。 <button className="btn sm" onClick={()=>setDrawer('capture')}>开始采字</button></div>}
         {headerError && (
           <div role="alert" className="review-checks">
             表头未保存。{headerError}。请先复制修改，再刷新或切换项目。
@@ -533,25 +407,8 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {tab === 'prepare' && (
-          <PrepareTab key={state.active_workspace_id || "standalone"}
-            state={state}
-            activeMd={activeMd}
-            setActiveMd={setActiveMd}
-            header={header}
-            setHeader={editHeader}
-            waitForHeaderWrites={() => writes.current.tail}
-            extractedChapter={extractedChapter}
-            setExtractedChapter={setExtractedChapter}
-            onRefreshState={loadState}
-            onSwitchWorkspace={handleSwitchWorkspace}
-            onGoTab={(t) => setTab(t)}
-            notify={notify}
-          />
-        )}
-
         {tab === 'workspace' && (
-          <WorkspaceTab
+          <WorkspaceTab key={JSON.stringify([state.active_workspace_id,activeMd])}
             activeMd={activeMd}
             activeWorkspaceId={state.active_workspace_id}
             activeWorkspaceDir={state.active_workspace?.workspace_dir}
@@ -564,6 +421,7 @@ export const App: React.FC = () => {
             onRefreshState={loadState}
             onDirtyChange={handleEditorDirtyChange}
             onStep2ConfirmAndRender={() => {
+              if(missingHandwriting){setDrawer('capture');return;}
               setTab('render');
               setAutoGpuTrigger((n) => n + 1);
             }}
@@ -571,8 +429,8 @@ export const App: React.FC = () => {
           />
         )}
 
-        {tab === 'render' && (
-          <RenderTab
+        <div className="fh-hand" hidden={tab!=='render'}>
+          <RenderTab visible={tab==='render'&&!drawer&&!entry}
             key={JSON.stringify([state.active_workspace_id, activeMd])}
             state={state}
             activeMd={activeMd}
@@ -588,13 +446,25 @@ export const App: React.FC = () => {
             onDirtyChange={handleEditorDirtyChange}
             notify={notify}
           />
-        )}
-
-        {tab === 'capture' && (
+        </div>
+      </main>
+      </div>
+      {entry&&<div className="fh-shade" onClick={()=>!changing&&setEntry(null)}>
+        <form className="fh-dialog" role="dialog" aria-label="实验目录" onClick={e=>e.stopPropagation()} onSubmit={e=>{e.preventDefault();openProject()}}>
+          <h2>{entry==='new'?'新建实验':'打开目录'}</h2>
+          <input autoFocus className="input" aria-label={entry==='new'?'实验名称':'实验目录路径'} placeholder={entry==='new'?'输入实验名称':'输入完整路径，或留空浏览本机目录'} value={input} onChange={e=>setInput(e.target.value)}/>
+          <footer><button type="button" className="btn" disabled={changing} onClick={()=>setEntry(null)}>取消</button>
+          <button type="submit" className="btn primary" disabled={changing||(entry==='new'&&!input.trim())}>{entry==='new'?'创建并打开':input.trim()?'打开实验':'选择目录'}</button></footer>
+        </form>
+      </div>}
+      {drawer&&<div className="fh-shade" onClick={()=>setDrawer(null)}>
+        <aside className="fh-drawer" role="dialog" onClick={e=>e.stopPropagation()}>
+          <header><b>{drawer==='capture'?'个人字库':'高级设置'}</b><button className="fh-icon" title="关闭面板" onClick={()=>setDrawer(null)}><X size={18}/></button></header>
+        {drawer === 'capture' && (
           <HandwritingPadTab state={state} onRefreshState={loadState} notify={notify} />
         )}
 
-        {tab === 'settings' && (
+        {drawer === 'settings' && (
           <div className="page-scroll">
             <div className="card" style={{ marginBottom: 14 }}>
               <div className="card-header">
@@ -653,7 +523,7 @@ export const App: React.FC = () => {
                       )}
 
                       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                        <button className="btn sm primary" onClick={() => changeTab('capture')}>
+                        <button className="btn sm primary" onClick={() => setDrawer('capture')}>
                           <PenTool size={13} /> 打开在线手写采字板
                         </button>
                         <button
@@ -702,7 +572,8 @@ export const App: React.FC = () => {
             </div>
           </div>
         )}
-      </div>
+        </aside>
+      </div>}
 
       {/* 规则入口与纸张入口弹窗 */}
       <RulesPapersModal
