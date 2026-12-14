@@ -121,6 +121,8 @@ def _read_delim_token(s: str, pos: int) -> Tuple[str, int]:
         return "", pos
     if s[pos] == "\\":
         cmd, nxt = _read_command(s, pos)
+        if cmd == r"\|":
+            raise ValueError("暂不支持双竖线定界符")
         if cmd in ("\\{", "\\}", "\\|", "\\langle", "\\rangle"):
             return cmd[-1] if len(cmd) == 2 else ("<" if "l" in cmd else ">"), nxt
         return "", nxt
@@ -250,8 +252,13 @@ def parse_math_ast(expr: str, style="italic", depth=0) -> List[Dict[str, Any]]:
         elif ch in "_^":
             i += 1
             kind = "sub" if ch == "_" else "sup"
+            token = expr[i:].lstrip()
+            if len(token) > 1 and token[0] in "+-0123456789" and token[1].isdigit():
+                raise ValueError("多位或带符号角标须用花括号，如 10^{-3}")
             raw = group()
             if kind == "sup" and raw.strip() in ("\\circ", "°"):
+                if (nodes and nodes[-1].get("sup")) or expr[i:].lstrip().startswith(("_", "^")):
+                    raise ValueError("度号不能与重复上标或后置下标组合")
                 nodes.append(char("°"))
                 continue
             if not nodes:

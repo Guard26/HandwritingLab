@@ -236,9 +236,12 @@ def _normalize_math_tokens(text: str) -> str:
     def greek(match: re.Match) -> str:
         macro = match[0]
         char = LATEX_MACROS.get(macro, "")
-        return char if re.fullmatch(r"[Α-Ωα-ω]", char) else macro
+        return char if re.fullmatch(r"[Α-Ωα-ωϕϵϑϱϖϰ]", char) else macro
 
+    # Keep distinct glyphs while matching legacy names in numerical claims.
+    text = text.replace(r"\,", " ").replace(r"\mathrm{", r"\text{")
     text = re.sub(r"\\[A-Za-z]+", greek, text)
+    text = text.translate(str.maketrans("ϕϵϑϱϖϰ", "φεθρπκ"))
     text = re.sub(r"Δ[ \t]+(?=[Α-Ωα-ω])", "Δ", text)
     text = re.sub(r"_\{(\d+)\}", r"_\1", text)
     return re.sub(r"\^\s*(?:\{\s*\\circ\s*\}|\\circ(?![A-Za-z]))", "°", text)

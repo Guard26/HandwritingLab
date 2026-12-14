@@ -541,6 +541,8 @@ class HandwrittenReportEngine:
                 cur_em = base_em * fit_scale
                 w, asc, desc = self.measure_ast(ast, cur_em)
 
+            if w > avail - 24 or asc + desc + 34 > self.content_bottom - self.content_top:
+                raise ValueError("独立公式超出版心，请分行书写")
             total_h = asc + desc + 34
             self._ensure_space(total_h)
             baseline_y = self.cur_y + asc + 10
@@ -649,6 +651,8 @@ class HandwrittenReportEngine:
                     cx += adv * squeeze * random.uniform(0.96, 1.04)
                 else:
                     m_em = em * max(0.88, min(1.0, squeeze + 0.03))
+                    if cx + self.measure_ast(val, m_em)[0] >= self.page_w:
+                        raise ValueError("行内公式超出纸面，请改为分行公式")
                     cx = self.draw_ast(val, cx, local_base_y, m_em)
                     cx += em * 0.06 * squeeze
             self.cur_y += step_h

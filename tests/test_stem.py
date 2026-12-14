@@ -44,3 +44,12 @@ def test_stem_ink_and_symbols(synthetic_glyph_profile):
         assert engine.cur_boxes[before:]
         assert np.count_nonzero(engine.cur_page[int(y-a):int(y+d),190:int(end)] < 150) > 20
         engine.cur_y = y+d+35
+
+
+def test_science_claims_match_legacy_names():
+    from hwlab.experiment.report_builder import _parse_report_claims
+    claims = _parse_report_claims(r"$\phi=999,\epsilon=3,v=3.0\,\mathrm{s}$")
+    assert claims["φ"][0]["value"] == 999 and claims["ε"][0]["value"] == 3
+    assert claims["v"][0]["unit"] == "s"
+    for expr in (r"x^2^\circ", r"\left\|x\right\|"):
+        assert math_diagnostics("$"+expr+"$")
