@@ -239,7 +239,16 @@ def _normalize_math_tokens(text: str) -> str:
         return char if re.fullmatch(r"[Α-Ωα-ωϕϵϑϱϖϰ]", char) else macro
 
     # Keep distinct glyphs while matching legacy names in numerical claims.
-    text = text.replace(r"\,", " ").replace(r"\mathrm{", r"\text{")
+    text = text.replace(r"\,", " ")
+    unit = r"\\(?:mathrm|text)\s*\{([^{}]+)\}(?:\s*\^\s*(?:\{([-+]?\d+)\}|(\d)))?"
+
+    def join_units(match):
+        factors = []
+        for label, power, digit in re.findall(unit, match[0]):
+            factors.append(label.strip() + ("^" + (power or digit) if power or digit else ""))
+        return r"\text{" + "*".join(factors) + "}"
+
+    text = re.sub(r"(?:" + unit + r"(?:[ \t]*(?=\\(?:mathrm|text))|))+", join_units, text)
     text = re.sub(r"\\[A-Za-z]+", greek, text)
     text = text.translate(str.maketrans("ϕϵϑϱϖϰ", "φεθρπκ"))
     text = re.sub(r"Δ[ \t]+(?=[Α-Ωα-ω])", "Δ", text)
@@ -334,7 +343,7 @@ def _units_consistent(claimed_unit: str, expected_unit: str) -> bool:
         return claimed_unit.strip().lower() == expected_unit.strip().lower()
     if {claimed_unit, expected_unit} & {"°", "deg", "度"}:
         return {claimed_unit, expected_unit} <= {"°", "deg", "度"}
-    return dimensions_compatible(u1.dims, u2.dims)
+    return dimensions_compatible(u1.dims, u2.dims) and math.isclose(u1.scale_to_si, u2.scale_to_si)
 
 
 # ===================== 渲染前铁面一致性审计闸门 =====================
