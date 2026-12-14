@@ -156,6 +156,7 @@ export interface StudioState {
 }
 
 export interface GlyphBox {
+  sample_id?:string; sha256?:string;
   ch: string;
   x: number;
   y: number;
@@ -190,6 +191,7 @@ export interface RenderPageData {
 }
 
 export interface GlyphCompareItem {
+  sample_id?:string; source?:string;
   char: string;
   variant: number;
   total_variants: number;

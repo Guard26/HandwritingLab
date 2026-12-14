@@ -255,12 +255,14 @@ export const RenderTab: React.FC<Props> = ({
       return;
     }
     setSelectedBoxes(boxes);
+    const samples: {id?:string;sha256?:string}[]=[];
     const uniqueTokens: string[] = [];
     const seen = new Set<string>();
     for (const b of boxes) {
       const tok = b.v > 0 ? `${b.ch}:${b.v}` : b.ch;
-      if (!seen.has(tok)) {
-        seen.add(tok);
+      if (!seen.has(b.sample_id||tok)) {
+        seen.add(b.sample_id||tok);
+        samples.push({id:b.sample_id,sha256:b.sha256});
         uniqueTokens.push(tok);
       }
     }
@@ -272,7 +274,7 @@ export const RenderTab: React.FC<Props> = ({
     setLoadingCompare(true);
     try {
       const res = await bridge.callTool<{ items: GlyphCompareItem[] }>('hwlab_app_glyph_compare', {
-        items: uniqueTokens,
+        items: uniqueTokens, samples,
       });
       if (request !== compareRequest.current) return;
       setCompareItems(res.items || []);
@@ -345,7 +347,7 @@ export const RenderTab: React.FC<Props> = ({
     }
   };
 
-  const selectedItems = compareItems.filter(it => checkedKeys[`${it.char}:${it.variant}`] !== false);
+  const selectedItems = compareItems.filter(it => checkedKeys[it.sample_id||`${it.char}:${it.variant}`] !== false);
   const activeTokens = selectedItems.map(it => `${it.char}:${it.variant}`);
   const selectedChars = Array.from(new Set(selectedItems.map(it => it.char))).join('');
   const repairTokens = activeTokens.filter(token => /^[\u3400-\u4dbf\u4e00-\u9fff]/u.test(token));
@@ -798,7 +800,7 @@ export const RenderTab: React.FC<Props> = ({
           ) : (
             <div className="glyph-compare-grid">
               {compareItems.map((it) => {
-                const key = `${it.char}:${it.variant}`;
+                const key = it.sample_id||`${it.char}:${it.variant}`;
                 const checked = checkedKeys[key] !== false;
                 return (
                   <div

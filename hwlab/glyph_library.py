@@ -100,6 +100,8 @@ class Library:
         entries = [(item, False) for item in natural]
         if include_ai and not compound:
             entries += [(item, True) for item in self.ai.get(text, [])]
+        if pinned and not include_unknown and source_of(pinned) == "unknown":
+            raise ValueError(f"锁定字形 {text} 的来源待核实，未导出其他候选")
         for item, ai in entries:
             source = source_of(item, ai)
             if (source == "unknown" and not include_unknown) or (source == "ai" and not include_ai):

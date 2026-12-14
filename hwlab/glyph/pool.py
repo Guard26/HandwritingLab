@@ -137,21 +137,8 @@ class GlyphPool:
         self._candidates_cache.clear()
 
     def _resolve_asset(self, raw_file: str, base_dir: Path) -> Path:
-        p = Path(raw_file)
-        import os
-        if p.exists() and (not os.getenv("HWLAB_HOME") or p.is_relative_to(base_dir)):
-            return p
-        rel = base_dir / raw_file
-        if not p.is_absolute() and rel.exists():
-            return rel
-        # 迁移兼容：直接按文件名在对应目录下找
-        by_name = base_dir / p.name
-        if by_name.exists():
-            return by_name
-        sub_cmp = base_dir / "compounds" / p.name
-        if sub_cmp.exists():
-            return sub_cmp
-        raise FileNotFoundError(f"找不到字形图像文件: {raw_file} (基目录: {base_dir})")
+        from hwlab.glyph_library import asset_path
+        return asset_path(base_dir, raw_file)
 
     def _load_gray(self, path: Path) -> np.ndarray:
         key = str(path)

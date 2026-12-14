@@ -527,6 +527,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "samples": {"type": "array", "items": {"type": "object"}},
                 "items": {"type": "array", "items": {"type": "string"}},
                 "profile": {"type": "string"},
             },
@@ -1073,7 +1074,7 @@ def _execute_tool(
             profile_path=a.get("profile"),
         )
     if name == "hwlab_app_glyph_compare":
-        return run_get_glyph_compare(items=list(a.get("items", [])), profile_path=a.get("profile"))
+        return run_get_glyph_compare(items=list(a.get("items", [])), profile_path=a.get("profile"), samples=a.get("samples"))
     if name == "hwlab_app_read_md":
         return run_read_markdown(str(a["md_path"]), profile_path=a.get("profile"), workspace_id=a.get("workspace_id"))
     if name == "hwlab_app_save_md":

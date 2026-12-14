@@ -83,3 +83,18 @@ def test_opt_in_and_broken_locks(tmp_path, synthetic_glyph_profile):
         z.writestr("manifest.json", json.dumps(data))
     with pytest.raises(ValueError):
         gl.read(tmp_path/"bad.zip", "入")
+
+def test_specific_lock_survives_patch_and_old_box(synthetic_glyph_profile):
+    from hwlab.service import run_patch_chars
+    cfg, lib = synthetic_library(synthetic_glyph_profile)
+    first, last = [r for r, _, _ in lib.records("入")]
+    patch = cfg.paths.dataset_dir / "patch_chars.json"
+    patch.write_text(json.dumps({"chars":["入"],"locks":{"入":first["id"]}}))
+    run_patch_chars("人", profile_path=synthetic_glyph_profile)
+    pool = GlyphPool(cfg.paths, cfg.model)
+    pool.get_glyph("入",48)
+    assert pool.last_glyph_meta["sample_id"] == first["id"]
+    item = run_get_glyph_compare(["入"],synthetic_glyph_profile,[last])["items"][0]
+    assert item["sample_id"] == last["id"]
+    with pytest.raises(ValueError, match="旧样本"):
+        run_get_glyph_compare(["入"],synthetic_glyph_profile,[dict(last,sha256="0"*64)])

@@ -2266,9 +2266,14 @@ def run_patch_chars(chars: str, locked: bool = True, profile_path=None):
         raise ValueError("请先选择要补写的可打印字符")
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock(path):
-        current = _patch_characters(read_json_safe(path, {}).get("chars") or [])
+        prefs = read_json_safe(path, {})
+        current = _patch_characters(prefs.get("chars") or [])
         result = list(dict.fromkeys(current + selected)) if locked else [c for c in current if c not in selected]
-        atomic_write_json(path, {"chars": result})
+        prefs["chars"] = result
+        if not locked:
+            for label in selected:
+                prefs.get("locks", {}).pop(label, None)
+        atomic_write_json(path, prefs)
     return {"chars": result}
 
 
@@ -2353,6 +2358,18 @@ def run_save_handwriting_char(
     profile.paths.chars_128_dir.mkdir(parents=True, exist_ok=True)
     profile.paths.chars_natural_dir.mkdir(parents=True, exist_ok=True)
 
+    with file_lock(profile.paths.natural_index_path):
+        return _append_sample(profile, ch, crop, gw, gh)
+
+
+def _append_sample(profile, ch, crop, gw, gh):
+    from uuid import uuid4
+
+    identity = str(uuid4())
+    def save_new(image, dst):
+        with dst.open("xb") as stream:
+            image.save(stream, "PNG")
+
     # 读/初始化 natural_index.json
     nat_p = profile.paths.natural_index_path
     if nat_p.exists():
@@ -2368,14 +2385,18 @@ def run_save_handwriting_char(
         v_num = len(existing_list) + 1
         safe = "".join(c if c.isalnum() else f"_{ord(c):X}_" for c in ch)[:32]
         fname = f"CMP_{safe}_v{v_num}.png"
-        Image.fromarray(crop).save(comp_dir / fname)
+        if (comp_dir / fname).exists():
+            fname = f"CMP_{identity}.png"
+        save_new(Image.fromarray(crop), comp_dir / fname)
         existing_list.append({"file": f"compounds/{fname}", "w": int(gw), "h": int(gh)})
     else:
         code_hex = f"U{ord(ch):04X}"
         existing_list = nat.setdefault("chars", {}).setdefault(ch, [])
         v_num = len(existing_list) + 1
         fname = f"{code_hex}_v{v_num}.png"
-        Image.fromarray(crop).save(profile.paths.chars_natural_dir / fname)
+        if any((d / fname).exists() for d in (profile.paths.chars_natural_dir, profile.paths.chars_96_dir, profile.paths.chars_128_dir)):
+            fname = f"{code_hex}_{identity}.png"
+        save_new(Image.fromarray(crop), profile.paths.chars_natural_dir / fname)
         existing_list.append({"file": fname, "w": int(gw), "h": int(gh)})
 
         # 同步生成居中留白的 96x96 与 128x128 供 FontDiffuser 微调与风格参考直接使用
@@ -2386,12 +2407,13 @@ def run_save_handwriting_char(
             nw, nh = max(1, int(round(gw * scale))), max(1, int(round(gh * scale)))
             rs = Image.fromarray(crop).resize((nw, nh), Image.Resampling.LANCZOS)
             canvas.paste(rs, ((sz - nw) // 2, (sz - nh) // 2))
-            canvas.save(dst_dir / fname)
+            save_new(canvas, dst_dir / fname)
 
-    nat_p.write_text(json.dumps(nat, ensure_ascii=False, indent=2), encoding="utf-8")
+    existing_list[-1].update(id=identity, source="pen")
+    atomic_write_json(nat_p, nat)
     return {
         "char": ch,
-        "variant": v_num,
+        "variant": v_num, "id": identity,
         "total_natural_chars": len(nat.get("chars", {})),
         "total_compounds": len(nat.get("compounds", {})),
     }
@@ -2553,6 +2575,7 @@ def run_get_render_page(
 def run_get_glyph_compare(
     items: Sequence[str],
     profile_path: Optional[str] = None,
+    samples=None,
 ) -> Dict[str, Any]:
     """为框选批注气泡生成多个字的「标准宋体 vs 当前 AI 手写」轻量 PNG base64 对比。"""
     profile = ProfileConfig.load(profile_path)
@@ -2565,7 +2588,7 @@ def run_get_glyph_compare(
         im.save(buf, format="PNG", optimize=True)
         return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
-    for ch, v_req in targets[:24]:
+    for pos, (ch, v_req) in enumerate(targets[:24]):
         ref_im = render_content_char(ch, size=96, variant_seed=None).convert("RGB")
         ai_list = pool.ai_cache.get(ch, [])
         v_eff = v_req if v_req >= 1 else 1
@@ -2574,11 +2597,25 @@ def run_get_glyph_compare(
         choices = pool._build_candidates(ch)
         identity = digest = None
         is_ai = False
-        if choices:
+        expected = samples[pos] if samples and pos < len(samples) else {}
+        if expected.get("id"):
+            from hwlab.glyph_library import Library
+            lib = Library(profile.paths.dataset_dir, profile.paths.glyph_cache_dir)
+            label = ch if ch in lib.chars else pool.CHAR_ALIAS.get(ch, ch)
+            found = next(((row, data) for row, data, _ in lib.records(label, include_ai=True, include_unknown=True)
+                          if row["id"] == expected["id"] and row["sha256"] == expected.get("sha256")), None)
+            if not found:
+                raise ValueError(f"{ch} 的旧样本已变化，请重新预览后再修字")
+            row, data = found
+            identity, digest, is_ai = row["id"], row["sha256"], row["source"] == "ai"
+            import numpy as np
+            gray = np.asarray(Image.open(io.BytesIO(data)).convert("L"))
+        elif choices:
             generated = [pair for pair in choices if pair[1]]
             p, is_ai = generated[min(v_req, len(generated))-1] if v_req and generated else choices[0]
             identity, digest = pool.glyph_key(ch, p, is_ai)
             gray = pool._load_gray(p)
+        if identity:
             if is_ai:
                 fid = compute_skeleton_fidelity(gray, ch)
             gen_im = Image.fromarray(gray).convert("RGB")
@@ -2591,7 +2628,7 @@ def run_get_glyph_compare(
                 "char": ch,
                 "variant": v_eff if is_ai else 0,
                 "sample_id": identity, "sha256": digest,
-                "source": "ai" if is_ai else "natural" if choices else "fallback",
+                "source": "ai" if is_ai else "natural" if identity else "fallback",
                 "total_variants": len(ai_list),
                 "ref_data_url": _to_b64_png(ref_im),
                 "gen_data_url": gen_b64,
