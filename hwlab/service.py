@@ -2546,6 +2546,19 @@ def run_read_markdown(md_path: str, profile_path: Optional[str] = None, workspac
         raise FileNotFoundError(f"未找到 Markdown 文件: {p}")
     text = p.read_text(encoding="utf-8-sig")
     st_md = p.stat()
+    image_dir = next((d for d in (p.parent / "figures", p.parent / "output") if d.is_dir()), None)
+    review_blocks = []
+    for block in parse_markdown(text, md_dir=p.parent, images_dir=image_dir):
+        row = {"line": block.line, "kind": block.kind, "text": block.text,
+               "prefix": block.prefix, "level": block.level}
+        if block.image_path:
+            try:
+                image = _assert_safe_path(block.image_path, profile, allowed_exts=_SAFE_IMG_EXTS)
+                _resolve_workspace_for_path(profile, image, wid)
+                row.update(path=str(image), version=str(image.stat().st_mtime_ns))
+            except (ValueError, OSError):
+                row["warning"] = "图表不可用或不属于当前项目"
+        review_blocks.append(row)
     figs: List[Dict[str, Any]] = []
     seen_fig: set[str] = set()
     for base in (p.parent / "figures", p.parent / "output", p.parent.parent / "figures"):
@@ -2571,6 +2584,7 @@ def run_read_markdown(md_path: str, profile_path: Optional[str] = None, workspac
         "name": p.name,
         "content": text,
         "math_warnings": math_diagnostics(text),
+        "blocks": review_blocks,
         "content_hash": sha256_text(text),
         "mtime": int(st_md.st_mtime),
         "mtime_ns": int(st_md.st_mtime_ns),

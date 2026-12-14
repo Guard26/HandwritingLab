@@ -205,7 +205,20 @@ export interface MarkdownFigureItem {
   version?: string;
 }
 
+export interface ReviewBlock {
+  line: number;
+  kind: string;
+  text: string;
+  level: number;
+  prefix: string;
+  path?: string;
+  version?: string;
+  warning?: string;
+}
+
 export interface MarkdownDocData {
+  blocks: ReviewBlock[];
+  math_warnings: {line:number; message:string}[];
   path: string;
   name: string;
   content: string;

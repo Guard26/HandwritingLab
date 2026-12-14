@@ -713,3 +713,28 @@ html, body, #root {
   font-weight: 700;
 }
 
+
+.fh-review,.fh-empty {flex:1;display:flex;flex-direction:column;min-height:0;min-width:0}
+.fh-empty {align-items:center;justify-content:center;color:var(--text-sub);text-align:center;padding:24px}
+.fh-empty h2{font-size:19px;color:var(--text-main);margin:14px 0 6px}
+.fh-tools {display:flex;align-items:center;gap:12px;padding:12px 22px;border-bottom:1px solid var(--border);font-size:12px;color:var(--text-sub);background:var(--bg-surface-solid)}
+.fh-tools strong {color:var(--text-main);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.fh-scroll {overflow:auto;flex:1;padding:24px;scrollbar-gutter:stable}
+.fh-print {max-width:810px;margin:auto;min-height:960px;background:white;color:#232e32;box-shadow:0 2px 14px #182d3612;border:1px solid #dce2e4;padding:clamp(30px,6vw,82px);font:16px/1.9 Georgia,"SimSun",serif;overflow-wrap:anywhere}
+.fh-print header {font:13px system-ui;letter-spacing:.03em;color:#53646f;padding-bottom:16px;margin-bottom:24px;border-bottom:1px solid #cdd5d8}
+.fh-print header:empty {display:none}
+.fh-block {position:relative;padding:4px 0}
+.fh-block h1,.fh-block h2,.fh-block h3,.fh-block h4 {color:#15272b;line-height:1.5;font-family:system-ui;margin:1em 0 .3em}
+.fh-block h1 {font-size:25px;text-align:center;margin-top:0}
+.fh-block h2 {font-size:20px}
+.fh-block h3 {font-size:17px}
+.fh-block .katex {font-size:1.1em}
+.fh-block .katex-display {overflow:auto;padding:5px;margin:8px 0}
+.fh-block img {width:100%;object-fit:contain}
+.fh-block figure {margin:12px auto;text-align:center;font-size:14px}
+.fh-ask {position:absolute;right:-39px;top:4px;border:0;background:#e8f4ef;color:#146951;border-radius:6px;display:flex;align-items:center;cursor:pointer;padding:4px;opacity:0;font:12px system-ui}
+.fh-block:hover .fh-ask,.fh-ask:focus-visible{opacity:1}
+.fh-request{display:flex;gap:8px;padding:8px;background:#e8f4ef;font:13px system-ui}
+.fh-request input{flex:1;min-width:0;color:#15272b;background:white}
+.fh-warn{color:#994006;background:#fff0d7}
+@media(hover:none){.fh-ask{opacity:1;right:-29px}}

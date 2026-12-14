@@ -4,7 +4,15 @@ import react from '@vitejs/plugin-react';
 import { viteSingleFile } from 'vite-plugin-singlefile';
 
 export default defineConfig({
-  plugins: [react(), viteSingleFile()],
+  plugins: [react(), {
+    name: 'offline-math-fonts',
+    enforce: 'pre',
+    transform(code, id) {
+      if (id.endsWith('/katex/dist/katex.min.css')) {
+        return code.replace(/,url\(fonts\/[^}]+(?=\})/g, '');
+      }
+    },
+  }, viteSingleFile()],
   build: {
     target: 'es2022',
     outDir: path.resolve(__dirname, '../hwlab/ui'),

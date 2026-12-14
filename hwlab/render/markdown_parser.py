@@ -23,6 +23,7 @@ class DocBlock:
     indent: float = 2.0  # 首行缩进 (EM 单位)
     prefix: str = ""     # 列表前缀（如 "• " / "- " / "1. "）
     image_path: Optional[Path] = None
+    line: int = 0
     extra: Dict[str, object] = field(default_factory=dict)
 
 
@@ -118,6 +119,7 @@ def parse_markdown(
     n = len(lines)
 
     while i < n:
+        source_line = i + 1
         raw_line = lines[i]
         stripped = raw_line.strip()
 
@@ -134,7 +136,7 @@ def parse_markdown(
 
         # 水平分隔线 --- -> 段落轻量呼吸间距
         if re.match(r"^[-*_]{3,}$", stripped):
-            blocks.append(DocBlock(kind="spacer", extra={"height": 18}))
+            blocks.append(DocBlock(line=source_line, kind="spacer", extra={"height": 18}))
             i += 1
             continue
 
@@ -153,7 +155,7 @@ def parse_markdown(
                     for img_p in imgs:
                         is_table = img_p.stem.startswith("表")
                         blocks.append(
-                            DocBlock(
+                            DocBlock(line=source_line,
                                 kind="image",
                                 text=img_p.stem,
                                 image_path=img_p,
@@ -169,7 +171,7 @@ def parse_markdown(
             # 普通引用块按缩进段落输出
             for ql in quote_lines:
                 if ql:
-                    blocks.append(DocBlock(kind="paragraph", text=_strip_inline_markdown(ql), indent=1.5))
+                    blocks.append(DocBlock(line=source_line, kind="paragraph", text=_strip_inline_markdown(ql), indent=1.5))
             continue
 
         # 块级数学公式 `$$...$$`（兼容列表内带前导空格的缩进公式）
@@ -177,7 +179,7 @@ def parse_markdown(
             if stripped.endswith("$$") and len(stripped) > 4:
                 expr = stripped[2:-2].strip()
                 if expr:
-                    blocks.append(DocBlock(kind="math", text=expr))
+                    blocks.append(DocBlock(line=source_line, kind="math", text=expr))
                 i += 1
                 continue
             # 多行 $$ ... $$
@@ -195,7 +197,7 @@ def parse_markdown(
                 i += 1
             expr = " ".join(x for x in math_lines if x).strip()
             if expr:
-                blocks.append(DocBlock(kind="math", text=expr))
+                blocks.append(DocBlock(line=source_line, kind="math", text=expr))
             continue
 
         # 标准 Markdown 图片行 `![alt](path)`
@@ -216,7 +218,7 @@ def parse_markdown(
                 if img_p is not None and img_p not in used_images:
                     used_images.add(img_p)
                     blocks.append(
-                        DocBlock(
+                        DocBlock(line=source_line,
                             kind="image",
                             text=alt or img_p.stem,
                             image_path=img_p,
@@ -237,7 +239,7 @@ def parse_markdown(
                 continue
             # 若存在 ## 作为主标题，将其映射为视觉一级标题，### 为二级，#### 为三级
             eff_lvl = max(1, lvl - 1) if (skip_draft_notes and has_h2 and any(k in md_text[:200] for k in ("手抄", "补写稿"))) else lvl
-            blocks.append(DocBlock(kind="heading", text=title_txt, level=eff_lvl))
+            blocks.append(DocBlock(line=source_line, kind="heading", text=title_txt, level=eff_lvl))
             i += 1
             continue
 
@@ -247,9 +249,9 @@ def parse_markdown(
             lead_spaces = len(ul_m.group(1).expandtabs(2))
             body = _strip_inline_markdown(ul_m.group(2))
             if lead_spaces >= 2:
-                blocks.append(DocBlock(kind="paragraph", text=body, indent=1.6, prefix="- "))
+                blocks.append(DocBlock(line=source_line, kind="paragraph", text=body, indent=1.6, prefix="- "))
             else:
-                blocks.append(DocBlock(kind="paragraph", text=body, indent=0.6, prefix="· "))
+                blocks.append(DocBlock(line=source_line, kind="paragraph", text=body, indent=0.6, prefix="· "))
             i += 1
             continue
 
@@ -260,7 +262,7 @@ def parse_markdown(
             num_prefix = ol_m.group(2) + " "
             body = _strip_inline_markdown(ol_m.group(3))
             ind = 1.6 if lead_spaces >= 2 else 0.8
-            blocks.append(DocBlock(kind="paragraph", text=body, indent=ind, prefix=num_prefix))
+            blocks.append(DocBlock(line=source_line, kind="paragraph", text=body, indent=ind, prefix=num_prefix))
             i += 1
             continue
 
@@ -268,9 +270,9 @@ def parse_markdown(
         lead_spaces = len(raw_line) - len(raw_line.lstrip(" \t"))
         body = _strip_inline_markdown(stripped)
         if lead_spaces >= 2:
-            blocks.append(DocBlock(kind="paragraph", text=body, indent=1.8))
+            blocks.append(DocBlock(line=source_line, kind="paragraph", text=body, indent=1.8))
         else:
-            blocks.append(DocBlock(kind="paragraph", text=body, indent=2.0))
+            blocks.append(DocBlock(line=source_line, kind="paragraph", text=body, indent=2.0))
         i += 1
 
     return blocks
