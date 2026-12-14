@@ -34,5 +34,9 @@
   {
     "tex": "v=3.0\\,\\mathrm{m}\\,\\mathrm{s}^{-1}",
     "symbols": "vms1"
+  },
+  {
+    "tex": "d\\gg\\lambda,\\; r\\ll R,\\; U_{\\text{阈值}}\\simeq 1.82\\,\\mathrm{V}",
+    "symbols": "d≫λr≪RU阈值≃182V"
   }
 ]

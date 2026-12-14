@@ -1,5 +1,5 @@
-import React, {useEffect, useState} from 'react';
-import {ArrowUpRight, Check, FileText, RefreshCw} from 'lucide-react';
+import React, {useEffect, useRef, useState} from 'react';
+import {AlertCircle, ArrowUpRight, Check, Crosshair, FileText, RefreshCw} from 'lucide-react';
 import katex from 'katex';
 import 'katex/dist/katex.min.css';
 import {bridge} from '../bridge';
@@ -24,9 +24,10 @@ interface Props {
 }
 
 function formula(tex:string, displayMode:boolean) {
-  // Legacy reports may contain a literal percentage inside a formula.
+  // Legacy reports may contain a literal percentage or Chinese \text{...} inside a formula.
   return katex.renderToString(tex.replace(/(?<!\\)%/g, '\\%'), {
-    displayMode, trust:false, throwOnError:true, maxSize:20, maxExpand:500, strict:'error',
+    displayMode, trust:false, throwOnError:true, maxSize:20, maxExpand:500,
+    strict:(code:string)=>code==='unicodeTextInMathMode'?'ignore':'error',
   });
 }
 
@@ -58,6 +59,8 @@ export function WorkspaceTab({onBusy,disabled,activeMd, activeWorkspaceId:wid,ac
  const [refresh,reload]=useState(0);
  const [selected,select]=useState(-1);
  const [request,ask]=useState('');
+ const [hitLine,setHitLine]=useState<number|null>(null);
+ const scrollRef=useRef<HTMLDivElement>(null);
  useEffect(()=>{
    let live=true;
    if(activeMd) bridge.callTool<MarkdownDocData>('hwlab_app_read_md',{md_path:activeMd,workspace_id:wid||undefined})
@@ -100,6 +103,36 @@ export function WorkspaceTab({onBusy,disabled,activeMd, activeWorkspaceId:wid,ac
      select(-1);ask('');
    }catch(e:any){notify(e.message,'err')}
  }
+ function locateLine(line:number){
+   const root=scrollRef.current;
+   if(!root)return;
+   const nodes=Array.from(root.querySelectorAll<HTMLElement>('.fh-block[data-line]'));
+   const target=nodes.find(el=>Number(el.dataset.line)===line)
+     || nodes.reduce<HTMLElement|null>((best,el)=>{
+       const cur=Number(el.dataset.line);
+       if(!best)return el;
+       return Math.abs(cur-line)<Math.abs(Number(best.dataset.line)-line)?el:best;
+     },null);
+   if(target){
+     target.scrollIntoView({behavior:'smooth',block:'center'});
+     const targetLine=Number(target.dataset.line);
+     setHitLine(targetLine);
+     window.setTimeout(()=>setHitLine(prev=>prev===targetLine?null:prev),1800);
+   }
+ }
+ async function askFixWarning(w:{line:number;message:string;expression?:string}){
+   if(!doc)return;
+   const lines=[
+     '请修复报告 '+doc.name+' 第 '+w.line+' 行的公式问题，先核对文件版本 '+doc.content_hash,
+     '诊断提示：'+w.message,
+   ];
+   if(w.expression)lines.push('原式：'+w.expression);
+   lines.push('请改写为手写引擎支持的等价规范公式。');
+   try{
+     const how=await bridge.sendToAgent(lines.join('\n'));
+     notify(how==='sent'?'已发送给 AI 改写':how==='context'?'已加入 AI 上下文':'已复制修复指令，请粘贴到外部 AI 对话','ok');
+   }catch(e:any){notify(e.message,'err')}
+ }
  return <section className="fh-review">
   <div className="fh-tools">
     <strong title={activeMd}>{doc.name}</strong>
@@ -107,16 +140,29 @@ export function WorkspaceTab({onBusy,disabled,activeMd, activeWorkspaceId:wid,ac
     <button className="btn sm" title="重新读取" onClick={()=>reload(n=>n+1)}><RefreshCw size={14}/></button>
     <button className="btn primary" disabled={disabled||busy||invalid||!doc.content_hash} onClick={approve}><Check size={15}/>{busy?'正在校验…':draft?'预览草稿':flow?'确认定稿并生成':'生成手写预览'}</button>
   </div>
-  <div className="fh-scroll">
-    {issues.map(i=><div className="review-checks" key={i.id}>{i.title} · {i.message} {i.suggested_action}</div>)}
-    {doc.math_warnings.map((w,i)=><div role="alert" className="review-checks" key={i}>第 {w.line} 行 · {w.message}</div>)}
+  {(issues.length>0||doc.math_warnings.length>0)&&<div className="fh-diag-stack">
+    {issues.map(i=><div className="fh-diag-bar" key={i.id}>
+      <AlertCircle size={14} className="fh-diag-icon"/>
+      <span className="fh-diag-text"><strong>{i.title}</strong> · {i.message} {i.suggested_action}</span>
+    </div>)}
+    {doc.math_warnings.map((w,i)=><div role="alert" className="fh-diag-bar" key={i}>
+      <AlertCircle size={14} className="fh-diag-icon"/>
+      <span className="fh-diag-text">第 {w.line} 行 · {w.message}</span>
+      <div className="fh-diag-actions">
+        <button className="btn sm ghost" onClick={()=>locateLine(w.line)}><Crosshair size={12}/>定位</button>
+        <button className="btn sm primary" onClick={()=>askFixWarning(w)}><ArrowUpRight size={12}/>请 AI 改写</button>
+      </div>
+    </div>)}
+  </div>}
+  <div className="fh-scroll" ref={scrollRef}>
     <article className="fh-print">
      {header && <header>{[header.title,header.name,header.date].filter(Boolean).join('　·　')}</header>}
      {doc.blocks.map((b,i)=>{
        const v=view[i];
        const body=v.error?<span className="fh-warn">{v.error} · {b.text}</span>:v.parts.map((p,j)=>
         'html' in p?<span key={j} dangerouslySetInnerHTML={{__html:p.html!}}/>:<React.Fragment key={j}>{p.text}</React.Fragment>);
-       return <div key={i} className={'fh-block '+b.kind} data-line={b.line}>
+       const cls='fh-block '+b.kind+(b.kind==='paragraph'&&b.prefix?' has-prefix':'')+(hitLine===b.line?' fh-locate-hit':'');
+       return <div key={i} className={cls} data-line={b.line}>
         {b.kind==='image'?<Figure ready={()=>setSeen(prev=>new Set(prev).add(b.path!+b.version!))} block={b} wid={wid} key={generation+String(b.path)+b.version}/>:b.kind==='heading'?
           React.createElement('h'+b.level,null,body):body}
         {b.kind!=='spacer'&&<button className="fh-ask" title="请外部 AI 修改此处" onClick={()=>{select(i===selected?-1:i);ask('')}}><ArrowUpRight size={14}/>AI</button>}

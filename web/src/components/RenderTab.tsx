@@ -13,6 +13,7 @@ import {
   RefreshCw,
   Save,
   Send,
+  SlidersHorizontal,
   Sparkles,
   Wrench,
   X,
@@ -78,7 +79,22 @@ export const RenderTab: React.FC<Props> = ({
   const [isDraft, setIsDraft] = useState(false);
   const [zoom, setZoom] = useState<number>(100);
   const [showSuspects, setShowSuspects] = useState<boolean>(true);
+  const [showStylePop, setShowStylePop] = useState<boolean>(false);
+  const stylePopRef = useRef<HTMLDivElement | null>(null);
   const pendingApproval = requiresApproval(activeWorkspaceId, state.workflow_status);
+  useEffect(() => {
+    if (!showStylePop) return;
+    const onDown = (e: MouseEvent) => {
+      if (stylePopRef.current && !stylePopRef.current.contains(e.target as Node)) setShowStylePop(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setShowStylePop(false); };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [showStylePop]);
   // 鼠标框选修字状态
   const frameRef = useRef<HTMLDivElement | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -514,73 +530,125 @@ export const RenderTab: React.FC<Props> = ({
 
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-      {/* 顶部紧凑操作条 */}
-      <div
-        style={{
-          minHeight: 48,
-          padding: '6px 14px',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 8,
-          flexWrap: 'wrap',
-          borderBottom: '1px solid var(--border)',
-          background: 'var(--bg-surface)',
-          flexShrink: 0,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <select
-            className="select"
-            style={{ width: 132, padding: '5px 8px', fontSize: 12 }}
-            value={paper}
-            onChange={(e) => setPaper(e.target.value)}
+      {/* 单行极简顶栏（与印刷审阅保持一致的简洁度） */}
+      <div className="fh-tools fh-hand-tools">
+        <div className="fh-page-nav">
+          <button
+            className="btn sm ghost mat-icon-btn"
+            aria-label="上一页"
+            disabled={!pageData || pageNum <= 1 || loadingPage}
+            onClick={() => setPageNum((p) => Math.max(1, p - 1))}
           >
-            {state.papers.map((p) => (
-              <option key={p.name} value={p.name}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-
-          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--text-sub)' }}>
-            笔重
-            <input
-              type="range"
-              min={0.75}
-              max={1.35}
-              step={0.05}
-              value={strokeWeight}
-              onChange={(e) => setStrokeWeight(parseFloat(e.target.value))}
-              style={{ width: 72, accentColor: 'var(--accent)' }}
-            />
-            <span className="tabular" style={{ minWidth: 28 }}>{strokeWeight.toFixed(2)}</span>
-          </label>
+            <ChevronLeft size={14} />
+          </button>
+          <span className="tabular fh-page-indicator">
+            {pageData ? <><input key={pageNum} aria-label="跳转页码" type="number" min={1} max={pageData.total_pages}
+              defaultValue={pageNum} className="fh-page-input" onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+              onBlur={e => {
+                const n = Math.max(1, Math.min(pageData.total_pages, Math.trunc(e.currentTarget.valueAsNumber) || pageNum));
+                e.currentTarget.value = String(n);
+                setPageNum(n);
+              }} />/{pageData.total_pages}</> : '暂无'}
+          </span>
+          <button
+            className="btn sm ghost mat-icon-btn"
+            aria-label="下一页"
+            disabled={!pageData || pageNum >= pageData.total_pages || loadingPage}
+            onClick={() => setPageNum((p) => Math.min(pageData?.total_pages ?? 1, p + 1))}
+          >
+            <ChevronRight size={14} />
+          </button>
+          <span className="fh-vsep" />
+          <button className="btn sm ghost mat-icon-btn" aria-label="缩小" onClick={() => setZoom((z) => Math.max(60, z - 15))}>
+            <ZoomOut size={13} />
+          </button>
+          <span className="tabular" style={{ fontSize: 11.5, minWidth: 32, textAlign: 'center' }}>{zoom}%</span>
+          <button className="btn sm ghost mat-icon-btn" aria-label="放大" onClick={() => setZoom((z) => Math.min(165, z + 15))}>
+            <ZoomIn size={13} />
+          </button>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-          <button className={`btn sm ${pendingApproval ? 'primary' : ''}`} disabled={!activeMd || rendering || repairing}
-            onClick={() => triggerRender('draft')} title="使用现有字形预览排版，不更改定稿记录">
-            {renderMode === 'draft' ? <Loader2 size={13} className="spin" /> : <Eye size={13} />}
-            {renderMode === 'draft' ? '预览生成中...' : '草稿预览'}
-          </button>
-          <button className="btn sm" disabled={rendering || repairing || pendingApproval} onClick={() => triggerRender('cpu')} title="使用已有字形重新排版">
-            {renderMode === 'cpu' ? <Loader2 size={13} className="spin" /> : <Zap size={13} />}
-            极速重排
-          </button>
-          <button hidden={!canAccelerate} className="btn sm primary" disabled={rendering || repairing || pendingApproval} onClick={() => triggerRender('gpu')}>
-            {renderMode === 'gpu' ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
-            GPU 补字并渲染
-          </button>
+        {/* 纸面样式与渲染模式收纳气泡 */}
+        <div className="fh-style-wrap" ref={stylePopRef}>
           <button
-            className={`btn sm ${showSuspects ? 'danger' : ''}`}
+            className={`btn sm ${showStylePop ? 'active' : ''}`}
+            aria-expanded={showStylePop}
+            onClick={() => setShowStylePop((v) => !v)}
+            title={`调整报告纸模板、笔迹粗细（当前 ${strokeWeight.toFixed(2)}×）与重排方式`}
+          >
+            <SlidersHorizontal size={13} />
+            样式
+          </button>
+          {showStylePop && (
+            <div className="fh-style-pop" role="dialog" aria-label="纸面样式与重排">
+              <label className="fh-pop-field">
+                <span>报告纸模板</span>
+                <select className="select" value={paper} onChange={(e) => setPaper(e.target.value)}>
+                  {state.papers.map((p) => (
+                    <option key={p.name} value={p.name}>{p.name}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="fh-pop-field">
+                <span style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span>笔迹粗细</span>
+                  <strong className="tabular">{strokeWeight.toFixed(2)}×</strong>
+                </span>
+                <input
+                  type="range"
+                  min={0.75}
+                  max={1.35}
+                  step={0.05}
+                  value={strokeWeight}
+                  onChange={(e) => setStrokeWeight(parseFloat(e.target.value))}
+                  style={{ width: '100%', accentColor: 'var(--accent)' }}
+                />
+              </label>
+              <div className="fh-pop-actions">
+                <button className="btn sm" disabled={!activeMd || rendering || repairing}
+                  onClick={() => { setShowStylePop(false); triggerRender('draft'); }}>
+                  <Eye size={12} /> 草稿预览
+                </button>
+                <button className="btn sm" disabled={rendering || repairing || pendingApproval}
+                  onClick={() => { setShowStylePop(false); triggerRender('cpu'); }}>
+                  <Zap size={12} /> 极速重排
+                </button>
+                {canAccelerate && (
+                  <button className="btn sm primary" disabled={rendering || repairing || pendingApproval}
+                    onClick={() => { setShowStylePop(false); triggerRender('gpu'); }}>
+                    <Sparkles size={12} /> GPU 补字
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="fh-hand-right">
+          <button
+            className={`btn sm ${showSuspects && (pageData?.flagged_count ?? 0) > 0 ? 'fh-suspect-on' : 'ghost'}`}
             onClick={() => setShowSuspects((v) => !v)}
             title="高亮骨架保真度低于 0.42 的可疑 AI 字"
           >
             <AlertTriangle size={13} />
-            可疑字 ({pageData?.flagged_count ?? 0})
+            可疑 ({pageData?.flagged_count ?? 0})
           </button>
-          {/* 三步极简理念：第 ③ 次点击按钮 */}
+
+          {pendingApproval ? (
+            <button className="btn sm" disabled={!activeMd || rendering || repairing}
+              onClick={() => triggerRender('draft')} title="使用现有字形预览排版，不更改定稿记录">
+              {renderMode === 'draft' ? <Loader2 size={13} className="spin" /> : <Eye size={13} />}
+              {renderMode === 'draft' ? '预览中...' : '草稿预览'}
+            </button>
+          ) : (
+            <button className="btn sm" disabled={rendering || repairing}
+              onClick={() => triggerRender(canAccelerate ? 'gpu' : 'cpu')}
+              title={canAccelerate ? '应用当前纸面样式并 GPU 补字重排' : '应用当前纸面样式重新排版'}>
+              {rendering ? <Loader2 size={13} className="spin" /> : canAccelerate ? <Sparkles size={13} /> : <RefreshCw size={13} />}
+              {rendering ? '渲染中...' : canAccelerate ? 'GPU 重排' : '重新排版'}
+            </button>
+          )}
+
           <button
             className="btn sm primary"
             ref={exportButton}
@@ -588,54 +656,29 @@ export const RenderTab: React.FC<Props> = ({
             disabled={!canExport}
             title={isDraft || pendingApproval ? '请先定稿并正式渲染' : rendering ? '渲染完成后可导出' : undefined}
           >
-
             <Download size={13} /> 导出 PDF
           </button>
         </div>
       </div>
 
-      {exportNotice && <div role="status" className="review-checks">{exportNotice}</div>}
-      {(isDraft || pendingApproval) && (
-        <div role="status" className="review-checks">
-          {isDraft && <strong>当前为草稿预览，仅供检查排版和修字。 </strong>}
-          {pendingApproval
-            ? '完成实验分析并在印刷审阅中确认定稿后，才能正式渲染和导出。'
-            : '请点击「极速重排」或「GPU 补字并渲染」生成正式稿后导出。'}
-        </div>
-      )}
-      {/* 审批失效及时警告条 */}
-      {state.workflow_status && !state.workflow_status.approval_valid && state.workflow_status.approval_stale_reason && (
-        <div
-          style={{
-            padding: '7px 14px',
-            background: 'var(--warn-soft)',
-            borderBottom: '1px solid rgba(245,158,11,0.35)',
-            display: 'flex',
-            alignItems: 'center',
-            gap: 8,
-            fontSize: 12.2,
-          }}
-        >
-          <AlertTriangle size={14} color="var(--warn)" />
-          <span>当前工作区审核状态已失效（正式渲染将被阻断）：{state.workflow_status.approval_stale_reason}</span>
+      {exportNotice && <div role="status" className="fh-diag-bar"><span className="fh-diag-text">{exportNotice}</span></div>}
+      {(isDraft || pendingApproval || (state.workflow_status && !state.workflow_status.approval_valid && state.workflow_status.approval_stale_reason)) && (
+        <div role="status" className="fh-diag-bar">
+          <AlertTriangle size={13} className="fh-diag-icon" />
+          <span className="fh-diag-text">
+            {isDraft && <strong>草稿预览 · </strong>}
+            {state.workflow_status && !state.workflow_status.approval_valid && state.workflow_status.approval_stale_reason
+              ? `请返回印刷审阅重新确认定稿：${state.workflow_status.approval_stale_reason}`
+              : pendingApproval
+                ? '完成实验分析并在印刷审阅中确认定稿后，即可正式渲染并导出 PDF。'
+                : '点击「重新排版」或「样式」生成正式稿后即可导出。'}
+          </span>
         </div>
       )}
 
-      {/* 若检测到本页存在未跑 GPU 补字的楷体兜底字，明确友好提示并一键 GPU 补齐 */}
       {fallbackCount > 0 && !rendering && (
-        <div
-          style={{
-            padding: '7px 14px',
-            background: 'var(--warn-soft)',
-            borderBottom: '1px solid rgba(245,158,11,0.28)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-            fontSize: 12.5,
-          }}
-        >
-          <span>
+        <div className="fh-diag-bar">
+          <span className="fh-diag-text">
             本页回退 · 汉字 {pageData?.fallback_hanzi ?? 0} 处，符号及其他 {pageData?.fallback_symbols ?? 0} 处。
           </span>
           {!isDraft && !pendingApproval && !!pageData?.fallback_hanzi && <button className="btn sm primary" disabled={repairing} onClick={() => triggerRender('gpu')}>
@@ -644,57 +687,14 @@ export const RenderTab: React.FC<Props> = ({
         </div>
       )}
 
-      {/* 主舞台：可选 MD 对比 + 仿真手写纸框选画布 */}
+      {/* 主舞台：仿真手写纸框选画布 */}
       <div className="render-stage">
         <div className="paper-viewport">
-          <div
-            className="card"
-            style={{
-              padding: '6px 12px',
-              marginBottom: 14,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 10,
-              borderRadius: 999,
-            }}
-          >
-            <button
-              className="btn sm ghost"
-              aria-label="上一页"
-              disabled={!pageData || pageNum <= 1 || loadingPage}
-              onClick={() => setPageNum((p) => Math.max(1, p - 1))}
-            >
-              <ChevronLeft size={15} />
-            </button>
-            <span className="tabular" style={{ fontSize: 12.5, fontWeight: 600 }}>
-              {pageData ? <>第 <input key={pageNum} aria-label="跳转页码" type="number" min={1} max={pageData.total_pages}
-                defaultValue={pageNum} style={{ width: 54 }} onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
-                onBlur={e => {
-                  const n = Math.max(1, Math.min(pageData.total_pages, Math.trunc(e.currentTarget.valueAsNumber) || pageNum));
-                  e.currentTarget.value = String(n);
-                  setPageNum(n);
-                }} /> / {pageData.total_pages} 页</> : '暂无预览'}
-            </span>
-            <button
-              className="btn sm ghost"
-              aria-label="下一页"
-              disabled={!pageData || pageNum >= pageData.total_pages || loadingPage}
-              onClick={() => setPageNum((p) => Math.min(pageData?.total_pages ?? 1, p + 1))}
-            >
-              <ChevronRight size={15} />
-            </button>
-            <span style={{ width: 1, height: 14, background: 'var(--border-strong)' }} />
-            <button className="btn sm ghost" onClick={() => setZoom((z) => Math.max(60, z - 15))}>
-              <ZoomOut size={14} />
-            </button>
-            <span className="tabular" style={{ fontSize: 12, minWidth: 38, textAlign: 'center' }}>{zoom}%</span>
-            <button className="btn sm ghost" onClick={() => setZoom((z) => Math.min(165, z + 15))}>
-              <ZoomIn size={14} />
-            </button>
-            <span style={{ fontSize: 11.5, color: 'var(--text-muted)', paddingLeft: 4 }}>
-              {pageData?.is_attachment?'原始记录 · 只读':'拖动框选文字，即可修字'}
-            </span>
-          </div>
+          {pageData && (
+            <div className="fh-paper-hint">
+              {pageData.is_attachment ? '原始记录 · 只读附页' : '提示：点击可疑红框或拖动框选纸面文字，即可原地补写锁定'}
+            </div>
+          )}
 
           {loadingPage && !pageData && (
             <div style={{ padding: 48, color: 'var(--text-muted)', display: 'flex', gap: 8, alignItems: 'center' }}>

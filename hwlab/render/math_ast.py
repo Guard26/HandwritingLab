@@ -159,6 +159,7 @@ _SYMBOLS = {
     "hbar": "ℏ", "partial": "∂", "nabla": "∇", "infty": "∞", "propto": "∝",
     "parallel": "∥", "perp": "⊥", "mp": "∓", "equiv": "≡", "rightarrow": "→",
     "leftarrow": "←", "leftrightarrow": "↔", "cdots": "⋯", "ell": "ℓ",
+    "gg": "≫", "ll": "≪", "simeq": "≃", "cong": "≅", "triangleq": "≜", "ast": "∗",
     "varepsilon": "ε", "epsilon": "ϵ", "phi": "ϕ", "varphi": "φ", "vartheta": "ϑ",
     "varrho": "ϱ", "varsigma": "ς", "varpi": "ϖ", "varkappa": "ϰ", "prime": "′",
     "angstrom": "Å", "cdotp": "·", "ldotp": ".", "degree": "°", "pm": "±",

@@ -40,7 +40,7 @@ function headerQueue(revision: number) {
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<TabId>('workspace');
-  const [railExpanded, setRailExpanded] = useState<boolean>(true);
+  const [railExpanded, setRailExpanded] = useState<boolean>(() => typeof window === 'undefined' ? true : window.innerWidth > 960);
   const [themeMode, setThemeMode] = useState<ThemeMode>('system');
   const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>('light');
   const [ready, setReady] = useState(false);
