@@ -48,6 +48,7 @@ export function WorkspaceTab({activeMd, activeWorkspaceId:wid,activeWorkspaceDir
  workflowStatus:flow,materials,syncTick,onRefreshState,onStep2ConfirmAndRender,notify}:Props){
  const [doc,setDoc]=useState<MarkdownDocData>();
  const [error,setError]=useState('');
+ const [generation,nextGeneration]=useState(0);
  const [seen,setSeen]=useState<Set<string>>(new Set());
  const [busy,setBusy]=useState(false);
  const [refresh,reload]=useState(0);
@@ -56,7 +57,7 @@ export function WorkspaceTab({activeMd, activeWorkspaceId:wid,activeWorkspaceDir
  useEffect(()=>{
    let live=true;
    if(activeMd) bridge.callTool<MarkdownDocData>('hwlab_app_read_md',{md_path:activeMd,workspace_id:wid||undefined})
-    .then(data=>{if(live){setDoc(data);setError('')}})
+    .then(data=>{if(live){setSeen(new Set());nextGeneration(n=>n+1);setDoc(data);setError('')}})
     .catch(e=>{if(live){setDoc(undefined);setError(e.message)}});
    return ()=>{live=false};
  },[activeMd,wid,syncTick,refresh]);
@@ -112,7 +113,7 @@ export function WorkspaceTab({activeMd, activeWorkspaceId:wid,activeWorkspaceDir
        const body=v.error?<span className="fh-warn">{v.error} · {b.text}</span>:v.parts.map((p,j)=>
         'html' in p?<span key={j} dangerouslySetInnerHTML={{__html:p.html!}}/>:<React.Fragment key={j}>{p.text}</React.Fragment>);
        return <div key={i} className={'fh-block '+b.kind} data-line={b.line}>
-        {b.kind==='image'?<Figure ready={()=>setSeen(prev=>new Set(prev).add(b.path!+b.version!))} block={b} wid={wid} key={String(b.path)+b.version}/>:b.kind==='heading'?
+        {b.kind==='image'?<Figure ready={()=>setSeen(prev=>new Set(prev).add(b.path!+b.version!))} block={b} wid={wid} key={generation+String(b.path)+b.version}/>:b.kind==='heading'?
           React.createElement('h'+b.level,null,body):body}
         {b.kind!=='spacer'&&<button className="fh-ask" title="请外部 AI 修改此处" onClick={()=>{select(i===selected?-1:i);ask('')}}><ArrowUpRight size={14}/>AI</button>}
         {selected===i&&<div className="fh-request"><input autoFocus className="input" value={request} onChange={e=>ask(e.target.value)} placeholder="希望怎样修改这段内容？"/>

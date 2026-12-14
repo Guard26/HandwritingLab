@@ -58,6 +58,12 @@ WORKFLOW_STATES = (
 )
 
 
+def review_figures(directory: Path):
+    return sorted((p for p in directory.iterdir()
+                   if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")),
+                  key=lambda p: p.name)
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
@@ -801,7 +807,7 @@ class ExperimentWorkflow:
             fig_dir_p = Path(self.artifacts["figures"]["dir"]).resolve()
         fig_hashes: List[Tuple[str, str]] = []
         if fig_dir_p and fig_dir_p.exists() and fig_dir_p.is_dir():
-            for fp in sorted([p for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp") for p in fig_dir_p.glob(ext)], key=lambda x: x.name):
+            for fp in review_figures(fig_dir_p):
                 fig_hashes.append((fp.name, sha256_file(fp)))
         figures_manifest_hash = sha256_text(json.dumps(fig_hashes, ensure_ascii=False))
 
@@ -977,7 +983,7 @@ class ExperimentWorkflow:
                     raise ValueError("创建快照期间分析摘要发生变化")
             frozen_fig_dir = snap_tmp / "figures"
             if eff_img and eff_img.exists() and eff_img.is_dir():
-                figs = sorted([p for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp") for p in eff_img.glob(ext)], key=lambda x: x.name)
+                figs = review_figures(eff_img)
                 if figs:
                     frozen_fig_dir.mkdir(parents=True, exist_ok=True)
                     for fp in figs:

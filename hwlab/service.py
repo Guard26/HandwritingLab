@@ -2559,11 +2559,11 @@ def run_read_markdown(md_path: str, profile_path: Optional[str] = None, workspac
     hashes = {}
     if image_dir and frozen:
         _resolve_workspace_for_path(profile, image_dir, wid)
-        for item in sorted(image_dir.iterdir(), key=lambda f: f.name):
-            if item.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") and item.is_file():
-                if item.resolve().parent != image_dir:
-                    raise ValueError("图表路径指向目录外")
-                hashes[item.name] = sha256_file(item)
+        from hwlab.experiment.workflow import review_figures
+        for item in review_figures(image_dir):
+            if item.resolve().parent != image_dir:
+                raise ValueError("图表路径指向目录外")
+            hashes[item.name] = sha256_file(item)
     review_blocks = []
     for block in parse_markdown(text, md_dir=p.parent, images_dir=image_dir, frozen_images=frozen):
         row = {"line": block.line, "kind": block.kind, "text": block.text,
