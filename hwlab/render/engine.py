@@ -128,6 +128,7 @@ class HandwrittenReportEngine:
                 "w": int(gw),
                 "h": int(gh),
                 "src": src or "ai",
+                **{key: meta[key] for key in ("sample_id", "sha256") if key in meta},
                 "v": int(meta.get("variant", 0)),
             }
         )

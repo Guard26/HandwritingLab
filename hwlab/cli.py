@@ -132,6 +132,20 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_glyph_export(args):
+    from hwlab.config import ProfileConfig
+    from hwlab.glyph_library import Library
+    from hwlab.render.math_ast import LATEX_MACROS, OPERATORS
+
+    paths = ProfileConfig.load(args.profile).paths
+    lib = Library(paths.dataset_dir, paths.glyph_cache_dir if args.include_ai else None)
+    commands = {**LATEX_MACROS, **{chr(92)+key: val for key, val in OPERATORS.items()}}
+    manifest = lib.export(args.target, args.labels, include_ai=args.include_ai,
+                          include_unknown=args.include_unknown, commands=commands)
+    _emit_json({"samples": len(manifest["samples"]), "locks": len(manifest["locks"])})
+    return 0
+
+
 def cmd_migrate_home(args):
     from hwlab.assets import migrate_home
     _emit_json(migrate_home(args.source or find_project_root() / "local", args.destination))
@@ -702,6 +716,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_st_now.add_argument("--json", action="store_true")
     p_st_now.set_defaults(func=cmd_status)
 
+    archive = sub.add_parser("glyph-export", help="按标签无损导出个人字库")
+    archive.add_argument("target")
+    archive.add_argument("labels", nargs="+")
+    archive.add_argument("--profile")
+    archive.add_argument("--include-ai", action="store_true")
+    archive.add_argument("--include-unknown", action="store_true")
+    archive.set_defaults(func=cmd_glyph_export)
     migrate = sub.add_parser("migrate-home", help="复制并校验个人资产，保留旧目录")
     migrate.add_argument("destination")
     migrate.add_argument("--source")

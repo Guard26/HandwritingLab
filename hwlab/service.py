@@ -2571,11 +2571,16 @@ def run_get_glyph_compare(
         v_eff = v_req if v_req >= 1 else 1
         gen_b64 = None
         fid = None
-        if ai_list:
-            idx = min(max(0, v_eff - 1), len(ai_list) - 1)
-            p = pool._resolve_asset(ai_list[idx]["file"], pool.paths.glyph_cache_dir)
+        choices = pool._build_candidates(ch)
+        identity = digest = None
+        is_ai = False
+        if choices:
+            generated = [pair for pair in choices if pair[1]]
+            p, is_ai = generated[min(v_req, len(generated))-1] if v_req and generated else choices[0]
+            identity, digest = pool.glyph_key(ch, p, is_ai)
             gray = pool._load_gray(p)
-            fid = compute_skeleton_fidelity(gray, ch)
+            if is_ai:
+                fid = compute_skeleton_fidelity(gray, ch)
             gen_im = Image.fromarray(gray).convert("RGB")
             gen_im.thumbnail((84, 84), Image.Resampling.LANCZOS)
             tile = Image.new("RGB", (96, 96), (255, 255, 255))
@@ -2584,7 +2589,9 @@ def run_get_glyph_compare(
         results.append(
             {
                 "char": ch,
-                "variant": v_eff,
+                "variant": v_eff if is_ai else 0,
+                "sample_id": identity, "sha256": digest,
+                "source": "ai" if is_ai else "natural" if choices else "fallback",
                 "total_variants": len(ai_list),
                 "ref_data_url": _to_b64_png(ref_im),
                 "gen_data_url": gen_b64,

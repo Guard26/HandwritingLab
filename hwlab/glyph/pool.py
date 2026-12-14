@@ -20,6 +20,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
+from hwlab.glyph_library import Library, candidates, sample_id
 from hwlab.config import ModelConfig, PathsConfig, load_pil_font
 from hwlab.data.ids_engine import StructureAwareStyleSelector, get_default_ids_engine
 from hwlab.hardware import (
@@ -82,8 +83,6 @@ class GlyphPool:
         "～": "~",
         "×": "×",
         "°": "°",
-        "O": "0",
-        "q": "g",
     }
 
     CJK_PUNCT_SET = set("，：；（）【】。、·《》")
@@ -109,23 +108,17 @@ class GlyphPool:
                 f"未找到亲笔原比例字库索引: {self.paths.natural_index_path}\n"
                 "请先运行 `hwlab sheet extract` 完成采字表切片。"
             )
-        with open(self.paths.natural_index_path, "r", encoding="utf-8") as f:
-            nat = json.load(f)
-        self.median_hanzi_h = float(nat.get("median_hanzi_h", 110.0))
-        self.box_h = int(nat.get("box_h", 204))
-        from hwlab.storage import read_json_safe
-        self.locked_chars = set(read_json_safe(self.paths.dataset_dir / "patch_chars.json", {}).get("chars") or [])
-        self.natural_chars: Dict[str, List[Dict]] = nat.get("chars", {})
-        self.natural_compounds: Dict[str, List[Dict]] = nat.get("compounds", {})
-
-        # 2) 加载持久化 AI 缓存索引
+        library = Library(self.paths.dataset_dir, self.paths.glyph_cache_dir)
+        self.median_hanzi_h = float(library.index.get("median_hanzi_h", 110.0))
+        self.box_h = int(library.index.get("box_h", 204))
+        self.preferences = library.prefs
+        self.locked_chars = set(self.preferences.get("chars") or []) | set(self.preferences.get("locks") or {})
+        self.natural_chars = library.chars
+        self.natural_compounds = library.compounds
         self.cache_meta_path = self.paths.glyph_cache_dir / "cache_index.json"
-        if self.cache_meta_path.exists():
-            with open(self.cache_meta_path, "r", encoding="utf-8") as f:
-                self.ai_cache: Dict[str, List[Dict]] = json.load(f)
-        else:
-            self.ai_cache = {}
-
+        self.ai_cache = library.ai
+        self._sample_keys = {}
+        self._digests = {}
         self._raw_mem: Dict[str, np.ndarray] = {}
         self._norm_cache: Dict[Tuple, Tuple[np.ndarray, int, int]] = {}
         self._candidates_cache: Dict[str, List[Tuple[Path, bool]]] = {}
@@ -138,6 +131,8 @@ class GlyphPool:
 
     def invalidate_caches(self) -> None:
         """在缓存写入新变体或定向修字后清空内存派生缓存。"""
+        self._digests.clear()
+        self._raw_mem.clear()
         self._norm_cache.clear()
         self._candidates_cache.clear()
 
@@ -420,37 +415,24 @@ class GlyphPool:
         return idx
 
     def _build_candidates(self, mapped: str) -> List[Tuple[Path, bool]]:
-        if mapped in self.locked_chars and self.natural_chars.get(mapped):
-            latest = self.natural_chars[mapped][-1]
-            return [(self._resolve_asset(latest["file"], self.paths.chars_natural_dir), False)]
-        cached = self._candidates_cache.get(mapped)
-        if cached is not None:
-            return cached
-
-        pool: List[Tuple[Path, bool]] = []
-        # 汉字在 ai_only 模式下 100% 走 AI 多变体生成池（若尚未跑 GPU 则回退亲笔以防崩溃）
-        eff_mode = self.effective_hanzi_mode()
-        if is_cjk(mapped) and eff_mode == "ai_only":
-            if mapped in self.ai_cache:
-                for item in self.ai_cache[mapped]:
-                    pool.append((self._resolve_asset(item["file"], self.paths.glyph_cache_dir), True))
-                self._candidates_cache[mapped] = pool
-                return pool
-            if mapped in self.natural_chars:
-                for item in self.natural_chars[mapped]:
-                    pool.append((self._resolve_asset(item["file"], self.paths.chars_natural_dir), False))
+        if mapped not in self._candidates_cache:
+            entries = candidates(mapped, self.natural_chars.get(mapped, []), self.ai_cache.get(mapped, []),
+                                 self.preferences, is_cjk(mapped) and self.effective_hanzi_mode() == "ai_only")
+            pool = []
+            for entry, ai in entries:
+                base = self.paths.glyph_cache_dir if ai else self.paths.chars_natural_dir
+                path = self._resolve_asset(entry["file"], base)
+                self._sample_keys[mapped, path, ai] = sample_id(mapped, entry, ai)
+                pool.append((path, ai))
             self._candidates_cache[mapped] = pool
-            return pool
+        return self._candidates_cache[mapped]
 
-        # 非汉字（数字/字母/希腊符号/标点）或 hybrid 模式：亲笔优先 + AI 变体池
-        if mapped in self.natural_chars:
-            for item in self.natural_chars[mapped]:
-                pool.append((self._resolve_asset(item["file"], self.paths.chars_natural_dir), False))
-        if mapped in self.ai_cache:
-            for item in self.ai_cache[mapped]:
-                pool.append((self._resolve_asset(item["file"], self.paths.glyph_cache_dir), True))
-        self._candidates_cache[mapped] = pool
-        return pool
+    def glyph_key(self, mapped, path, ai):
+        from hashlib import sha256
+        identity = self._sample_keys[mapped, path, ai]
+        if path not in self._digests:
+            self._digests[path] = sha256(path.read_bytes()).hexdigest()
+        return identity, self._digests[path]
 
     def _get_special_raw(self, ch: str) -> Optional[Tuple[np.ndarray, str, bool]]:
         """复用亲笔笔画合成少数特例标点，并保留正确的度量类别。"""
@@ -529,7 +511,7 @@ class GlyphPool:
                 self.last_glyph_meta = {"char": ch, "source": "special", "variant": 0, "is_cjk": False}
             return self._norm_cache[ck]
 
-        mapped = ch if locked else self.CHAR_ALIAS.get(ch, ch)
+        mapped = ch if locked or ch in self.natural_chars else self.CHAR_ALIAS.get(ch, ch)
         pool = self._build_candidates(mapped)
         if pool:
             if not advance_variant or len(pool) == 1:
@@ -539,6 +521,7 @@ class GlyphPool:
                 idx = self._draw_variant_index(mapped, len(pool), prefer_first=prefer_nat)
 
             fpath, is_ai_flag = pool[idx]
+            identity, digest = self.glyph_key(mapped, fpath, is_ai_flag)
             if advance_variant:
                 ai_v = 0
                 if is_ai_flag:
@@ -547,10 +530,10 @@ class GlyphPool:
                 self.last_glyph_meta = {
                     "char": ch,
                     "source": "ai" if is_ai_flag else "natural",
-                    "variant": ai_v,
+                    "variant": ai_v, "sample_id": identity, "sha256": digest,
                     "is_cjk": is_cjk(ch),
                 }
-            ck = (str(fpath), mapped, em_key, sw_key, is_cjk_punct)
+            ck = (identity, digest, mapped, em_key, sw_key, is_cjk_punct)
             if ck not in self._norm_cache:
                 raw = self._load_gray(fpath)
                 self._norm_cache[ck] = normalize_glyph_metrics(
@@ -579,6 +562,8 @@ class GlyphPool:
         查询用户是否通过动态带角标采字表亲笔整块写过该组合变量（如 f_{c0}, U_R, R^{2}）。
         命中则返回 (gray, y_top, adv, ascent, descent)；未命中返回 None 自动回退至 AST 拼装。
         """
+        if any(ch in self.locked_chars for ch in canonical_key):
+            return None
         items = self.natural_compounds.get(canonical_key)
         if not items:
             return None
