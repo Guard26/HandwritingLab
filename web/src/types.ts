@@ -218,6 +218,7 @@ export interface ReviewBlock {
 
 export interface MarkdownDocData {
   blocks: ReviewBlock[];
+  figures_hash: string;
   math_warnings: {line:number; message:string}[];
   path: string;
   name: string;

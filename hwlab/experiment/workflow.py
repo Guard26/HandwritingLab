@@ -910,6 +910,7 @@ class ExperimentWorkflow:
         strict_ui_approval: bool = False,
         approved_by: Optional[str] = None,
         expected_hash: Optional[str] = None,
+        expected_figures_hash: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         最终手写渲染前的正式审核批准（v0.6.1 单锁防 TOCTOU）：
@@ -958,6 +959,9 @@ class ExperimentWorkflow:
                 header=header,
                 md_text_override=md_text,
             )
+
+            if expected_figures_hash is not None and expected_figures_hash != manifest["figures_manifest_hash"]:
+                raise ValueError("审阅后图表已改变，请刷新并重新核对")
 
             # 每次批准使用独立目录，已启动的渲染可继续读取旧版本。
             if snap_tmp.exists():

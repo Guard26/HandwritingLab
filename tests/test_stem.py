@@ -61,3 +61,29 @@ def test_roman_unit_products():
     assert _units_consistent(v["unit"], "m/s")
     assert not _units_consistent(v["unit"], "m")
     assert not _units_consistent(v["unit"], "cm/s")
+
+def test_review_matches_frozen_figure_and_detects_replacement(synthetic_glyph_profile):
+    from PIL import Image
+    import hwlab.service as svc
+
+    opts = dict(profile_path=synthetic_glyph_profile)
+    ws = svc.run_create_workspace("review", **opts)
+    root = Path(ws["workspace_dir"])
+    scope = dict(workspace_dir=str(root), **opts)
+    svc.run_analyze_experiment(spec={"measurements": [
+        {"symbol": "T", "unit": "s", "values": [1, 1.1], "resolution": 0.01}
+    ]}, **scope)
+    md = Path(svc.run_generate_report_draft(include_sections_1_to_3=False, **scope)["md_path"])
+    md.write_text(md.read_text("utf8")+"\n![plot](a.png)\n","utf8")
+    actual = root / "figures" / "a.png"
+    actual.parent.mkdir(exist_ok=True)
+    Image.new("RGB", (180,180), "red").save(actual)
+    Image.new("RGB", (180,180), "blue").save(md.parent / "a.png")
+    review = svc.run_read_markdown(str(md), **opts)
+    figure = next(b for b in review["blocks"] if b["kind"] == "image")
+    assert Path(figure["path"]) == actual
+    assert svc.run_preview_local_image(str(actual), **opts)["sha256"] == figure["version"]
+    Image.new("RGB", (180,180), "green").save(actual)
+    with pytest.raises(ValueError, match="图表已改变"):
+        svc.run_exp_approve_report(md_path=str(md), expected_figures_hash=review["figures_hash"],
+                                   operation_source="studio_ui", **scope)

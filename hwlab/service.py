@@ -2039,14 +2039,15 @@ def run_preview_local_image(
         _resolve_workspace_for_path(profile, p, wid)
     if not p.exists():
         raise FileNotFoundError(f"找不到图像文件: {p}")
-    im = Image.open(p).convert("RGB")
+    data = p.read_bytes()
+    im = Image.open(io.BytesIO(data)).convert("RGB")
     if im.width > max_width:
         nh = int(round(im.height * (max_width / im.width)))
         im = im.resize((max_width, nh), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     im.save(buf, format="JPEG", quality=84, optimize=True)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    return {"path": str(p), "name": p.name, "width": im.width, "height": im.height, "data_url": f"data:image/jpeg;base64,{b64}"}
+    return {"path": str(p), "name": p.name, "sha256": sha256_bytes(data), "width": im.width, "height": im.height, "data_url": f"data:image/jpeg;base64,{b64}"}
 
 
 def run_sync_check(
@@ -2540,22 +2541,38 @@ def run_read_markdown(md_path: str, profile_path: Optional[str] = None, workspac
     """读取 Markdown 原文（带 content_hash 版本锚点）并列出同工作区带版本号的图表文件。"""
     profile = ProfileConfig.load(profile_path)
     p = _assert_safe_path(md_path, profile, allowed_exts=_SAFE_MD_EXTS)
-    wid, _ = _resolve_active_workspace(profile, workspace_id)
+    wid, workspace = _resolve_active_workspace(profile, workspace_id)
     _resolve_workspace_for_path(profile, p, wid)
     if not p.exists():
         raise FileNotFoundError(f"未找到 Markdown 文件: {p}")
     text = p.read_text(encoding="utf-8-sig")
     st_md = p.stat()
-    image_dir = next((d for d in (p.parent / "figures", p.parent / "output") if d.is_dir()), None)
+    state = Path(workspace["workspace_dir"]) / "experiment_state.json" if workspace else _state_for_markdown(p)
+    frozen = bool(state and state.is_file())
+    candidates = [p.parent / "figures", p.parent / "output"]
+    if frozen:
+        recorded = read_json_safe(state, {}).get("artifacts", {}).get("figures", {}).get("dir")
+        candidates.insert(1, state.parent / "figures")
+        if recorded:
+            candidates.insert(0, Path(recorded))
+    image_dir = next((d.resolve() for d in candidates if d.is_dir()), None)
+    hashes = {}
+    if image_dir and frozen:
+        _resolve_workspace_for_path(profile, image_dir, wid)
+        for item in sorted(image_dir.iterdir(), key=lambda f: f.name):
+            if item.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") and item.is_file():
+                if item.resolve().parent != image_dir:
+                    raise ValueError("图表路径指向目录外")
+                hashes[item.name] = sha256_file(item)
     review_blocks = []
-    for block in parse_markdown(text, md_dir=p.parent, images_dir=image_dir):
+    for block in parse_markdown(text, md_dir=p.parent, images_dir=image_dir, frozen_images=frozen):
         row = {"line": block.line, "kind": block.kind, "text": block.text,
                "prefix": block.prefix, "level": block.level}
         if block.image_path:
             try:
                 image = _assert_safe_path(block.image_path, profile, allowed_exts=_SAFE_IMG_EXTS)
                 _resolve_workspace_for_path(profile, image, wid)
-                row.update(path=str(image), version=str(image.stat().st_mtime_ns))
+                row.update(path=str(image), version=hashes.get(image.name) or sha256_file(image))
             except (ValueError, OSError):
                 row["warning"] = "图表不可用或不属于当前项目"
         review_blocks.append(row)
@@ -2585,6 +2602,7 @@ def run_read_markdown(md_path: str, profile_path: Optional[str] = None, workspac
         "content": text,
         "math_warnings": math_diagnostics(text),
         "blocks": review_blocks,
+        "figures_hash": sha256_text(json.dumps(list(hashes.items()), ensure_ascii=False)),
         "content_hash": sha256_text(text),
         "mtime": int(st_md.st_mtime),
         "mtime_ns": int(st_md.st_mtime_ns),
@@ -3171,6 +3189,7 @@ def run_exp_approve_report(
     profile_path: Optional[str] = None,
     expected_hash: Optional[str] = None,
     expected_header_revision: Optional[int] = None,
+    expected_figures_hash: Optional[str] = None,
     append_files: Optional[Sequence[str]] = None,
     append_material_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
@@ -3262,6 +3281,7 @@ def run_exp_approve_report(
             header=eff_header,
             strict_ui_approval=bool(profile.render.strict_ui_approval),
             expected_hash=expected_hash,
+            expected_figures_hash=expected_figures_hash,
         )
         if eff_ws_id and (header is not None or "draft_header" in ws):
             ws.update(draft_header=eff_header, header_revision=revision + 1)

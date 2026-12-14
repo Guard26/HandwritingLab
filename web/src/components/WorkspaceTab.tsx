@@ -33,21 +33,22 @@ function parts(b:ReviewBlock) {
     (b.prefix+b.text).split(/(\$[^$\n]+\$)/).map((s,i)=>({math:i%2===1,text:i%2?s.slice(1,-1):s}));
 }
 
-function Figure({block,wid}:{block:ReviewBlock;wid?:string|null}) {
+function Figure({block,wid,ready}:{block:ReviewBlock;wid?:string|null;ready:()=>void}) {
   const [src,setSrc]=useState('');
   useEffect(()=>{
     let live=true;
     if (block.path) bridge.callTool('hwlab_app_image_preview',{workspace_id:wid,image_path:block.path,max_width:1600})
-      .then(r=>{if(live)setSrc(r.data_url)}).catch(()=>{if(live)setSrc('error')});
+      .then(r=>{if(live)setSrc(r.sha256===block.version?r.data_url:'error')}).catch(()=>{if(live)setSrc('error')});
     return ()=>{live=false};
   },[block.path,block.version,wid]);
-  return <figure>{src==='error'||!block.path?'图表不可用':src?<img src={src} alt={block.text}/>: '正在读取图表…'}<figcaption>{block.text}</figcaption></figure>;
+  return <figure>{src==='error'||!block.path?'图表不可用':src?<img onLoad={ready} src={src} alt={block.text}/>: '正在读取图表…'}<figcaption>{block.text}</figcaption></figure>;
 }
 
 export function WorkspaceTab({activeMd, activeWorkspaceId:wid,activeWorkspaceDir,paper,header,flushHeader,
  workflowStatus:flow,materials,syncTick,onRefreshState,onStep2ConfirmAndRender,notify}:Props){
  const [doc,setDoc]=useState<MarkdownDocData>();
  const [error,setError]=useState('');
+ const [seen,setSeen]=useState<Set<string>>(new Set());
  const [busy,setBusy]=useState(false);
  const [refresh,reload]=useState(0);
  const [selected,select]=useState(-1);
@@ -69,14 +70,15 @@ export function WorkspaceTab({activeMd, activeWorkspaceId:wid,activeWorkspaceDir
  const issues=flow?.issues.filter(i=>i.status==='open'&&['blocker','confirmation'].includes(i.severity))||[];
  const attachments=materials.filter(m=>m.append_to_pdf);
  const draft=wid&&!flow;
- const invalid=doc.math_warnings.length>0||view.some(v=>v.error);
+ const incomplete=doc.blocks.some(b=>b.kind==='image'&&!seen.has(b.path!+b.version!));
+ const invalid=incomplete||doc.math_warnings.length>0||view.some(v=>v.error);
  async function approve(){
    if(!doc||invalid||busy)return;
    setBusy(true);
    try{
      const revision=await flushHeader();
      if(flow){
-       await bridge.callTool('hwlab_app_approve_report',{md_path:activeMd,expected_hash:doc.content_hash,
+       await bridge.callTool('hwlab_app_approve_report',{md_path:activeMd,expected_hash:doc.content_hash, expected_figures_hash:doc.figures_hash,
         expected_header_revision:revision,paper,header,workspace_id:wid||undefined,workspace_dir:activeWorkspaceDir||undefined});
        await onRefreshState();
      }
@@ -96,7 +98,7 @@ export function WorkspaceTab({activeMd, activeWorkspaceId:wid,activeWorkspaceDir
  return <section className="fh-review">
   <div className="fh-tools">
     <strong title={activeMd}>{doc.name}</strong>
-    <span>{attachments.length} 份附页</span>
+    {incomplete&&<span role='alert'>请等待图表加载，失败时刷新</span>}<span>{attachments.length} 份附页</span>
     <button className="btn sm" title="重新读取" onClick={()=>reload(n=>n+1)}><RefreshCw size={14}/></button>
     <button className="btn primary" disabled={busy||invalid||!doc.content_hash} onClick={approve}><Check size={15}/>{busy?'正在校验…':draft?'预览草稿':flow?'确认定稿并生成':'生成手写预览'}</button>
   </div>
@@ -110,7 +112,7 @@ export function WorkspaceTab({activeMd, activeWorkspaceId:wid,activeWorkspaceDir
        const body=v.error?<span className="fh-warn">{v.error} · {b.text}</span>:v.parts.map((p,j)=>
         'html' in p?<span key={j} dangerouslySetInnerHTML={{__html:p.html!}}/>:<React.Fragment key={j}>{p.text}</React.Fragment>);
        return <div key={i} className={'fh-block '+b.kind} data-line={b.line}>
-        {b.kind==='image'?<Figure block={b} wid={wid} key={String(b.path)+b.version}/>:b.kind==='heading'?
+        {b.kind==='image'?<Figure ready={()=>setSeen(prev=>new Set(prev).add(b.path!+b.version!))} block={b} wid={wid} key={String(b.path)+b.version}/>:b.kind==='heading'?
           React.createElement('h'+b.level,null,body):body}
         {b.kind!=='spacer'&&<button className="fh-ask" title="请外部 AI 修改此处" onClick={()=>{select(i===selected?-1:i);ask('')}}><ArrowUpRight size={14}/>AI</button>}
         {selected===i&&<div className="fh-request"><input autoFocus className="input" value={request} onChange={e=>ask(e.target.value)} placeholder="希望怎样修改这段内容？"/>
