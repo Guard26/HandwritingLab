@@ -165,7 +165,9 @@ export const App: React.FC = () => {
       }
     });
   };
-  const [renderBusy,setRenderBusy]=useState(false);
+  const [approving,setApproving]=useState(false);
+  const [isRendering,setRenderBusy]=useState(false);
+  const renderBusy=approving||isRendering;
   const [entry,setEntry]=useState<'new'|'open'|null>(null);
   const [input,setInput]=useState('');
   const [changing,setChanging]=useState(false);
@@ -177,7 +179,7 @@ export const App: React.FC = () => {
       await flushHeader();
       if(state?.active_workspace_id) await bridge.callTool('hwlab_app_workspaces',{action:'bind_md',active_md:path,workspace_id:state.active_workspace_id});
       selectedMarkdown.current=path;
-      setActiveMd(path);
+      // Publish the selection together with the matching workspace response.
       await loadState();
       setSyncTick(n=>n+1);
     }catch(e:any){notify(e.message,'err')}
@@ -224,7 +226,7 @@ export const App: React.FC = () => {
       setLoadError('');
       const wsChanged = lastLoadedWsId.current !== undefined && lastLoadedWsId.current !== s.active_workspace_id;
       lastLoadedWsId.current = s.active_workspace_id;
-      if (wsChanged) {
+      if (wsChanged || (!s.active_workspace_id && selected && s.session.active_md === selected)) {
         setActiveMd(s.session.active_md || '');
       } else {
         setActiveMd((prev) => {
@@ -395,7 +397,7 @@ export const App: React.FC = () => {
         <button disabled={renderBusy||changing} className="btn ghost sm" onClick={()=>{setEntry('open');setInput('')}}><FolderOpen size={15}/>打开目录</button>
         <div className="fh-tabs">
           <button aria-pressed={tab==='workspace'} onClick={()=>changeTab('workspace')}><FileText size={15}/>印刷审阅</button>
-          <button aria-pressed={tab==='render'} onClick={()=>changeTab('render')}><PenLine size={15}/>手写预览</button>
+          <button disabled={approving} aria-pressed={tab==='render'} onClick={()=>changeTab('render')}><PenLine size={15}/>手写预览</button>
         </div>
         <button className="fh-icon" title="切换外观" onClick={cycleTheme}>{resolvedTheme==='dark'?<Moon size={16}/>:<Sun size={16}/>}</button>
         <button className="fh-icon" title="高级设置" onClick={()=>setDrawer('settings')}><Settings size={17}/></button>
@@ -419,7 +421,7 @@ export const App: React.FC = () => {
         )}
 
         {tab === 'workspace' && (
-          <WorkspaceTab key={JSON.stringify([state.active_workspace_id,activeMd])}
+          <WorkspaceTab onBusy={setApproving} key={JSON.stringify([state.active_workspace_id,activeMd])}
             disabled={renderBusy||missingHandwriting||!!headerError}
             activeMd={activeMd}
             activeWorkspaceId={state.active_workspace_id}
@@ -433,6 +435,7 @@ export const App: React.FC = () => {
             onRefreshState={loadState}
             onDirtyChange={handleEditorDirtyChange}
             onStep2ConfirmAndRender={() => {
+              if(lastLoadedWsId.current!==state.active_workspace_id||selectedMarkdown.current!==activeMd)return;
               if(missingHandwriting){setDrawer('capture');return;}
               setTab('render');
               setAutoGpuTrigger((n) => n + 1);

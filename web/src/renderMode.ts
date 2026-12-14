@@ -41,6 +41,6 @@ export function initialView({hasDocument,hasInk,cached,tier,seconds}:{
   if (cached) return 'render';
   if (seconds !== undefined && seconds >= 8) return 'workspace';
   if (tier==='cuda_high'||tier==='cuda_mid') return 'render';
-  if ((tier==='mps'||tier==='xpu') && seconds!==undefined && seconds<3) return 'render';
+  if ((tier==='mps'||tier==='xpu') && typeof seconds==='number' && seconds<3) return 'render';
   return 'workspace';
 }

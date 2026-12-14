@@ -6,6 +6,7 @@ import {bridge} from '../bridge';
 import type {ExperimentMaterial, MarkdownDocData, ReviewBlock, WorkflowStatusSummary} from '../types';
 
 interface Props {
+  onBusy:(value:boolean)=>void;
   disabled?:boolean;
   activeMd: string;
   activeWorkspaceId?: string | null;
@@ -45,8 +46,10 @@ function Figure({block,wid,ready}:{block:ReviewBlock;wid?:string|null;ready:()=>
   return <figure>{src==='error'||!block.path?'图表不可用':src?<img onLoad={ready} src={src} alt={block.text}/>: '正在读取图表…'}<figcaption>{block.text}</figcaption></figure>;
 }
 
-export function WorkspaceTab({disabled,activeMd, activeWorkspaceId:wid,activeWorkspaceDir,paper,header,flushHeader,
+export function WorkspaceTab({onBusy,disabled,activeMd, activeWorkspaceId:wid,activeWorkspaceDir,paper,header,flushHeader,
  workflowStatus:flow,materials,syncTick,onRefreshState,onStep2ConfirmAndRender,notify}:Props){
+ const live=React.useRef(true);
+ useEffect(()=>{live.current=true;return ()=>{live.current=false;onBusy(false)}},[]);
  const [doc,setDoc]=useState<MarkdownDocData>();
  const [error,setError]=useState('');
  const [generation,nextGeneration]=useState(0);
@@ -76,7 +79,7 @@ export function WorkspaceTab({disabled,activeMd, activeWorkspaceId:wid,activeWor
  const invalid=incomplete||doc.math_warnings.length>0||view.some(v=>v.error);
  async function approve(){
    if(!doc||invalid||busy)return;
-   setBusy(true);
+   setBusy(true);onBusy(true);
    try{
      const revision=await flushHeader();
      if(flow){
@@ -84,8 +87,8 @@ export function WorkspaceTab({disabled,activeMd, activeWorkspaceId:wid,activeWor
         expected_header_revision:revision,paper,header,workspace_id:wid||undefined,workspace_dir:activeWorkspaceDir||undefined});
        await onRefreshState();
      }
-     onStep2ConfirmAndRender();
-   }catch(e:any){notify(e.message,'err');reload(n=>n+1)}finally{setBusy(false)}
+     if(live.current)onStep2ConfirmAndRender();
+   }catch(e:any){notify(e.message,'err');reload(n=>n+1)}finally{if(live.current){setBusy(false);onBusy(false)}}
  }
  async function send(b:ReviewBlock){
    if(!doc)return;

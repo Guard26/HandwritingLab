@@ -223,7 +223,7 @@ export const RenderTab: React.FC<Props> = ({
   useEffect(()=>{onBusy(rendering||repairing);return ()=>onBusy(false)},[rendering,repairing,onBusy]);
   const opened=useRef(false);
   useEffect(()=>{
-    if(!visible||opened.current||!activeMd||!state.doctor.glyphs.natural_unique_chars)return;
+    if(!visible||opened.current||activeMd!==state.session.active_md||!activeMd||!state.doctor.glyphs.natural_unique_chars)return;
     opened.current=true;
     // Opening a view never approves or launches generation of a final report.
     if(!previewDir&&!autoGpuTrigger&&!rendering) void triggerRender('draft');

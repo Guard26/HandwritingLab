@@ -67,6 +67,7 @@ test('first view uses hardware, previous duration, valid cache and ink', ()=>{
  assert.equal(initialView({...cfg,tier:'cpu'}),'workspace');
  assert.equal(initialView({...cfg,tier:'cpu',cached:true}),'render');
  assert.equal(initialView({...cfg,hasInk:false}),'workspace');
+ assert.equal(initialView({...cfg,tier:'mps',seconds:null}),'workspace');
  assert.equal(initialView({...cfg,tier:'xpu',seconds:1.2}),'render');
  assert.equal(initialView({...cfg,hasDocument:false}),'workspace');
 });
