@@ -2887,7 +2887,8 @@ def run_export_output(
                 if not append_files and append_material_ids is None:
                     valid_appends = selected
             wf.assert_ready_for_render(
-                require_approval=True, attachments=selected, raw_material_paths=raw,
+                require_approval=True, md_path=active_ws.get("active_md") if active_ws else None,
+                attachments=selected, raw_material_paths=raw,
                 header=_project_header(profile, state) if active_ws is not None else None,
             )
             # Even a body-only export must pass the full approval and snapshot checks above.

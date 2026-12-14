@@ -24,6 +24,7 @@ import { pageSummary, previewOutput, renderRequest, requiresApproval, type Rende
 import type { ExperimentMaterial, GlyphBox, GlyphCompareItem, RenderPageData, StudioState } from '../types';
 
 interface Props {
+  onBusy:(busy:boolean)=>void;
   visible: boolean;
   state: StudioState;
   activeMd: string;
@@ -48,7 +49,7 @@ interface Rect {
 }
 
 export const RenderTab: React.FC<Props> = ({
-  state, visible,
+  state, visible,onBusy,
   activeMd,
   activeWorkspaceId,
   header,
@@ -218,12 +219,21 @@ export const RenderTab: React.FC<Props> = ({
   };
 
   // 纯 Markdown 工作区的第 ② 步仅生成草稿，完成审批后按设备选择正式渲染方式。
+  const canAccelerate=state.doctor.gpu.available && !!state.doctor.models.base_models_ready;
+  useEffect(()=>{onBusy(rendering||repairing);return ()=>onBusy(false)},[rendering,repairing,onBusy]);
+  const opened=useRef(false);
+  useEffect(()=>{
+    if(!visible||opened.current||!activeMd||!state.doctor.glyphs.natural_unique_chars)return;
+    opened.current=true;
+    // Opening a view never approves or launches generation of a final report.
+    if(!previewDir&&!autoGpuTrigger&&!rendering) void triggerRender('draft');
+  },[visible,activeMd,previewDir,autoGpuTrigger]);
   const lastHandledTrigger = useRef(0);
   useEffect(() => {
     if (autoGpuTrigger > 0 && autoGpuTrigger !== lastHandledTrigger.current) {
       lastHandledTrigger.current = autoGpuTrigger;
       onConsumeTrigger();
-      triggerRender(pendingApproval ? 'draft' : state.doctor.gpu.available ? 'gpu' : 'cpu');
+      triggerRender(pendingApproval ? 'draft' : canAccelerate ? 'gpu' : 'cpu');
     }
   }, [autoGpuTrigger]);
 
@@ -555,7 +565,7 @@ export const RenderTab: React.FC<Props> = ({
             {renderMode === 'cpu' ? <Loader2 size={13} className="spin" /> : <Zap size={13} />}
             极速重排
           </button>
-          <button hidden={!state.doctor.gpu.available} className="btn sm primary" disabled={rendering || repairing || pendingApproval} onClick={() => triggerRender('gpu')}>
+          <button hidden={!canAccelerate} className="btn sm primary" disabled={rendering || repairing || pendingApproval} onClick={() => triggerRender('gpu')}>
             {renderMode === 'gpu' ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
             GPU 补字并渲染
           </button>

@@ -33,3 +33,14 @@ export function previewOutput(mode: RenderMode, result: {
     draft,
   };
 }
+
+export function initialView({hasDocument,hasInk,cached,tier,seconds}:{
+  hasDocument:boolean;hasInk:boolean;cached:boolean;tier?:string;seconds?:number;
+}):'workspace'|'render' {
+  if (!hasDocument || !hasInk) return 'workspace';
+  if (cached) return 'render';
+  if (seconds !== undefined && seconds >= 8) return 'workspace';
+  if (tier==='cuda_high'||tier==='cuda_mid') return 'render';
+  if ((tier==='mps'||tier==='xpu') && seconds!==undefined && seconds<3) return 'render';
+  return 'workspace';
+}

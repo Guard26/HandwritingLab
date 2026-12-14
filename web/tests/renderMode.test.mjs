@@ -57,3 +57,16 @@ test('approved CPU and GPU renders keep the formal tool and PDF', () => {
       { dir: '/test/pages', pdf: '/test/final.pdf', draft: false });
   }
 });
+
+import {initialView} from '../src/renderMode.ts';
+
+test('first view uses hardware, previous duration, valid cache and ink', ()=>{
+ const cfg={hasDocument:true,hasInk:true,cached:false,tier:'cuda_high'};
+ assert.equal(initialView(cfg),'render');
+ assert.equal(initialView({...cfg,seconds:12}),'workspace');
+ assert.equal(initialView({...cfg,tier:'cpu'}),'workspace');
+ assert.equal(initialView({...cfg,tier:'cpu',cached:true}),'render');
+ assert.equal(initialView({...cfg,hasInk:false}),'workspace');
+ assert.equal(initialView({...cfg,tier:'xpu',seconds:1.2}),'render');
+ assert.equal(initialView({...cfg,hasDocument:false}),'workspace');
+});

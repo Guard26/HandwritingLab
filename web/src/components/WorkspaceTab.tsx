@@ -6,6 +6,7 @@ import {bridge} from '../bridge';
 import type {ExperimentMaterial, MarkdownDocData, ReviewBlock, WorkflowStatusSummary} from '../types';
 
 interface Props {
+  disabled?:boolean;
   activeMd: string;
   activeWorkspaceId?: string | null;
   activeWorkspaceDir?: string | null;
@@ -44,7 +45,7 @@ function Figure({block,wid,ready}:{block:ReviewBlock;wid?:string|null;ready:()=>
   return <figure>{src==='error'||!block.path?'图表不可用':src?<img onLoad={ready} src={src} alt={block.text}/>: '正在读取图表…'}<figcaption>{block.text}</figcaption></figure>;
 }
 
-export function WorkspaceTab({activeMd, activeWorkspaceId:wid,activeWorkspaceDir,paper,header,flushHeader,
+export function WorkspaceTab({disabled,activeMd, activeWorkspaceId:wid,activeWorkspaceDir,paper,header,flushHeader,
  workflowStatus:flow,materials,syncTick,onRefreshState,onStep2ConfirmAndRender,notify}:Props){
  const [doc,setDoc]=useState<MarkdownDocData>();
  const [error,setError]=useState('');
@@ -101,7 +102,7 @@ export function WorkspaceTab({activeMd, activeWorkspaceId:wid,activeWorkspaceDir
     <strong title={activeMd}>{doc.name}</strong>
     {incomplete&&<span role='alert'>请等待图表加载，失败时刷新</span>}<span>{attachments.length} 份附页</span>
     <button className="btn sm" title="重新读取" onClick={()=>reload(n=>n+1)}><RefreshCw size={14}/></button>
-    <button className="btn primary" disabled={busy||invalid||!doc.content_hash} onClick={approve}><Check size={15}/>{busy?'正在校验…':draft?'预览草稿':flow?'确认定稿并生成':'生成手写预览'}</button>
+    <button className="btn primary" disabled={disabled||busy||invalid||!doc.content_hash} onClick={approve}><Check size={15}/>{busy?'正在校验…':draft?'预览草稿':flow?'确认定稿并生成':'生成手写预览'}</button>
   </div>
   <div className="fh-scroll">
     {issues.map(i=><div className="review-checks" key={i.id}>{i.title} · {i.message} {i.suggested_action}</div>)}

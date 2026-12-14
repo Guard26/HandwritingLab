@@ -6,6 +6,7 @@ export interface DoctorInfo {
   version: string;
   project_root: string;
   profile_path: string;
+  hardware?: {tier?: string};
   gpu: {
     available: boolean;
     backend?: string;
@@ -24,6 +25,7 @@ export interface DoctorInfo {
   };
   models: {
     fontdiffuser_repo: boolean;
+    base_models_ready?: boolean;
     base_content_encoder: boolean;
     personal_ckpt_ready: boolean;
     personal_ckpt_dir: string;

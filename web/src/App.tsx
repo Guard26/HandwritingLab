@@ -18,6 +18,7 @@ import {
   Sparkles,
   Sun,
 } from 'lucide-react';
+import {initialView} from './renderMode';
 import { bridge } from './bridge';
 import { HandwritingPadTab } from './components/HandwritingPadTab';
 import { PrepareTab } from './components/PrepareTab';
@@ -164,6 +165,7 @@ export const App: React.FC = () => {
       }
     });
   };
+  const [renderBusy,setRenderBusy]=useState(false);
   const [entry,setEntry]=useState<'new'|'open'|null>(null);
   const [input,setInput]=useState('');
   const [changing,setChanging]=useState(false);
@@ -196,6 +198,7 @@ export const App: React.FC = () => {
       setEntry(null);await loadState();setSyncTick(n=>n+1);
     }catch(e:any){notify(e.message,'err')}finally{setChanging(false)}
   }
+  const initialized=useRef('');
   const stateRequest = useRef(0);
   const selectedMarkdown = useRef(activeMd);
   selectedMarkdown.current = activeMd;
@@ -209,6 +212,14 @@ export const App: React.FC = () => {
       }
       if (request !== stateRequest.current) return;
       if (editorDirtyRef.current && lastLoadedWsId.current !== s.active_workspace_id) return;
+      const key=JSON.stringify([s.active_workspace_id,s.session.active_md]);
+      if(initialized.current!==key){
+        initialized.current=key;
+        const first=initialView({hasDocument:!!s.session.active_md,hasInk:!!s.doctor.glyphs.natural_unique_chars,
+          cached:!!s.session.cached_render,tier:s.doctor.hardware?.tier||s.doctor.gpu.tier,seconds:s.session.render_seconds});
+        setTab(first);
+        setAutoGpuTrigger(0);
+      }
       setState(s);
       setLoadError('');
       const wsChanged = lastLoadedWsId.current !== undefined && lastLoadedWsId.current !== s.active_workspace_id;
@@ -249,7 +260,7 @@ export const App: React.FC = () => {
   const handleSwitchWorkspace = useCallback(
     async (wsId: string) => {
       try {
-        await writes.current.tail;
+        await flushHeader();
         await bridge.callTool('hwlab_app_workspaces', { action: 'switch', workspace_id: wsId });
         setExtractedChapter(null);
         await loadState();
@@ -260,7 +271,7 @@ export const App: React.FC = () => {
         notify(e.message || '切换工作区失败', 'err');
       }
     },
-    [loadState, notify],
+    [loadState, notify, header, state?.active_workspace_id],
   );
 
   useEffect(() => {
@@ -376,12 +387,12 @@ export const App: React.FC = () => {
       <header className="fh-bar">
         <button className="fh-icon" title="折叠或展开侧栏" aria-expanded={railExpanded} onClick={()=>setRailExpanded(v=>!v)}><PanelLeft size={18}/></button>
         <div className="fh-brand"><PenLine size={19}/>FreeHand</div>
-        <select className="fh-project" aria-label="切换实验" value={state.active_workspace_id||''} onChange={e=>handleSwitchWorkspace(e.target.value)}>
+        <select disabled={renderBusy||changing} className="fh-project" aria-label="切换实验" value={state.active_workspace_id||''} onChange={e=>handleSwitchWorkspace(e.target.value)}>
           {!state.active_workspace_id&&<option value="">独立报告</option>}
           {state.workspaces?.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}
         </select>
-        <button className="btn ghost sm" onClick={()=>{setEntry('new');setInput('')}}><Plus size={15}/>新建实验</button>
-        <button className="btn ghost sm" onClick={()=>{setEntry('open');setInput('')}}><FolderOpen size={15}/>打开目录</button>
+        <button disabled={renderBusy||changing} className="btn ghost sm" onClick={()=>{setEntry('new');setInput('')}}><Plus size={15}/>新建实验</button>
+        <button disabled={renderBusy||changing} className="btn ghost sm" onClick={()=>{setEntry('open');setInput('')}}><FolderOpen size={15}/>打开目录</button>
         <div className="fh-tabs">
           <button aria-pressed={tab==='workspace'} onClick={()=>changeTab('workspace')}><FileText size={15}/>印刷审阅</button>
           <button aria-pressed={tab==='render'} onClick={()=>changeTab('render')}><PenLine size={15}/>手写预览</button>
@@ -392,7 +403,7 @@ export const App: React.FC = () => {
       <div className="fh-area">
       <aside className="fh-side" hidden={!railExpanded}>
         <PrepareTab key={state.active_workspace_id || "standalone"} state={state} activeMd={activeMd}
-          setActiveMd={selectReport} header={header} setHeader={editHeader} onRefreshState={loadState} notify={notify}/>
+          setActiveMd={path=>renderBusy?notify("请等当前渲染结束再切换","info"):selectReport(path)} header={header} setHeader={editHeader} onRefreshState={loadState} notify={notify}/>
         <button className="fh-library" onClick={()=>setDrawer('capture')}><PenTool size={17}/>个人字库 <span>{doc.glyphs.natural_unique_chars} 字</span></button>
       </aside>
       <main className="fh-stage">
@@ -409,6 +420,7 @@ export const App: React.FC = () => {
 
         {tab === 'workspace' && (
           <WorkspaceTab key={JSON.stringify([state.active_workspace_id,activeMd])}
+            disabled={renderBusy||missingHandwriting||!!headerError}
             activeMd={activeMd}
             activeWorkspaceId={state.active_workspace_id}
             activeWorkspaceDir={state.active_workspace?.workspace_dir}
@@ -430,8 +442,8 @@ export const App: React.FC = () => {
         )}
 
         <div className="fh-hand" hidden={tab!=='render'}>
-          <RenderTab visible={tab==='render'&&!drawer&&!entry}
-            key={JSON.stringify([state.active_workspace_id, activeMd])}
+          <RenderTab onBusy={setRenderBusy} visible={tab==='render'&&!drawer&&!entry}
+            key={JSON.stringify([state.active_workspace_id, activeMd,state.session.md_hash])}
             state={state}
             activeMd={activeMd}
             activeWorkspaceId={state.active_workspace_id}
