@@ -88,6 +88,16 @@ def test_agent_end_to_end_and_reexport(tmp_path, synthetic_glyph_profile, capsys
     assert Path(result["pdf_path"]).stat().st_size < 20_000_000
     _assert_records(result["pdf_path"], n, sources)
     _assert_records(result["body_pdf_path"], n, [])
+    Path(result["preview_paths"][0]).rename(root / "orphan.png")
+    other = root / "other.md"
+    other.write_bytes(Path(md).read_bytes())
+    call("app_workspaces", action="bind_md", active_md=str(other), workspace_id=wid)
+    switched = call("app_state")
+    assert not switched["session"]["last_preview_dir"] and not switched["workflow_status"]["approval_valid"]
+    with pytest.raises(ValueError, match="当前报告"):
+        call("app_export", workspace_id=wid)
+    call("app_workspaces", action="bind_md", active_md=md, workspace_id=wid)
+    assert call("app_state")["session"]["cached_render"]
     preview = service.run_get_render_page(str(Path(result["preview_paths"][0]).parent),
                                           page_num=n+2, workspace_id=wid, profile_path=profile)
     assert preview["is_attachment"] and not preview["boxes"]

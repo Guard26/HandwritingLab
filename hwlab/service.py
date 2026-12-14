@@ -429,6 +429,8 @@ def run_manage_workspaces(
             if eff_id and eff_id in wss:
                 md_p = str(Path(active_md).expanduser().resolve())
                 _resolve_workspace_for_path(profile, md_p, eff_id)
+                if not Path(md_p).is_file() or Path(md_p).suffix.lower() != ".md":
+                    raise ValueError("请选择已有 Markdown 报告")
                 wss[eff_id]["active_md"] = md_p
                 wss[eff_id]["updated_at"] = int(time.time())
                 _save_workspace_registry(profile, reg)
@@ -792,8 +794,9 @@ def run_render_markdown(
         )
         appended_files = merge_paths
     render_src_md = approved_snapshot_path or md_path
+    rendered_text = checked_source(render_src_md.read_text(encoding="utf-8-sig"))
     blocks = parse_markdown(
-        checked_source(render_src_md.read_text(encoding="utf-8-sig")),
+        rendered_text,
         md_dir=render_src_md.parent,
         frozen_images=bool(approved_snapshot_path),
         images_dir=eff_render_img_dir,
@@ -886,6 +889,7 @@ def run_render_markdown(
 
     res = {
         **save_info,
+        "rendered_hash": sha256_text(rendered_text),
         "body_pdf_path": str(body_pdf),
         "appended_files": appended_files,
         "pdf_hash": sha256_file(out_pdf_p) if merge_paths else body_hash,
@@ -1430,6 +1434,8 @@ def _save_studio_session(profile: ProfileConfig, render_res: Dict[str, Any], pre
                 receipts[os.path.normcase(prior["body_pdf_path"])] = prior
         cur.update(
             {
+                "rendered_hash": render_res["rendered_hash"],
+                "render_seconds": render_res["total_seconds"],
                 "last_md": render_res.get("input_md"),
                 "last_pdf": render_res.get("pdf_path"),
                 "last_pdf_hash": render_res["pdf_hash"],
@@ -1470,6 +1476,8 @@ def _save_studio_session(profile: ProfileConfig, render_res: Dict[str, Any], pre
             w = wss[target_id]
             if in_md_str:
                 w["active_md"] = in_md_str
+            w.update(rendered_md=in_md_str, rendered_hash=render_res["rendered_hash"],
+                     render_seconds=render_res["total_seconds"])
             w["last_pdf"] = render_res.get("pdf_path")
             w["last_preview_dir"] = str(preview_dir) if preview_dir else None
             w["last_approval_hash"] = render_res.get("approval_hash")
@@ -1717,7 +1725,7 @@ def run_studio_state(
                         selected = context.get("attachments", selected)
                         raw = context.get("raw_material_paths", raw)
                     workflow.assert_ready_for_render(
-                        require_approval=True, attachments=selected, raw_material_paths=raw,
+                        require_approval=True, md_path=active_md, attachments=selected, raw_material_paths=raw,
                         header=project_header, invalidate_stale=False,
                     )
                 except (OSError, ValueError) as exc:
@@ -1736,6 +1744,17 @@ def run_studio_state(
             }
         except Exception:
             workflow_status = None
+
+    receipt = active_ws or session
+    md_hash = sha256_text(Path(active_md).read_text("utf-8-sig")) if active_md and Path(active_md).is_file() else None
+    rendered = receipt.get("rendered_md") or receipt.get("last_md")
+    current = bool(md_hash and rendered and _document_material_key(active_md) == _document_material_key(rendered)
+                   and receipt.get("rendered_hash") == md_hash)
+    if workflow_status:
+        current = current and workflow_status["approval_valid"] and (
+            workflow_status["approval_hash"] == receipt.get("last_approval_hash"))
+    if not current and (receipt.get("rendered_hash") or (active_ws and active_md)):
+        preview_dir, eff_last_pdf, eff_last_pages = None, None, 0
 
     ws_list = sorted(
         [
@@ -1784,6 +1803,9 @@ def run_studio_state(
             "last_header": project_header if project_header is not None else session.get("last_header", profile.default_header),
             "last_paper": (active_ws or session).get("last_paper", profile.render.paper),
             "active_md": active_md,
+            "md_hash": md_hash,
+            "render_seconds": receipt.get("render_seconds"),
+            "cached_render": bool(current and preview_dir and eff_last_pdf and Path(eff_last_pdf).is_file()),
             "last_pdf": eff_last_pdf,
             "last_preview_dir": preview_dir,
             "last_pages": eff_last_pages,
@@ -2421,6 +2443,17 @@ def _preview_page_files(directory: Path) -> List[Path]:
     return pages
 
 
+def _require_current_report(receipt):
+    rendered = receipt.get("rendered_md") or receipt.get("last_md")
+    active = receipt.get("active_md") or rendered
+    if rendered and active and _document_material_key(rendered) != _document_material_key(active):
+        raise ValueError("当前报告与渲染记录不一致，请重新渲染")
+    if active and receipt.get("rendered_hash") and (
+        not Path(active).is_file() or sha256_text(Path(active).read_text("utf-8-sig")) != receipt["rendered_hash"]
+    ):
+        raise ValueError("当前报告已更改，请重新渲染")
+
+
 def run_get_render_page(
     preview_dir: Optional[str] = None,
     page_num: int = 1,
@@ -2441,17 +2474,14 @@ def run_get_render_page(
     if pdir is None or not pdir.exists():
         raise FileNotFoundError("尚无已渲染的手写预览页，请先执行一次渲染。")
 
-    page_files = _preview_page_files(pdir)
-    if not page_files:
-        raise FileNotFoundError(f"预览目录中未找到 page_*.png: {pdir}")
-
-    body_pages = total_pages = len(page_files)
     receipt = ws if ws is not None else _load_studio_session(profile)
     # For a formal render, show the delivered bytes (including appended scans).
     # Retain original canvas coordinates for hit testing on the body.
     delivered = receipt.get("last_pdf")
     if delivered and receipt.get("last_preview_dir") == str(pdir) and receipt.get("last_pdf_hash"):
         import pymupdf
+        _require_current_report(receipt)
+        body_pages = receipt.get("last_pages", 0)
         pdf = Path(delivered).resolve()
         _resolve_workspace_for_path(profile, pdf, wid)
         payload = pdf.read_bytes()
@@ -2466,6 +2496,10 @@ def run_get_render_page(
             im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
             img_path = pdf
     else:
+        page_files = _preview_page_files(pdir)
+        if not page_files:
+            raise FileNotFoundError(f"预览目录中未找到 page_*.png: {pdir}")
+        body_pages = total_pages = len(page_files)
         pno = max(1, min(total_pages, int(page_num)))
         img_path = page_files[pno - 1]
         im = Image.open(img_path).convert("RGB")
@@ -2709,6 +2743,8 @@ def run_export_output(
     profile = ProfileConfig.load(profile_path)
     sess = _load_studio_session(profile)
     _, active_ws = _resolve_active_workspace(profile, workspace_id=workspace_id, strict_explicit=bool(workspace_id))
+    if active_ws and active_ws.get("rendered_md"):
+        _require_current_report(active_ws)
     eff_pdf_src = src_pdf or (active_ws.get("last_pdf") if active_ws else sess.get("last_pdf"))
     eff_prev_src = preview_dir or (active_ws.get("last_preview_dir") if active_ws else sess.get("last_preview_dir"))
     if expected_preview_dir is not None and (

@@ -162,6 +162,7 @@ export const RenderTab: React.FC<Props> = ({
       setPageData(res);
       setPageNum(res.page_num);
     } catch (e: any) {
+      if (request === pageRequest.current) setPageData(null);
       if (request === pageRequest.current) notify(e.message || '加载手写预览页失败', 'err');
     } finally {
       if (request === pageRequest.current) setLoadingPage(false);
@@ -283,7 +284,7 @@ export const RenderTab: React.FC<Props> = ({
   };
 
   const onMouseDown = (ev: React.MouseEvent) => {
-    if (ev.button !== 0 || !pageData) return;
+    if (ev.button !== 0 || !pageData || pageData.is_attachment || pageData.page_num!==pageNum) return;
     const pt = getRelativePct(ev);
     if (!pt) return;
     setDragging(true);
@@ -389,7 +390,7 @@ export const RenderTab: React.FC<Props> = ({
 
   const canExport = Boolean(
     !isDraft && !pendingApproval && !rendering && !repairing && !loadingPage
-    && pageData && pageData.preview_dir === previewDir,
+    && pageData && pageData.page_num === pageNum && pageData.preview_dir === previewDir,
   );
   const pdfInBrowser = exportFormat === 'pdf' && bridge.caps.mode === 'local_http';
   const showSaveFilePicker = window === window.top ? (window as Window & {

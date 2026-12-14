@@ -875,6 +875,8 @@ class ExperimentWorkflow:
             return False, "报告尚未批准或批准已失效"
         try:
             saved_kwargs = self.approval.get("context") or {}
+            if md_path and saved_kwargs.get("md_path") and Path(md_path).resolve() != Path(saved_kwargs["md_path"]).resolve():
+                return False, "当前报告与审批报告路径不同"
             saved_manifest = self.approval.get("approval_manifest") or {}
             # 仅当审批上下文显式锁定过对应维度时才校验该维度变化；若未传参数（如 snapshot 实时探测）则从 context 还原
             eff_att = attachments if attachments is not None else saved_kwargs.get("attachments")

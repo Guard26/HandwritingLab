@@ -143,6 +143,9 @@ export interface StudioState {
     last_paper?: string | null;
     last_stroke_weight?: number;
     header_revision?: number;
+    cached_render?: boolean;
+    md_hash?: string;
+    render_seconds?: number;
     last_header?: Record<string, string>;
     materials?: ExperimentMaterial[];
     updated_at?: number;
