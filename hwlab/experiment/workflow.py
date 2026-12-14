@@ -1138,6 +1138,7 @@ class ExperimentWorkflow:
             and not bool(rep_art.get("stale"))
             and not bool(val_art.get("stale"))
         )
+        outdated = bool(sum_art.get("path") and sum_art.get("uncertainty_model_version") != UNCERTAINTY_MODEL_VERSION)
         approval_stale_reason: Optional[str] = None
         try:
             self._custom_section()
@@ -1151,6 +1152,9 @@ class ExperimentWorkflow:
                 approval_stale_reason = reason
         else:
             approval_valid = False
+        if outdated:
+            can_render = approval_valid = False
+            approval_stale_reason = "不确定度计算模型已更新，请重新分析、更新草稿并重新定稿。"
         return {
             "revision": self.revision,
             "state": self.state,

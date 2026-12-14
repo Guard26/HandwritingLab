@@ -846,11 +846,9 @@ def run_render_markdown(
                     prev_p = Path(preview_dir).resolve()
                     if any(prev_p.glob("page_*.png")) or (prev_p / "layout_boxes.json").exists():
                         raise FileExistsError("指定预览目录已有页面，请使用新目录")
-                elif ws_root:
+                else:
                     out_pdf_p.parent.mkdir(parents=True, exist_ok=True)
                     prev_p = Path(tempfile.mkdtemp(prefix=f"{out_pdf_p.stem}_", suffix="_pages", dir=out_pdf_p.parent))
-                else:
-                    prev_p = out_pdf_p.parent / f"{out_pdf_p.stem}_pages"
             body_pdf = out_pdf_p
             if merge_paths:
                 cache = _render_cache(profile, ws_root)
@@ -993,10 +991,8 @@ def run_preview_markdown(
             out_pdf_p = draft_dir / f"{md_path.stem}_draft_preview.pdf"
         with file_lock(out_pdf_p):
             out_pdf_p = _unused_output_path(out_pdf_p, stem_suffix="_draft_preview")
-            prev_p = out_pdf_p.parent / f"{out_pdf_p.stem}_pages"
-            if workspace_id:
-                # Never reuse an orphaned page directory or follow a redirected one.
-                prev_p = Path(tempfile.mkdtemp(prefix=f"{out_pdf_p.stem}_", suffix="_pages", dir=out_pdf_p.parent))
+            out_pdf_p.parent.mkdir(parents=True, exist_ok=True)
+            prev_p = Path(tempfile.mkdtemp(prefix=f"{out_pdf_p.stem}_", suffix="_draft_preview_pages", dir=out_pdf_p.parent))
             save_info = engine.save(
                 out_pdf_p, preview_dir=prev_p, dpi=profile.render.dpi, jpeg_quality=profile.render.jpeg_quality,
                 max_pdf_mb=profile.render.max_pdf_mb if max_pdf_mb is None else max_pdf_mb,

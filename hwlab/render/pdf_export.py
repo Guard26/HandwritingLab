@@ -384,6 +384,10 @@ def write_image_pdf(
                            expected_pages=len(images), overwrite=overwrite)
 
 
+# A delivered copy has no trusted receipt linking it to a clean body.
+_MERGED_MARKER = "HandwritingLab:merged-records:v1"
+
+
 def export_pdf(
     source: Path, destination: Path, attachments: Sequence[str], body: bytes | None,
     max_mb: float, *, overwrite: bool = False, preserve_records: bool = False,
@@ -402,6 +406,8 @@ def export_pdf(
     with _temporary_pdf(destination) as baseline:
         attachment_pages = []
         with _open_pdf(source, body) as src:
+            if (src.metadata or {}).get("keywords") == _MERGED_MARKER:
+                raise ValueError("该 PDF 已含附件，请使用原始渲染回执或纯正文重新导出")
             body_pages = len(src)
             is_a4 = all(_is_a4(page) for page in src)
             size = len(body) if body is not None else source.stat().st_size
@@ -430,6 +436,8 @@ def export_pdf(
                             "last_page": len(doc), "page_count": len(doc) - previous_pages,
                         })
                     total_pages = len(doc)
+                    if attachments:
+                        doc.set_metadata({"keywords": _MERGED_MARKER})
                     doc.save(baseline, **_SAVE_OPTIONS)
         info = _finish_pdf(baseline, destination, body_pages, max_mb,
                            expected_pages=total_pages, overwrite=overwrite, preserve_records=preserve_records)

@@ -11,7 +11,7 @@ from hwlab.experiment.units import parse_unit
 
 
 _ROUNDING_TOL = 64 * sys.float_info.epsilon
-UNCERTAINTY_MODEL_VERSION = 2
+UNCERTAINTY_MODEL_VERSION = 3
 
 
 @dataclass(frozen=True)
@@ -87,12 +87,13 @@ class CovarianceModel:
                 raise ValueError("相关矩阵不为半正定，请核对全部协方差")
 
     def cross_terms(self, left: dict[str, float], right: dict[str, float]) -> list[float]:
-        def cov(a: str, b: str) -> float:
+        def term(a: str, x: float, b: str, y: float) -> float:
             if a == b:
-                return float(self.sources[a].standard) ** 2
-            return self.pairs.get(tuple(sorted((a, b))), 0.0)
+                sigma = float(self.sources[a].standard)
+                return (x * sigma) * (y * sigma)
+            return x * self.pairs.get(tuple(sorted((a, b))), 0.0) * y
 
-        return [x * y * cov(a, b) for a, x in left.items() for b, y in right.items() if x and y]
+        return [term(a, x, b, y) for a, x in left.items() for b, y in right.items() if x and y]
 
     def standard(self, gradient: dict[str, float]) -> float:
         terms = self.cross_terms(gradient, gradient)

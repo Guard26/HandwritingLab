@@ -650,13 +650,19 @@ class HandwrittenReportEngine:
             preview_dir = Path(preview_dir)
             preview_dir.mkdir(parents=True, exist_ok=True)
             tasks_save = [(preview_dir / f"page_{idx:02d}.png", im) for idx, im in enumerate(pil_pages, 1)]
+
+            def save_page(pair):
+                path, image = pair
+                with path.open("xb") as stream:
+                    image.save(stream, format="PNG", compress_level=4)
+
             if len(tasks_save) > 1:
                 workers = min(len(tasks_save), max(2, min(6, os.cpu_count() or 4)))
                 with ThreadPoolExecutor(max_workers=workers) as ex:
-                    list(ex.map(lambda pair: pair[1].save(str(pair[0]), compress_level=4), tasks_save))
+                    list(ex.map(save_page, tasks_save))
             else:
-                for p, im in tasks_save:
-                    im.save(str(p), compress_level=4)
+                for pair in tasks_save:
+                    save_page(pair)
             preview_paths = [str(p) for p, _ in tasks_save]
             lb_path = preview_dir / "layout_boxes.json"
             lb_payload = {
@@ -665,7 +671,8 @@ class HandwrittenReportEngine:
                 "paper": self.paper_cfg.name,
                 "pages": self.page_boxes,
             }
-            lb_path.write_text(json.dumps(lb_payload, ensure_ascii=False), encoding="utf-8")
+            with lb_path.open("x", encoding="utf-8") as stream:
+                json.dump(lb_payload, stream, ensure_ascii=False)
             layout_boxes_path = str(lb_path)
 
         size_mb = round(out_pdf_path.stat().st_size / (1024 * 1024), 2)

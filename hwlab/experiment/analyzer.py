@@ -149,13 +149,61 @@ def _eval_ast_node(node: ast.AST, env: Dict[str, float]) -> float:
             raise ValueError(f"不支持的二元运算: {type(node.op).__name__}")
         lhs = _eval_ast_node(node.left, env)
         rhs = _eval_ast_node(node.right, env)
-        return float(fn(lhs, rhs))
+        result = fn(lhs, rhs)
+        if isinstance(result, complex):
+            raise ValueError("表达式结果超出实数域")
+        return float(result)
     if isinstance(node, ast.Call):
         assert isinstance(node.func, ast.Name)
         fn = _SAFE_FUNCS[node.func.id]
         arg_v = _eval_ast_node(node.args[0], env)
         return float(fn(arg_v))
     raise ValueError(f"不安全的表达式节点: {type(node).__name__}")
+
+
+def _value_and_partial(node: ast.AST, env: Dict[str, float], variable: str) -> Tuple[float, float]:
+    """Forward differentiation on the validated expression, avoiding scale-dependent steps."""
+    if isinstance(node, (ast.Constant, ast.Name)):
+        return _eval_ast_node(node, env), float(isinstance(node, ast.Name) and node.id == variable)
+    if isinstance(node, ast.UnaryOp):
+        x, dx = _value_and_partial(node.operand, env, variable)
+        op = _SAFE_UNARY_OPS[type(node.op)]
+        return op(x), op(dx)
+    if isinstance(node, ast.BinOp):
+        x, dx = _value_and_partial(node.left, env, variable)
+        y, dy = _value_and_partial(node.right, env, variable)
+        value = float(_SAFE_BIN_OPS[type(node.op)](x, y))
+        if isinstance(node.op, (ast.Add, ast.Sub)):
+            return value, _SAFE_BIN_OPS[type(node.op)](dx, dy)
+        if isinstance(node.op, ast.Mult):
+            return value, dx * y + x * dy
+        if isinstance(node.op, ast.Div):
+            return value, (dx - value * dy) / y
+        if isinstance(node.op, ast.Pow):
+            # Avoid log(x) for constant integer powers of nonpositive bases.
+            base = dx * y * math.pow(x, y - 1) if dx and y else 0.0
+            exponent = dy * value * math.log(x) if dy else 0.0
+            return value, base + exponent
+    if isinstance(node, ast.Call):
+        name = node.func.id
+        x, dx = _value_and_partial(node.args[0], env, variable)
+        value = _SAFE_FUNCS[name](x)
+        if not dx:
+            return value, 0.0
+        if name == "abs" and x == 0:
+            raise ValueError("绝对值在零点不可导")
+        factor = {
+            "sin": lambda: math.cos(x), "cos": lambda: -math.sin(x),
+            "tan": lambda: 1.0 + value * value,
+            "asin": lambda: 1.0 / math.sqrt(1.0 - x*x),
+            "acos": lambda: -1.0 / math.sqrt(1.0 - x*x),
+            "atan": lambda: 1.0 / (1.0 + x*x),
+            "sqrt": lambda: 0.5 / value, "exp": lambda: value,
+            "log": lambda: 1.0 / x, "log10": lambda: 1.0 / x / math.log(10),
+            "abs": lambda: math.copysign(1.0, x),
+        }[name]()
+        return value, dx * factor
+    raise ValueError("无法计算表达式的偏导数")
 
 
 def _safe_eval_expr(expr: str, env: Dict[str, float]) -> float:
@@ -919,7 +967,7 @@ def _analyze_fit(
     }
 
 
-# ===================== 间接测量量中心差分误差传递与量纲分析 =====================
+# ===================== 间接测量量前向自动微分误差传递与量纲分析 =====================
 
 def _analyze_derived(
     spec: Dict[str, Any],
@@ -1107,20 +1155,15 @@ def _analyze_derived(
             source_reference=f"derived:{symbol}",
         )
 
-    # 中心差分计算偏导 ∂f/∂x_i 与误差传递（支持输入量协方差）
+    # 前向自动微分计算偏导 ∂f/∂x_i 与误差传递（支持输入量协方差）
     partials: Dict[str, float] = {}
     var_sq_terms: List[Tuple[str, float, float, float]] = []
     sum_sq = 0.0
+    tree = _parse_safe_ast(expr)
     for v in sorted(req_vars):
         u_v = local_uncs.get(v)
-        x0 = local_vals[v]
-        h = max(1e-6 * abs(x0), 1e-9)
-        env_hi = dict(local_vals)
-        env_lo = dict(local_vals)
-        env_hi[v] = x0 + h
-        env_lo[v] = x0 - h
         try:
-            df_dx = (_safe_eval_expr(expr, env_hi) - _safe_eval_expr(expr, env_lo)) / (env_hi[v] - env_lo[v])
+            _, df_dx = _value_and_partial(tree.body, local_vals, v)
             if not math.isfinite(df_dx):
                 raise ValueError("偏导数不是有限数值")
         except (ZeroDivisionError, ValueError, OverflowError) as exc:
@@ -1223,7 +1266,7 @@ def _analyze_derived(
                 v: {"value": local_vals[v], "unc": local_uncs.get(v, 0.0), "unit": local_units.get(v, "")}
                 for v in req_sorted
             },
-            "propagation_method": "central_difference_chain_rule_covariance",
+            "propagation_method": "forward_ad_chain_rule_covariance",
             "sensitivity_by_source": gradient,
             "independence_assumed": not cov_terms if u_c is not None else None,
             "independence_note": (
