@@ -1,0 +1,46 @@
+"""Synthetic STEM corpus shared with the offline review tests."""
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from hwlab.config import PaperConfig, ProfileConfig
+from hwlab.glyph.pool import GlyphPool
+from hwlab.render.engine import HandwrittenReportEngine
+from hwlab.render.math_ast import collect_chars_from_ast, math_diagnostics, parse_math_ast
+
+
+def test_stem_structure():
+    assert parse_math_ast(r"\sqrt[3]{x}")[0]["index"][0]["val"] == "3"
+    assert parse_math_ast(r"\mathrm{m}")[0]["body"][0]["style"] == "upright"
+    assert parse_math_ast("m")[0]["style"] == "italic"
+    assert parse_math_ast(r"\dddot{x}")[0]["mark"] == "dddot"
+    assert parse_math_ast(r"\sum_{i=1}^n")[0]["limits"]
+
+
+@pytest.mark.parametrize("expr", [r"\begin{matrix}x\end{matrix}", r"\bra{x}", r"\foo{x}",
+                                  r"\frac{x}", "x^2^3", r"\sqrt[3{x}", r"\left(x"])
+def test_unsupported_math_is_visible(expr):
+    assert math_diagnostics("text\n$$"+expr+"$$")[0]["line"] == 2
+    with pytest.raises(ValueError):
+        parse_math_ast(expr)
+
+
+def test_stem_ink_and_symbols(synthetic_glyph_profile):
+    profile = ProfileConfig.load(synthetic_glyph_profile)
+    engine = HandwrittenReportEngine(GlyphPool(profile.paths, profile.model), PaperConfig.load("blank_a4"))
+    corpus = json.loads(Path(__file__).with_name("stem.json").read_text("utf8"))
+    for sample in corpus:
+        nodes = parse_math_ast(sample["tex"])
+        chars = collect_chars_from_ast(nodes)
+        assert all(c in chars for c in sample["symbols"])
+        w, a, d = engine.measure_ast(nodes, 56)
+        assert 0 < w < engine.page_w - 200
+        before = len(engine.cur_boxes)
+        y = engine.cur_y + a + 10
+        end = engine.draw_ast(nodes, 190, y, 56)
+        assert abs(end-190-w) < 14
+        assert engine.cur_boxes[before:]
+        assert np.count_nonzero(engine.cur_page[int(y-a):int(y+d),190:int(end)] < 150) > 20
+        engine.cur_y = y+d+35

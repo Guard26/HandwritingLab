@@ -38,6 +38,8 @@ def find_project_root(start: Optional[Path] = None) -> Path:
 
 
 _FONT_CANDIDATES: Dict[str, List[str]] = {
+    "math": [r"C:\Windows\Fonts\cambria.ttc", r"C:\Windows\Fonts\seguisym.ttf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", "/System/Library/Fonts/Supplemental/STIXGeneral.ttf"],
     "song": [
         r"C:\Windows\Fonts\simsun.ttc",
         r"C:\Windows\Fonts\simsunb.ttf",

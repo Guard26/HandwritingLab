@@ -1,0 +1,38 @@
+[
+  {
+    "tex": "\\sum_{i=1}^n x_i+\\prod_{j=1}^m y_j",
+    "symbols": "∑∏ij"
+  },
+  {
+    "tex": "\\int_0^\\infty f(x)\\,\\mathrm{d}x",
+    "symbols": "∫∞"
+  },
+  {
+    "tex": "{}^{14}_{6}\\mathrm{C}+\\mathrm{Fe}^{3+}+\\overset{+2}{\\mathrm{Cu}}",
+    "symbols": "146CFe3+2Cu"
+  },
+  {
+    "tex": "\\dot{x}+\\ddot{y}+\\dddot{z}",
+    "symbols": "xyz"
+  },
+  {
+    "tex": "\\bar{T}+\\overline{\\Delta t}+\\vec{B}+\\hat{n}+\\tilde{x}",
+    "symbols": "TΔtBnx"
+  },
+  {
+    "tex": "\\hbar\\omega+\\partial_x+\\nabla\\phi",
+    "symbols": "ℏω∂∇ϕ"
+  },
+  {
+    "tex": "\\left(\\frac{\\sqrt[3]{x}}{\\frac{a}{b}}\\right)^2",
+    "symbols": "3xab2"
+  },
+  {
+    "tex": "\\epsilon+\\varepsilon+\\varphi+\\phi+\\vartheta+\\theta",
+    "symbols": "ϵεφϕϑθ"
+  },
+  {
+    "tex": "v=3.0\\,\\mathrm{m}\\,\\mathrm{s}^{-1}",
+    "symbols": "vms1"
+  }
+]

@@ -474,7 +474,10 @@ class GlyphPool:
         """未收录极少数符号兜底：经系统楷体渲染后再过统一 SWN 与墨色增强，融入亲笔质感。"""
         # Oversample font outlines before area downsampling, especially thin Latin diagonals.
         sz = max(24, int(round(em_px * 1.15))) * (1 if is_cjk(ch) else 3)
-        font = load_pil_font("kai", sz)
+        scientific = 0x370 <= ord(ch) <= 0x3ff or 0x2100 <= ord(ch) <= 0x22ff
+        font = load_pil_font("math" if scientific else "kai", sz)
+        if scientific and bytes(font.getmask(ch)) == bytes(font.getmask("\uffff")):
+            raise ValueError(f"当前字体缺少科学符号 {ch}，请补写或安装数学字体")
         tmp = Image.new("L", (sz * 2, sz * 2), 255)
         d = ImageDraw.Draw(tmp)
         d.text((sz // 2, sz // 2), "μ" if ch == "µ" else ch, fill=int(self.target_ink_dark), font=font)

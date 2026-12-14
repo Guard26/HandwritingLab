@@ -414,6 +414,11 @@ def validate_report(
             source_reference=ref or f"validate:{code}",
         )
 
+    from hwlab.render.math_ast import math_diagnostics
+    for problem in math_diagnostics(text):
+        _add_err("UNSUPPORTED_MATH", "手写排版需要调整", f"第 {problem['line']} 行：{problem['message']}",
+                 evidence=problem, ref=f"math:{problem['line']}")
+
     # 1. 缺测与未填占位符检查
     placeholders = re.findall(r"(MISSING|待补充|TODO|FIXME)", text)
     if placeholders:
@@ -700,7 +705,11 @@ def validate_report(
 
     # 5. 渲染前字形覆盖率与缺失字符预检（严禁 try/except pass 静默吞异常！）
     blocks = parse_markdown(text, md_dir=mp.parent, embed_images=False)
-    doc_chars = collect_document_chars(blocks, {})
+    try:
+        doc_chars = collect_document_chars(blocks, {})
+    except (ValueError, RecursionError) as error:
+        _add_err("MATH_PREFLIGHT_FAILED", "手写公式预检失败", str(error))
+        doc_chars = []
     unique_cjk = sorted({c for c in doc_chars if is_cjk(c)})
     unique_other = sorted({c for c in doc_chars if not is_cjk(c) and not c.isspace()})
 

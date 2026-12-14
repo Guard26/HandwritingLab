@@ -153,93 +153,121 @@ def _find_matching_right(expr: str, start_pos: int) -> Tuple[str, str, int]:
     return expr[start_pos:], "", n
 
 
-def parse_math_ast(expr: str) -> List[Dict[str, Any]]:
-    """将 LaTeX 数学表达式解析为结构化 AST 节点列表。"""
-    nodes: List[Dict[str, Any]] = []
-    i = 0
-    n = len(expr)
+_SYMBOLS = {
+    "hbar": "ℏ", "partial": "∂", "nabla": "∇", "infty": "∞", "propto": "∝",
+    "parallel": "∥", "perp": "⊥", "mp": "∓", "equiv": "≡", "rightarrow": "→",
+    "leftarrow": "←", "leftrightarrow": "↔", "cdots": "⋯", "ell": "ℓ",
+    "varepsilon": "ε", "epsilon": "ϵ", "phi": "ϕ", "varphi": "φ", "vartheta": "ϑ",
+    "varrho": "ϱ", "varsigma": "ς", "varpi": "ϖ", "varkappa": "ϰ", "prime": "′",
+    "angstrom": "Å", "cdotp": "·", "ldotp": ".", "degree": "°", "pm": "±",
+}
+for _name, _glyph in zip(
+    "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega".split(),
+    "αβγδεζηθικλμνξοπρστυφχψω",
+):
+    _SYMBOLS.setdefault(_name, _glyph)
+    _SYMBOLS[_name.title()] = _glyph.upper()
+LATEX_MACROS.update({"\\" + key: value for key, value in _SYMBOLS.items()})
+ACCENTS = {"bar", "overline", "vec", "hat", "widehat", "tilde", "widetilde", "dot", "ddot", "dddot"}
+OPERATORS = {"sum": "∑", "prod": "∏", "int": "∫", "oint": "∮", "iint": "∬"}
 
-    while i < n:
+
+def parse_math_ast(expr: str, style="italic", depth=0) -> List[Dict[str, Any]]:
+    """Preserve groups and reject unsupported notation before committing a report."""
+    if depth > 48 or len(expr) > 12000:
+        raise ValueError("公式过长或嵌套过深，请拆分")
+    nodes = []
+    i = 0
+
+    def group(allow_empty=False):
+        nonlocal i
+        while i < len(expr) and expr[i].isspace():
+            i += 1
+        start = i
+        value, i = read_brace_group(expr, i)
+        if start < len(expr) and expr[start] == "{" and i != start + len(value) + 2:
+            raise ValueError("公式缺少右花括号")
+        if not value.strip() and not allow_empty:
+            raise ValueError("公式缺少参数")
+        return value
+
+    def parse(value, face=style):
+        return parse_math_ast(value, face, depth+1)
+
+    def char(value, face=style):
+        return {"type": "char", "val": value, "style": face}
+
+    while i < len(expr):
         ch = expr[i]
-        if ch == " ":
+        if ch.isspace():
             i += 1
             continue
-
         if ch == "\\":
             cmd, i = _read_command(expr, i)
-            if cmd in ("\\frac", "\\dfrac", "\\tfrac"):
-                num, i = read_brace_group(expr, i)
-                den, i = read_brace_group(expr, i)
-                nodes.append({"type": "frac", "num": parse_math_ast(num), "den": parse_math_ast(den)})
-            elif cmd == "\\sqrt":
-                # 兼容可选方括号如 \sqrt[3]{x}
-                while i < n and expr[i] == " ":
+            name = cmd[1:]
+            if name in ("frac", "dfrac", "tfrac"):
+                nodes.append({"type": "frac", "num": parse(group()), "den": parse(group())})
+            elif name == "sqrt":
+                while i < len(expr) and expr[i].isspace():
                     i += 1
-                if i < n and expr[i] == "[":
-                    end_b = expr.find("]", i)
-                    if end_b != -1:
-                        i = end_b + 1
-                body, i = read_brace_group(expr, i)
-                nodes.append({"type": "sqrt", "body": parse_math_ast(body)})
-            elif cmd == "\\left":
-                ldelim, i = _read_delim_token(expr, i)
-                inner, rdelim, i = _find_matching_right(expr, i)
-                nodes.append({
-                    "type": "delim",
-                    "left": "" if ldelim == "." else ldelim,
-                    "right": "" if rdelim == "." else rdelim,
-                    "body": parse_math_ast(inner),
-                })
-            elif cmd == "\\right":
-                _, i = _read_delim_token(expr, i)
-            elif cmd in ("\\text", "\\mathrm", "\\mathbf", "\\operatorname"):
-                body, i = read_brace_group(expr, i)
-                for c in body:
-                    nodes.append({"type": "char", "val": c})
-            elif cmd == "\\%":
-                nodes.append({"type": "char", "val": "%"})
+                index = []
+                if expr[i:i+1] == "[":
+                    end = expr.find("]", i)
+                    if end < 0 or not expr[i+1:end].strip():
+                        raise ValueError("根指数不完整")
+                    index = parse(expr[i+1:end])
+                    i = end + 1
+                nodes.append({"type": "sqrt", "body": parse(group()), "index": index})
+            elif name == "left":
+                left, i = _read_delim_token(expr, i)
+                inner, right, i = _find_matching_right(expr, i)
+                if left not in ("(", "[", "|", ".") or right not in (")", "]", "|", "."):
+                    raise ValueError("括号不完整或暂不支持此伸展定界符")
+                nodes.append({"type": "delim", "left": left.strip("."), "right": right.strip("."), "body": parse(inner)})
+            elif name in ACCENTS:
+                nodes.append({"type": "accent", "mark": name, "body": parse(group())})
+            elif name in ("overset", "stackrel"):
+                top, body = parse(group()), parse(group())
+                nodes.append({"type": "stack", "body": body, "sup": top})
+            elif name in OPERATORS:
+                nodes.append({"type": "operator", "val": OPERATORS[name], "limits": name in ("sum", "prod")})
+            elif name in ("limits", "nolimits") and nodes and nodes[-1]["type"] == "operator":
+                nodes[-1]["limits"] = name == "limits"
+            elif name in ("text", "mathrm", "mathbf", "operatorname", "mathit", "mathsf"):
+                raw = group()
+                face = "italic" if name == "mathit" else "bold" if name == "mathbf" else "upright"
+                if name == "text" and not any(c in raw for c in "\\{}"):
+                    body = [char(c, face) for c in raw]
+                else:
+                    body = parse(raw, face)
+                nodes.append({"type": "group", "body": body})
+            elif name in ("%", "_", "{", "}", " ", "#", "&", "$"):
+                nodes.append(char(name))
             elif cmd in LATEX_MACROS:
-                for c in LATEX_MACROS[cmd]:
-                    nodes.append({"type": "char", "val": c})
+                nodes.extend(char(c, "upright" if len(LATEX_MACROS[cmd]) > 1 else style) for c in LATEX_MACROS[cmd])
             else:
-                # 忽略未知格式命令，不崩溃
-                pass
-            continue
-
-        if ch in ("_", "^"):
-            kind = "sub" if ch == "_" else "sup"
-            grp, i = read_brace_group(expr, i + 1)
-            # ^\circ / ^{\circ} 本身已是右上角度号，严禁再套一层 sup
-            if kind == "sup" and grp.strip() in ("\\circ", "°"):
-                nodes.append({"type": "char", "val": "°"})
-                continue
-            sub_ast = parse_math_ast(grp)
-            if nodes and nodes[-1]["type"] != "script":
-                base = nodes.pop()
-                nodes.append({
-                    "type": "script",
-                    "base": base,
-                    "sub": sub_ast if kind == "sub" else None,
-                    "sup": sub_ast if kind == "sup" else None,
-                })
-            elif nodes and nodes[-1]["type"] == "script":
-                nodes[-1][kind] = sub_ast
-            else:
-                nodes.append({
-                    "type": "script",
-                    "base": {"type": "char", "val": " "},
-                    "sub": sub_ast if kind == "sub" else None,
-                    "sup": sub_ast if kind == "sup" else None,
-                })
-            continue
-
-        if ch in ("{", "}"):
+                raise ValueError(f"手写暂不支持 {cmd}（公式第 {i-len(cmd)+1} 列），请改写")
+        elif ch in "_^":
             i += 1
-            continue
-
-        nodes.append({"type": "char", "val": ch})
-        i += 1
-
+            kind = "sub" if ch == "_" else "sup"
+            raw = group()
+            if kind == "sup" and raw.strip() in ("\\circ", "°"):
+                nodes.append(char("°"))
+                continue
+            if not nodes:
+                nodes.append({"type": "group", "body": []})
+            if nodes[-1]["type"] not in ("script", "operator"):
+                nodes.append({"type": "script", "base": nodes.pop(), "sub": None, "sup": None})
+            if nodes[-1].get(kind):
+                raise ValueError("重复的上标或下标，请用花括号分组")
+            nodes[-1][kind] = parse(raw)
+        elif ch == "{":
+            nodes.append({"type": "group", "body": parse(group(True))})
+        elif ch in "}&$#":
+            raise ValueError(f"公式第 {i+1} 列出现未转义的 {ch}")
+        else:
+            nodes.append(char(ch))
+            i += 1
     return nodes
 
 
@@ -329,8 +357,13 @@ def collect_chars_from_ast(nodes: List[Dict[str, Any]]) -> List[str]:
         elif t == "frac":
             chars.extend(collect_chars_from_ast(nd["num"]))
             chars.extend(collect_chars_from_ast(nd["den"]))
-        elif t == "sqrt":
-            chars.extend(collect_chars_from_ast(nd["body"]))
+        elif t in ("group", "accent", "stack", "operator", "sqrt"):
+            if t == "operator":
+                chars.append(nd["val"])
+            for k in ("index", "sub", "sup"):
+                if nd.get(k):
+                    chars.extend(collect_chars_from_ast(nd[k]))
+            chars.extend(collect_chars_from_ast(nd.get("body", [])))
         elif t == "delim":
             if nd.get("left"):
                 chars.append(nd["left"])
@@ -344,3 +377,49 @@ def collect_chars_from_ast(nodes: List[Dict[str, Any]]) -> List[str]:
             if nd.get("sup"):
                 chars.extend(collect_chars_from_ast(nd["sup"]))
     return chars
+
+
+def math_diagnostics(text: str) -> list[dict]:
+    """Report unsupported expressions with source lines, even before rendering."""
+    import re
+    problems = []
+    pending = None
+    parts = []
+
+    def check(expr, line):
+        try:
+            if not parse_math_ast(expr):
+                raise ValueError("公式为空")
+        except (ValueError, RecursionError) as error:
+            problems.append({"line": line, "expression": expr, "message": str(error)})
+
+    for line, raw in enumerate(text.splitlines(), 1):
+        s = raw.strip()
+        if pending is not None:
+            if s.endswith("$$"):
+                check(" ".join(parts+[s[:-2]]), pending)
+                pending = None
+            else:
+                parts.append(s)
+        elif s.startswith("$$"):
+            if len(s) > 3 and s.endswith("$$"):
+                check(s[2:-2], line)
+            else:
+                pending, parts = line, [s[2:]]
+        elif (r"\[" in s or r"\(" in s) or "$$" in s or s.count("$") % 2:
+            problems.append({"line": line, "message": "请用配对的 $…$ 或独立行 $$…$$ 标注公式"})
+        elif re.match(r"^\|?\s*:?-{3,}:?\s*\|", s):
+            problems.append({"line": line, "message": "手写暂不支持管道表格，请使用三线表图片"})
+        else:
+            for expr in re.findall(r"\$([^$]+)\$", s):
+                check(expr, line)
+    if pending:
+        problems.append({"line": pending, "message": "缺少结束 $$"})
+    return problems
+
+
+def checked_source(text):
+    problems = math_diagnostics(text)
+    if problems:
+        raise ValueError("；".join(f"第 {p['line']} 行：{p['message']}" for p in problems))
+    return text

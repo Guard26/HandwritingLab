@@ -49,6 +49,7 @@ from hwlab.hardware import detect_hardware, resolve_max_variants
 from hwlab.model.fontdiffuser_backend import FontDiffuserBackend, render_content_char
 from hwlab.render.engine import HandwrittenReportEngine, collect_document_chars
 from hwlab.render.markdown_parser import parse_markdown
+from hwlab.render.math_ast import checked_source, math_diagnostics
 from hwlab.runtime import RuntimeStatusTracker, get_power_policy
 from hwlab.storage import (
     atomic_write_json,
@@ -792,7 +793,7 @@ def run_render_markdown(
         appended_files = merge_paths
     render_src_md = approved_snapshot_path or md_path
     blocks = parse_markdown(
-        render_src_md.read_text(encoding="utf-8-sig"),
+        checked_source(render_src_md.read_text(encoding="utf-8-sig")),
         md_dir=render_src_md.parent,
         frozen_images=bool(approved_snapshot_path),
         images_dir=eff_render_img_dir,
@@ -959,7 +960,7 @@ def run_preview_markdown(
     header_info["note"] = "[草稿预览·未经最终审核]"
 
     blocks = parse_markdown(
-        md_path.read_text(encoding="utf-8-sig"),
+        checked_source(md_path.read_text(encoding="utf-8-sig")),
         md_dir=md_path.parent,
         images_dir=img_dir,
         embed_images=not no_images,
@@ -2569,6 +2570,7 @@ def run_read_markdown(md_path: str, profile_path: Optional[str] = None, workspac
         "path": str(p),
         "name": p.name,
         "content": text,
+        "math_warnings": math_diagnostics(text),
         "content_hash": sha256_text(text),
         "mtime": int(st_md.st_mtime),
         "mtime_ns": int(st_md.st_mtime_ns),

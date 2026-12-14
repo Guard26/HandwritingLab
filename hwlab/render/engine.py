@@ -202,6 +202,64 @@ class HandwrittenReportEngine:
                 cx += adv * squeeze
 
     # ===================== 数学 AST 测量与渲染 =====================
+    def _structure(self, node, em, depth, origin=None):
+        """Use the same child offsets during measurement and painting."""
+        kind = node["type"]
+        body = node.get("body", [])
+        if kind == "operator":
+            body = [{"type": "char", "val": node["val"]}]
+        size = em * 1.32 if kind == "operator" else em
+        w, a, d = self.measure_ast(body, size, frac_depth=depth) if body else (0., 0., 0.)
+        children = [(body, size, 0., 0.)]
+        if kind in ("operator", "stack"):
+            above, below = node.get("sup"), node.get("sub")
+            stacked = node.get("limits", True)
+            small = em * .56
+            upper = self.measure_ast(above, small, frac_depth=depth) if above else (0, 0, 0)
+            lower = self.measure_ast(below, small, frac_depth=depth) if below else (0, 0, 0)
+            span = max(upper[0], lower[0])
+            width = max(w, span) if stacked else w + span
+            if stacked:
+                children[0] = (body, size, (width-w)/2, 0)
+            if above:
+                lift = a + upper[2] + em*.09 if stacked else em*.72
+                children.append((above, small, (width-upper[0])/2 if stacked else w, -lift))
+                a = max(a, lift + upper[1])
+            if below:
+                drop = d + lower[1] + em*.09 if stacked else em*.32
+                children.append((below, small, (width-lower[0])/2 if stacked else w, drop))
+                d = max(d, drop + lower[2])
+            w = width + .08*em
+        elif kind == "accent":
+            w = max(w, .55*em)
+            if origin:
+                self._accent(node["mark"], origin[0], origin[1]-a-em*.18, w, em)
+            a += em*.36
+        if origin:
+            for parts, scale, dx, dy in children:
+                if parts:
+                    self.draw_ast(parts, origin[0]+dx, origin[1]+dy, scale, frac_depth=depth)
+        return w, a, d
+
+    def _accent(self, mark, x, y, width, em):
+        color = (int(self.pool.target_ink_dark),)*3
+        weight = max(1, round(em*.04*self.pool.stroke_weight))
+        if mark.endswith("dot"):
+            n = {"dot": 1, "ddot": 2, "dddot": 3}[mark]
+            for i in range(n):
+                at = x + width/2 + (i-(n-1)/2)*em*.19
+                cv2.circle(self.cur_page, (round(at), round(y)), max(2, round(em*.053)), color, -1, cv2.LINE_AA)
+            return
+        start, end = x + .04*em, x + width - .04*em
+        points = [(start, y), (end, y)]
+        if mark == "vec":
+            points += [(end-.14*em, y-.08*em), (end, y), (end-.14*em, y+.08*em)]
+        elif mark.endswith("hat"):
+            points.insert(1, (x+width/2, y-.12*em))
+        elif mark.endswith("tilde"):
+            points = [(start+(end-start)*t, y-.06*em*math.sin(2*math.pi*t)) for t in np.linspace(0, 1, 20)]
+        cv2.polylines(self.cur_page, [np.rint(points).astype(np.int32)], False, color, weight, cv2.LINE_AA)
+
     def measure_ast(
         self,
         nodes: Sequence[Dict[str, Any]],
@@ -224,6 +282,11 @@ class HandwrittenReportEngine:
                 else:
                     _, _, adv = self.pool.get_glyph(ch, em, advance_variant=False)
                     total_w += adv * tight
+
+            elif t in ("group", "accent", "stack", "operator"):
+                width, ascent, descent = self._structure(nd, em, frac_depth)
+                total_w += width
+                max_asc, max_desc = max(max_asc, ascent), max(max_desc, descent)
 
             elif t == "script":
                 ck = extract_script_compound_key(nd)
@@ -278,6 +341,10 @@ class HandwrittenReportEngine:
 
             elif t == "sqrt":
                 bw, ba, bd = self.measure_ast(nd["body"], em, frac_depth=frac_depth)
+                if nd.get("index"):
+                    iw, ia, _ = self.measure_ast(nd["index"], em*.46)
+                    total_w += max(0., iw - em*.23)
+                    max_asc = max(max_asc, ba + 12 + ia)
                 total_w += em * 0.62 + bw + em * 0.24
                 max_asc = max(max_asc, ba + 16)
                 max_desc = max(max_desc, bd)
@@ -309,6 +376,12 @@ class HandwrittenReportEngine:
                     continue
                 g, yt, adv = self.pool.get_glyph(ch, em, advance_variant=True)
                 jg = jitter_glyph(g, scale_jitter=0.028, rot_deg=1.5)
+                if nd.get("style") == "italic" and ch.isalpha() and ord(ch) < 1024:
+                    h, w = jg.shape[:2]
+                    jg = cv2.warpAffine(jg, np.float32([[1, -.14, .14*h], [0, 1, 0]]),
+                                        (w+math.ceil(h*.14), h), borderValue=255)
+                elif nd.get("style") == "bold":
+                    jg = cv2.erode(jg, np.ones((2, 2), np.uint8))
                 dy = random.uniform(-1.4, 1.4) if is_script else random.uniform(-1.9, 1.9)
                 if is_script and ch in ("-", "+", "±"):
                     yt = int(round(-em * 0.42 - jg.shape[0] * 0.5))
@@ -325,6 +398,9 @@ class HandwrittenReportEngine:
                 )
                 self._record_glyph_box(ch, px, py, jg)
                 cx += adv * tight
+
+            elif t in ("group", "accent", "stack", "operator"):
+                cx += self._structure(nd, em, frac_depth, (cx, baseline_y))[0]
 
             elif t == "script":
                 ck = extract_script_compound_key(nd)
@@ -401,6 +477,10 @@ class HandwrittenReportEngine:
                 rad_h = max(int(ba + bd + 14), int(em * 1.0))
                 rad_w = int(em * 0.52)
                 top_y = baseline_y - ba - 12
+                if nd.get("index"):
+                    iw = self.measure_ast(nd["index"], em*.46)[0]
+                    self.draw_ast(nd["index"], cx, top_y + em*.19, em*.46)
+                    cx += max(0., iw - em*.23)
                 draw_hand_sqrt_hook(self.cur_page, int(round(cx)), top_y, rad_w, rad_h, thickness=math_width, dark=stroke_dark)
                 draw_hand_hline(self.cur_page, cx + rad_w - 2, cx + rad_w + bw + 14, top_y + 2, thickness=math_width, dark=stroke_dark)
                 self.draw_ast(nd["body"], cx + rad_w + 10, baseline_y, em, frac_depth=frac_depth)
