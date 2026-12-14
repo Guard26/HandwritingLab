@@ -132,6 +132,7 @@ export class HwlabBridge {
           canUploadFiles: false,
           hostTheme: ctx?.theme,
         };
+        if (ctx?.theme) this.themeListeners.forEach(cb => cb(ctx.theme));
         return this.caps;
       } catch {
         // 降级为本地 HTTP 模式

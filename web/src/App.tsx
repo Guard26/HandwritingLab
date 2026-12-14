@@ -1,3 +1,4 @@
+import {Appearance, useAppearance} from './components/Appearance';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   PanelLeft, Plus, FolderOpen, FileText, X, AlertTriangle,
@@ -7,8 +8,6 @@ import {
   FileCheck2,
   FileEdit,
   Loader2,
-  Monitor,
-  Moon,
   PenLine,
   PenTool,
   RefreshCw,
@@ -16,7 +15,6 @@ import {
   Settings,
   SlidersHorizontal,
   Sparkles,
-  Sun,
 } from 'lucide-react';
 import {initialView} from './renderMode';
 import { bridge } from './bridge';
@@ -26,7 +24,7 @@ import { RenderTab } from './components/RenderTab';
 import { RulesPapersModal } from './components/RulesPapersModal';
 import { WorkspaceTab } from './components/WorkspaceTab';
 import { WorkspaceRecovery } from './components/WorkspaceRecovery';
-import type { StudioState, TabId, ThemeMode } from './types';
+import type { StudioState, TabId } from './types';
 
 interface ToastItem {
   id: number;
@@ -39,10 +37,9 @@ function headerQueue(revision: number) {
 }
 
 export const App: React.FC = () => {
+  const appearance = useAppearance();
   const [tab, setTab] = useState<TabId>('workspace');
   const [railExpanded, setRailExpanded] = useState<boolean>(() => typeof window === 'undefined' ? true : window.innerWidth > 960);
-  const [themeMode, setThemeMode] = useState<ThemeMode>('system');
-  const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>('light');
   const [ready, setReady] = useState(false);
   const [state, setState] = useState<StudioState | null>(null);
   const [loadError, setLoadError] = useState('');
@@ -90,30 +87,6 @@ export const App: React.FC = () => {
       setExportingDiagnostics(false);
     }
   };
-
-  // 跟随系统 / 宿主亮暗主题
-  useEffect(() => {
-    const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    const compute = () => {
-      let eff: 'light' | 'dark' = 'light';
-      if (themeMode === 'light' || themeMode === 'dark') {
-        eff = themeMode;
-      } else if (bridge.caps.hostTheme) {
-        eff = bridge.caps.hostTheme;
-      } else {
-        eff = mq.matches ? 'dark' : 'light';
-      }
-      setResolvedTheme(eff);
-      document.documentElement.setAttribute('data-theme', eff);
-    };
-    compute();
-    mq.addEventListener('change', compute);
-    const unsub = bridge.onHostTheme(() => compute());
-    return () => {
-      mq.removeEventListener('change', compute);
-      unsub();
-    };
-  }, [themeMode]);
 
   const lastLoadedWsId = useRef<string | null | undefined>(undefined);
   const editorDirtyRef = useRef<boolean>(false);
@@ -278,12 +251,8 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     let mounted = true;
-    bridge.init().then(async (caps) => {
+    bridge.init().then(async () => {
       if (!mounted) return;
-      if (caps.hostTheme) {
-        document.documentElement.setAttribute('data-theme', caps.hostTheme);
-        setResolvedTheme(caps.hostTheme);
-      }
       await loadState();
       setReady(true);
     });
@@ -358,13 +327,6 @@ export const App: React.FC = () => {
     }
   }, [drawer]);
 
-  const cycleTheme = () => {
-    const order: ThemeMode[] = ['system', 'light', 'dark'];
-    const next = order[(order.indexOf(themeMode) + 1) % order.length];
-    setThemeMode(next);
-    notify(next === 'system' ? '外观：跟随系统/宿主' : next === 'dark' ? '外观：深色工作室' : '外观：浅色纸墨', 'info');
-  };
-
   if (ready && !state && loadError) {
     return <WorkspaceRecovery error={loadError} reload={loadState} />;
   }
@@ -399,7 +361,7 @@ export const App: React.FC = () => {
           <button aria-pressed={tab==='workspace'} onClick={()=>changeTab('workspace')}><FileText size={15}/>印刷审阅</button>
           <button disabled={approving} aria-pressed={tab==='render'} onClick={()=>changeTab('render')}><PenLine size={15}/>手写预览</button>
         </div>
-        <button className="fh-icon" title="切换外观" onClick={cycleTheme}>{resolvedTheme==='dark'?<Moon size={16}/>:<Sun size={16}/>}</button>
+        <Appearance {...appearance}/>
         <button className="fh-icon" title="高级设置" onClick={()=>setDrawer('settings')}><Settings size={17}/></button>
       </header>
       <div className="fh-area">
